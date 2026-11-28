@@ -229,7 +229,7 @@ func (outbound *Outbound) dialUDPProxy(host string, port int, deadline time.Time
 			}
 		}
 
-		if err = socks5Negotiate(tcpConn, "", ""); err != nil {
+		if err = socks5Negotiate(tcpConn, outbound.Username, outbound.Password); err != nil {
 			tcpConn.Close()
 			return nil, proxy_err
 		}

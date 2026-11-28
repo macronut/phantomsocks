@@ -23,6 +23,8 @@ type InboundConfig struct {
 	Listen     string `json:"listen,omitempty"`
 	Address    string `json:"address,omitempty"`
 	PrivateKey string `json:"privatekey,omitempty"`
+	Username   string `json:"username,omitempty"`
+	Password   string `json:"password,omitempty"`
 	Script     string `json:"script,omitempty"`
 }
 
@@ -39,6 +41,8 @@ type OutboundConfig struct {
 	Address    string `json:"address,omitempty"`
 	PublicKey  string `json:"publickey,omitempty"`
 	PrivateKey string `json:"privatekey,omitempty"`
+	Username   string `json:"username,omitempty"`
+	Password   string `json:"password,omitempty"`
 
 	Timeout  int    `json:"timeout,omitempty"`
 	Fallback string `json:"fallback,omitempty"`
@@ -65,6 +69,8 @@ type Outbound struct {
 	Protocol      byte
 	Address       string
 	Authorization string
+	Username      string
+	Password      string
 
 	Timeout  uint16
 	Fallback *Outbound
@@ -862,18 +868,32 @@ func CreateOutbounds(Outbounds []OutboundConfig) []string {
 			outbound.Protocol = NAT64
 		case "http":
 			outbound.Protocol = HTTP
-			Authorization := []byte(fmt.Sprintf("%s:%s", config.PublicKey, config.PrivateKey))
-			outbound.Authorization = fmt.Sprintf("Basic %s", base64.StdEncoding.EncodeToString(Authorization))
+			if config.Username != "" || config.Password != "" {
+				a := []byte(fmt.Sprintf("%s:%s", config.Username, config.Password))
+				outbound.Authorization = fmt.Sprintf("Basic %s", base64.StdEncoding.EncodeToString(a))
+			} else {
+				a := []byte(fmt.Sprintf("%s:%s", config.PublicKey, config.PrivateKey))
+				outbound.Authorization = fmt.Sprintf("Basic %s", base64.StdEncoding.EncodeToString(a))
+			}
 		case "https":
 			outbound.Protocol = HTTPS
-			Authorization := []byte(fmt.Sprintf("%s:%s", config.PublicKey, config.PrivateKey))
-			outbound.Authorization = fmt.Sprintf("Basic %s", base64.StdEncoding.EncodeToString(Authorization))
+			if config.Username != "" || config.Password != "" {
+				a := []byte(fmt.Sprintf("%s:%s", config.Username, config.Password))
+				outbound.Authorization = fmt.Sprintf("Basic %s", base64.StdEncoding.EncodeToString(a))
+			} else {
+				a := []byte(fmt.Sprintf("%s:%s", config.PublicKey, config.PrivateKey))
+				outbound.Authorization = fmt.Sprintf("Basic %s", base64.StdEncoding.EncodeToString(a))
+			}
 		case "socks4":
 			outbound.Protocol = SOCKS4
 		case "socks5":
 			outbound.Protocol = SOCKS5
+			outbound.Username = config.Username
+			outbound.Password = config.Password
 		case "socks":
 			outbound.Protocol = SOCKS5
+			outbound.Username = config.Username
+			outbound.Password = config.Password
 		}
 
 		OutboundsMap[config.Name] = outbound

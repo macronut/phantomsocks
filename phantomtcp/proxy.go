@@ -569,7 +569,7 @@ func (outbound *Outbound) ProxyHandshake(conn net.Conn, synpacket *ConnectionInf
 				}
 			}
 
-			if err = socks5Negotiate(conn, "", ""); err != nil {
+			if err = socks5Negotiate(conn, outbound.Username, outbound.Password); err != nil {
 				return nil, proxy_err
 			}
 			proxy_seq += 5
