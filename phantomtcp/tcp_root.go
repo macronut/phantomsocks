@@ -68,6 +68,10 @@ func (outbound *Outbound) dial(host string, port int, b []byte, offset int, leng
 	device := outbound.Device
 	hint := outbound.Hint
 
+	if hint&HINT_TLS1_3 != 0 && offset >= 5 && length > 0 && len(b) >= 5 && b[0] == 0x16 {
+		b[2] = 0x04
+	}
+
 	if hint&HINT_FAKE == 0 {
 		raddr := raddrs[mathrand.Intn(len(raddrs))]
 		var laddr *net.TCPAddr = nil
