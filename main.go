@@ -205,13 +205,17 @@ func StartService() {
 			}(listen, strings.Split(inbound.PrivateKey, ","))
 		case "http":
 			fmt.Println("HTTP:", listen)
-			go ListenAndServe(listen, inbound.PrivateKey, ptcp.HTTPProxy)
+			go ListenAndServe(listen, inbound.PrivateKey, func(conn net.Conn) {
+				ptcp.HTTPProxy(conn, inbound.Username, inbound.Password)
+			})
 			default_proxy = "HTTP " + listen
 		case "socks5":
 			fallthrough
 		case "socks":
 			fmt.Println("Socks:", listen)
-			go ListenAndServe(listen, inbound.PrivateKey, ptcp.SocksProxy)
+			go ListenAndServe(listen, inbound.PrivateKey, func(conn net.Conn) {
+				ptcp.SocksProxy(conn, inbound.Username, inbound.Password)
+			})
 			go ptcp.SocksUDPProxy(listen)
 			default_proxy = strings.ToUpper(inbound.Protocol) + " " + listen
 		case "redirect":

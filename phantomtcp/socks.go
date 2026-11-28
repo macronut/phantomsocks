@@ -2,6 +2,7 @@ package phantomtcp
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -562,7 +563,9 @@ func SocksBindWaitInbound(conn net.Conn) (*net.TCPAddr, error) {
 	return peer, nil
 }
 
-func socks5ServerNegotiate(conn net.Conn) error {
+// socks5ServerNegotiate 完成 RFC 1928 §3 的方法协商；配置了 user 时只接受用户名密码认证
+// （RFC 1929），并核对凭据。
+func socks5ServerNegotiate(conn net.Conn, user, password string) error {
 	var nmethods [1]byte
 	if _, err := io.ReadFull(conn, nmethods[:]); err != nil {
 		return err
@@ -577,18 +580,54 @@ func socks5ServerNegotiate(conn net.Conn) error {
 		return err
 	}
 
+	var chosen byte = 0xff
 	for _, method := range methods {
-		if method == 0x00 {
-			_, err := conn.Write([]byte{0x05, 0x00})
-			return err
+		if user == "" && method == 0x00 {
+			chosen = 0x00
+			break
+		}
+		if user != "" && method == 0x02 {
+			chosen = 0x02
+			break
 		}
 	}
-
-	_, err := conn.Write([]byte{0x05, 0xff})
-	if err != nil {
+	if _, err := conn.Write([]byte{0x05, chosen}); err != nil {
 		return err
 	}
-	return errors.New("no acceptable socks5 authentication method")
+	if chosen == 0xff {
+		return errors.New("socks5 no acceptable auth method")
+	}
+	if chosen != 0x02 {
+		return nil
+	}
+
+	var auth [2]byte
+	if _, err := io.ReadFull(conn, auth[:]); err != nil {
+		return err
+	}
+	if auth[0] != 0x01 {
+		return errors.New("socks5 auth version mismatch")
+	}
+	uname := make([]byte, auth[1])
+	if _, err := io.ReadFull(conn, uname); err != nil {
+		return err
+	}
+	var plen [1]byte
+	if _, err := io.ReadFull(conn, plen[:]); err != nil {
+		return err
+	}
+	passwd := make([]byte, plen[0])
+	if _, err := io.ReadFull(conn, passwd); err != nil {
+		return err
+	}
+	ok := subtle.ConstantTimeCompare(uname, []byte(user))&subtle.ConstantTimeCompare(passwd, []byte(password)) == 1
+	if _, err := conn.Write([]byte{0x01, map[bool]byte{true: 0x00, false: 0x01}[ok]}); err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("socks5 auth failed")
+	}
+	return nil
 }
 
 type socks5Request struct {
@@ -647,7 +686,7 @@ func socks5ReadRequest(conn net.Conn) (socks5Request, error) {
 	return request, nil
 }
 
-func SocksProxy(client net.Conn) {
+func SocksProxy(client net.Conn, user, password string) {
 	defer client.Close()
 
 	var cmd byte = 1
@@ -668,7 +707,7 @@ func SocksProxy(client net.Conn) {
 	}
 
 	if b[0] == 0x05 {
-		if err = socks5ServerNegotiate(client); err != nil {
+		if err = socks5ServerNegotiate(client, user, password); err != nil {
 			logPrintln(1, client.RemoteAddr(), err)
 			return
 		}
