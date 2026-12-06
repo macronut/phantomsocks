@@ -3,6 +3,8 @@ package dns
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -267,6 +269,53 @@ func TestUpstreamStringRedactsCredentialsAndQuery(t *testing.T) {
 	want := "https://alice:xxxxx@dns.example.com/dns-query"
 	if got != want {
 		t.Fatalf("Upstream.String() = %q, want %q", got, want)
+	}
+}
+
+func TestLookupTFOSendsFrameClosesConnAndRejectsTruncated(t *testing.T) {
+	req := PackRequest("example.com", 1, 0x1234, "", 0)
+	wantResp := []byte{0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00}
+
+	var gotPayload []byte
+	closed := make(chan struct{})
+	resp, err := LookupTFO(req, "1.1.1.1:53", func(addr *net.TCPAddr, payload []byte) (net.Conn, error) {
+		gotPayload = append([]byte(nil), payload...)
+		client, server := net.Pipe()
+		go func() {
+			defer close(closed)
+			defer server.Close()
+			frame := make([]byte, 2+len(wantResp))
+			binary.BigEndian.PutUint16(frame[:2], uint16(len(wantResp)))
+			copy(frame[2:], wantResp)
+			_, _ = server.Write(frame)
+			// Wait until LookupTFO closes the client side.
+			var buf [1]byte
+			_, _ = server.Read(buf[:])
+		}()
+		return client, nil
+	})
+	if err != nil {
+		t.Fatalf("LookupTFO failed: %v", err)
+	}
+	if !bytes.Equal(resp, wantResp) {
+		t.Fatalf("LookupTFO response = %x, want %x", resp, wantResp)
+	}
+	if len(gotPayload) != len(req)+2 || int(binary.BigEndian.Uint16(gotPayload[:2])) != len(req) || !bytes.Equal(gotPayload[2:], req) {
+		t.Fatalf("unexpected framed TFO payload: %x", gotPayload)
+	}
+	<-closed
+
+	// Truncated (<2 byte) response must return an error, not (nil, nil).
+	_, err = LookupTFO(req, "1.1.1.1:53", func(addr *net.TCPAddr, payload []byte) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			_, _ = server.Write([]byte{0x00})
+			server.Close()
+		}()
+		return client, nil
+	})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated LookupTFO err = %v, want io.ErrUnexpectedEOF", err)
 	}
 }
 

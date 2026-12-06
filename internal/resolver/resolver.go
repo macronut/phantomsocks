@@ -38,14 +38,45 @@ func dialDNSTCP(address string, payload []byte) (net.Conn, error) {
 }
 
 func dialDNSTFO(addr *net.TCPAddr, payload []byte) (net.Conn, error) {
-	conn, _, err := packet.Current().DialConnInfo(
-		nil, addr,
-		packet.DialConfig{
+	backend := packet.Current()
+	if backend.SupportsTFOInjection() {
+		cfg := packet.DialConfig{
+			Timeout: 5000,
 			TCPHint: config.TCPHintTFO,
-		},
-		payload,
-	)
-	return conn, err
+		}
+		conn, synPacket, err := backend.DialConnInfo(nil, addr, cfg, payload)
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) > 0 && !synPacket.TFOInjected() {
+			conn.Close()
+			time.Sleep(50 * time.Millisecond)
+			conn, synPacket, err = backend.DialConnInfo(nil, addr, cfg, payload)
+			if err != nil {
+				return nil, err
+			}
+			if !synPacket.TFOInjected() {
+				conn.Close()
+				return nil, packet.ErrFastOpenFailed
+			}
+		}
+		return conn, nil
+	}
+
+	const timeout = 5 * time.Second
+	conn, err := packet.DialWithOption(nil, addr, 0, 0, true, false, timeout)
+	if err != nil {
+		return nil, err
+	}
+	conn, err = packet.EnsureFastOpen(conn, nil, addr, 0, 0, false, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = conn.Write(payload); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // NSLookup resolves name using outbound's DNS settings and returns its FakeIP index and IPs.

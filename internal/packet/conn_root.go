@@ -11,9 +11,15 @@ import (
 
 // ConnectionInfo captures the link, IP, and TCP header state of a tracked connection.
 type ConnectionInfo struct {
-	Link gopacket.LinkLayer
-	IP   gopacket.NetworkLayer
-	TCP  layers.TCP
+	Link        gopacket.LinkLayer
+	IP          gopacket.NetworkLayer
+	TCP         layers.TCP
+	tfoInjected bool
+}
+
+// TFOInjected reports whether the backend injected TFO payload data into the initial SYN packet.
+func (info *ConnectionInfo) TFOInjected() bool {
+	return info != nil && info.tfoInjected
 }
 
 // Seq returns the current tracked TCP sequence number.

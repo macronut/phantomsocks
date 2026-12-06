@@ -20,14 +20,6 @@ func (pcapBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []byte,
 func (pcapBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, *ConnectionInfo, error) {
 	timeout := time.Millisecond * time.Duration(cfg.Timeout)
 
-	if payload != nil {
-		tfoID := int(tfoSynID) % 64
-		tfoPayload[tfoID] = payload
-		defer func() {
-			tfoPayload[tfoID] = nil
-		}()
-	}
-
 	AddConn(raddr.String(), cfg.TCPHint)
 
 	conn, err := DialWithOption(

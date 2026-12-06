@@ -104,26 +104,37 @@ func (pcapBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, paylo
 			conn.Close()
 			return nil, nil, nil
 		}
-		f, err := conn.(*net.TCPConn).File()
+		rawConn, err := conn.(*net.TCPConn).SyscallConn()
 		if err != nil {
 			conn.Close()
 			return nil, nil, err
 		}
-		fd := int(f.Fd())
-		if err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TOS, 0); err != nil {
-			f.Close()
-			conn.Close()
-			return nil, nil, err
-		}
+		isIPv6 := raddr.IP.To4() == nil
+		ttlVal := 64
 		if cfg.MaxTTL != 0 {
-			err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TTL, int(cfg.MaxTTL))
-		} else {
-			err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TTL, 64)
+			ttlVal = int(cfg.MaxTTL)
 		}
-		f.Close()
-		if err != nil {
+		var sockErr error
+		if err = rawConn.Control(func(rawFD uintptr) {
+			fd := int(rawFD)
+			if isIPv6 {
+				if sockErr = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_TCLASS, 0); sockErr != nil {
+					return
+				}
+				sockErr = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS, ttlVal)
+			} else {
+				if sockErr = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TOS, 0); sockErr != nil {
+					return
+				}
+				sockErr = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TTL, ttlVal)
+			}
+		}); err != nil {
 			conn.Close()
 			return nil, nil, err
+		}
+		if sockErr != nil {
+			conn.Close()
+			return nil, nil, sockErr
 		}
 	}
 

@@ -277,7 +277,7 @@ func LookupHTTPS(request []byte, u *url.URL, serverName string) ([]byte, error) 
 
 // LookupTFO sends a DNS request over TCP Fast Open using dialFn.
 func LookupTFO(request []byte, address string, dialFn TFODialFunc) ([]byte, error) {
-	data := make([]byte, 1024)
+	data := make([]byte, max(1024, len(request)+2))
 	binary.BigEndian.PutUint16(data[:2], uint16(len(request)))
 	copy(data[2:], request)
 
@@ -289,12 +289,22 @@ func LookupTFO(request []byte, address string, dialFn TFODialFunc) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(dnsDialTimeout))
 
 	n, err := conn.Read(data)
-	if err != nil || n < 2 {
+	if err != nil {
 		return nil, err
 	}
-	length := int(binary.BigEndian.Uint16(data[:2]) + 2)
+	if n < 2 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	length := int(binary.BigEndian.Uint16(data[:2])) + 2
+	if length > len(data) {
+		resized := make([]byte, length)
+		copy(resized, data[:n])
+		data = resized
+	}
 	recvLen := n
 	for recvLen < length && n > 0 {
 		n, err = conn.Read(data[recvLen:])

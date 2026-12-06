@@ -264,10 +264,16 @@ func FragmentClientHello(header []byte, offset, length int, opts FragmentOptions
 
 	newOffset := offset
 	if length > 0 && offset >= 5 {
-		payloadSNIStart := offset - 5
-		for _, cut := range cuts {
-			if cut <= payloadSNIStart {
-				newOffset += 5
+		if opts.SplitSNI {
+			// Match legacy TLSFragment offset (+2) so cut (= offset + length/2)
+			// lands 3 bytes before Record 3's header (inside Record 2's SNI prefix).
+			newOffset = offset + 2
+		} else {
+			payloadSNIStart := offset - 5
+			for _, cut := range cuts {
+				if cut <= payloadSNIStart {
+					newOffset += 5
+				}
 			}
 		}
 	}

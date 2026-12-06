@@ -2,7 +2,6 @@ package proxy
 
 import (
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"log/slog"
 	"net"
@@ -17,7 +16,6 @@ import (
 
 const (
 	tlsRecordHandshake byte = 0x16
-	tlsRecordAlert     byte = 0x15
 )
 
 // GetHeader reads the initial payload from conn, reassembling a full TLS ClientHello record if present.
@@ -149,6 +147,7 @@ func redirectTLS(client net.Conn, addr *net.TCPAddr, outbound *config.Outbound, 
 				slog.Debug("rejected non-TLS 1.3 connection", "domain", domain, "version", tls.VersionName(version))
 				return nil
 			}
+			header[2] = 0x04
 		}
 	}
 
@@ -161,7 +160,6 @@ func redirectTLS(client net.Conn, addr *net.TCPAddr, outbound *config.Outbound, 
 	}
 
 	port := addr.Port
-	retry := 5
 	for {
 		slog.Info("Redirect", "client", client.RemoteAddr(), "domain", domain, "port", port, "device", outbound.Device, "elapsed", time.Since(startTime))
 
@@ -174,21 +172,6 @@ func redirectTLS(client net.Conn, addr *net.TCPAddr, outbound *config.Outbound, 
 			}
 			if err == nil {
 				helloLen, err = conn.Read(serverHello[:])
-			}
-
-			if outbound.Hints.TCP&config.TCPHintOOB != 0 && retry > 0 {
-				if err != nil {
-					retry--
-					conn.Close()
-					continue
-				}
-				if helloLen > 5 && serverHello[0] == tlsRecordAlert {
-					alertVer := binary.BigEndian.Uint16(serverHello[1:3])
-					slog.Warn("TLS alert received, retrying", "domain", domain, "version", tls.VersionName(alertVer))
-					retry--
-					conn.Close()
-					continue
-				}
 			}
 
 			if err == nil {

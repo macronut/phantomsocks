@@ -1,4 +1,4 @@
-//go:build !linux && !windows
+//go:build !linux && !windows && !darwin
 
 package packet
 
@@ -9,6 +9,8 @@ import (
 
 	"github.com/macronut/phantomsocks/internal/netutil"
 )
+
+const tcpStateEstablished uint8 = 1
 
 // DialWithOption opens a TCP connection with optional local address and timeout.
 func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepalive bool, timeout time.Duration) (net.Conn, error) {
@@ -22,19 +24,13 @@ func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepal
 
 // GetOriginalDST returns the local TCP address of conn on non-Linux/non-Windows platforms.
 func GetOriginalDST(conn *net.TCPConn) (*net.TCPAddr, error) {
-	file, err := conn.File()
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
 	localAddr := conn.LocalAddr()
 	localTCPAddr, err := net.ResolveTCPAddr(localAddr.Network(), localAddr.String())
 	if err != nil {
 		return nil, err
 	}
 
-	return localTCPAddr, err
+	return localTCPAddr, nil
 }
 
 // SendWithOption writes payload directly when oob is nil; OOB/TOS/TTL options are no-ops on non-Linux platforms.

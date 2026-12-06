@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"syscall"
 	"time"
 )
 
@@ -43,7 +42,7 @@ func SetProxy(dev, address string, enabled bool) error {
 	return nil
 }
 
-// SetKeepAlive configures TCP keepalive parameters on Linux TCP connections.
+// SetKeepAlive configures TCP keepalive parameters on Linux TCP connections without switching conn to blocking mode.
 func SetKeepAlive(conn net.Conn) error {
 	if tlsConn, ok := conn.(*tls.Conn); ok {
 		conn = tlsConn.NetConn()
@@ -52,23 +51,12 @@ func SetKeepAlive(conn net.Conn) error {
 	if !ok {
 		return errors.New("not a TCP connection")
 	}
-	f, err := tcpConn.File()
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	fd := int(f.Fd())
-	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_KEEPALIVE, 1); err != nil {
-		return err
-	}
-	if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_KEEPIDLE, 10); err != nil {
-		return err
-	}
-	if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_KEEPCNT, 3); err != nil {
-		return err
-	}
-	return syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_KEEPINTVL, 5)
+	return tcpConn.SetKeepAliveConfig(net.KeepAliveConfig{
+		Enable:   true,
+		Idle:     10 * time.Second,
+		Interval: 5 * time.Second,
+		Count:    3,
+	})
 }
 
 // InstallService is a no-op on Linux.

@@ -25,10 +25,12 @@ var winDivertHintMap = selectHints(
 )
 
 var (
-	connWait4     [65536]uint32
-	connWait6     [65536]uint32
-	winDivertLock sync.Mutex
-	winDivert     *godivert.WinDivertHandle
+	connWait4        [65536]uint32
+	connWait6        [65536]uint32
+	connTFOInjected4 [65536]bool
+	connTFOInjected6 [65536]bool
+	winDivertLock    sync.Mutex
+	winDivert        *godivert.WinDivertHandle
 )
 
 type winDivertBackend struct {
@@ -37,9 +39,10 @@ type winDivertBackend struct {
 
 var defaultBackend Backend = winDivertBackend{}
 
-func (winDivertBackend) Name() string            { return "windivert" }
-func (winDivertBackend) Hints() map[string]Hints { return winDivertHintMap }
-func (winDivertBackend) SupportsInjection() bool { return true }
+func (winDivertBackend) Name() string               { return "windivert" }
+func (winDivertBackend) Hints() map[string]Hints    { return winDivertHintMap }
+func (winDivertBackend) SupportsInjection() bool    { return true }
+func (winDivertBackend) SupportsTFOInjection() bool { return true }
 
 func (b winDivertBackend) StartMonitor(devices []string) bool {
 	for i := 0; i < 65536; i++ {
@@ -98,6 +101,19 @@ func (b winDivertBackend) monitorWinDivert(layer uint8) {
 				srcPort = tcp.DstPort
 			} else {
 				srcPort = tcp.SrcPort
+				if pending := takePendingTFO(false, uint16(srcPort), ip.DstIP, uint16(tcp.DstPort)); pending != nil {
+					connInfo := &ConnectionInfo{IP: ip, TCP: *tcp}
+					count := 1
+					if pending.hint&TCPHintSYNX2 != 0 {
+						count = 2
+					}
+					_, hasCookie := tfoCookies.Load(ip.DstIP.String())
+					ip.TOS = 0
+					b.ModifyAndSendPacket(connInfo, pending.payload, TCPHintTFO, 0, count)
+					connWait4[srcPort] = pending.hint
+					connTFOInjected4[srcPort] = hasCookie && len(pending.payload) > 0
+					continue
+				}
 				addr := net.TCPAddr{IP: ip.DstIP, Port: int(tcp.DstPort)}
 				if result, ok := connSyn.Load(addr.String()); ok {
 					hint = result.(synInfo).Hint
@@ -129,39 +145,22 @@ func (b winDivertBackend) monitorWinDivert(layer uint8) {
 				if synack {
 					if hint&TCPHintTFO != 0 {
 						for _, op := range tcp.Options {
-							if op.OptionType == 34 {
-								tfoCookies.Store(ip.DstIP.String(), op.OptionData)
+							if op.OptionType == 34 && len(op.OptionData) > 0 {
+								cookie := make([]byte, len(op.OptionData))
+								copy(cookie, op.OptionData)
+								tfoCookies.Store(ip.DstIP.String(), cookie)
 							}
 						}
+						connInfo.tfoInjected = connTFOInjected4[srcPort]
 					}
 					connWait4[srcPort] = 0
-				} else if hint&TCPHintTFO != 0 {
-					if ip.TTL < 128 {
-						count := 1
-						if hint&TCPHintSYNX2 != 0 {
-							count = 2
-						}
-
-						tfoID := ip.TTL & 63
-						ip.TTL = 128
-						if tcp.SYN {
-							payload := tfoPayload[tfoID]
-							if payload != nil {
-								ip.TOS = 0
-								b.ModifyAndSendPacket(connInfo, payload, TCPHintTFO, 0, count)
-								connWait4[srcPort] = hint
-							} else {
-								connInfo = nil
-							}
-						} else {
-							ip.TOS = 0
-							b.ModifyAndSendPacket(connInfo, nil, TCPHintTFO, 0, count)
-							connInfo = nil
-						}
-					}
+					connTFOInjected4[srcPort] = false
+					winDivert.Send(divertPacket)
 				} else if hint&TCPHintSYNX2 != 0 {
 					winDivert.Send(divertPacket)
 					sendPacket(packet)
+				} else {
+					winDivert.Send(divertPacket)
 				}
 			} else {
 				winDivert.Send(divertPacket)
@@ -187,6 +186,19 @@ func (b winDivertBackend) monitorWinDivert(layer uint8) {
 				srcPort = tcp.DstPort
 			} else {
 				srcPort = tcp.SrcPort
+				if pending := takePendingTFO(true, uint16(srcPort), ip.DstIP, uint16(tcp.DstPort)); pending != nil {
+					connInfo := &ConnectionInfo{IP: ip, TCP: *tcp}
+					count := 1
+					if pending.hint&TCPHintSYNX2 != 0 {
+						count = 2
+					}
+					_, hasCookie := tfoCookies.Load(ip.DstIP.String())
+					ip.TrafficClass = 0
+					b.ModifyAndSendPacket(connInfo, pending.payload, TCPHintTFO, 0, count)
+					connWait6[srcPort] = pending.hint
+					connTFOInjected6[srcPort] = hasCookie && len(pending.payload) > 0
+					continue
+				}
 				addr := net.TCPAddr{IP: ip.DstIP, Port: int(tcp.DstPort)}
 				if result, ok := connSyn.Load(addr.String()); ok {
 					hint = result.(synInfo).Hint
@@ -218,39 +230,22 @@ func (b winDivertBackend) monitorWinDivert(layer uint8) {
 				if synack {
 					if hint&TCPHintTFO != 0 {
 						for _, op := range tcp.Options {
-							if op.OptionType == 34 {
-								tfoCookies.Store(ip.DstIP.String(), op.OptionData)
+							if op.OptionType == 34 && len(op.OptionData) > 0 {
+								cookie := make([]byte, len(op.OptionData))
+								copy(cookie, op.OptionData)
+								tfoCookies.Store(ip.DstIP.String(), cookie)
 							}
 						}
+						connInfo.tfoInjected = connTFOInjected6[srcPort]
 					}
 					connWait6[srcPort] = 0
-				} else if hint&TCPHintTFO != 0 {
-					if ip.HopLimit < 128 {
-						count := 1
-						if hint&TCPHintSYNX2 != 0 {
-							count = 2
-						}
-
-						tfoID := ip.HopLimit & 63
-						ip.HopLimit = 64
-						if tcp.SYN {
-							payload := tfoPayload[tfoID]
-							if payload != nil {
-								ip.TrafficClass = 0
-								b.ModifyAndSendPacket(connInfo, payload, TCPHintTFO, 0, count)
-								connWait6[srcPort] = hint
-							} else {
-								connInfo = nil
-							}
-						} else {
-							ip.TrafficClass = 0
-							b.ModifyAndSendPacket(connInfo, nil, TCPHintTFO, 0, count)
-							connInfo = nil
-						}
-					}
+					connTFOInjected6[srcPort] = false
+					winDivert.Send(divertPacket)
 				} else if hint&TCPHintSYNX2 != 0 {
 					winDivert.Send(divertPacket)
 					sendPacket(packet)
+				} else {
+					winDivert.Send(divertPacket)
 				}
 			} else {
 				winDivert.Send(divertPacket)
@@ -289,7 +284,6 @@ func (winDivertBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []
 	var tcpLayer *layers.TCP
 	if hint&TCPHintTFO != 0 {
 		tcpLayer = &connInfo.TCP
-		tcpLayer.Seq -= uint32(len(payload))
 		var cookie []byte
 		switch ip := ipLayer.(type) {
 		case *layers.IPv4:
@@ -308,11 +302,14 @@ func (winDivertBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []
 			}
 		}
 
+		if len(payload) > 0 {
+			tcpLayer.Seq -= uint32(len(payload))
+		}
 		tcpLayer.ECE = false
 		tcpLayer.CWR = false
 		tcpLayer.Options = append(connInfo.TCP.Options, layers.TCPOption{
 			OptionType:   34,
-			OptionLength: uint8(len(cookie)),
+			OptionLength: uint8(len(cookie) + 2),
 			OptionData:   cookie,
 		})
 	} else {
@@ -340,47 +337,47 @@ func (winDivertBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []
 }
 
 func (winDivertBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, *ConnectionInfo, error) {
-	addr := raddr.String()
-	timeout := time.Millisecond * time.Duration(cfg.Timeout)
-
-	if payload != nil {
-		tfoID := int(tfoSynID) % 64
-		tfoPayload[tfoID] = payload
-		defer func() {
-			tfoPayload[tfoID] = nil
-		}()
-	}
-
-	AddConn(addr, cfg.TCPHint)
-
-	conn, err := DialWithOption(
-		laddr, raddr,
-		int(cfg.MaxTTL), int(cfg.MTU),
-		cfg.TCPHint&TCPHintTFO != 0, cfg.TCPHint&TCPHintKeepAlive != 0,
-		timeout,
+	var (
+		conn net.Conn
+		err  error
 	)
-	if err != nil {
-		DelConn(raddr.String())
-		return nil, nil, err
+	if cfg.TCPHint&TCPHintTFO != 0 {
+		conn, err = dialWinDivertTFO(laddr, raddr, cfg, payload)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		addr := raddr.String()
+		timeout := time.Millisecond * time.Duration(cfg.Timeout)
+		AddConn(addr, cfg.TCPHint)
+
+		conn, err = DialWithOption(
+			laddr, raddr,
+			int(cfg.MaxTTL), int(cfg.MTU),
+			false, cfg.TCPHint&TCPHintKeepAlive != 0,
+			timeout,
+		)
+		if err != nil {
+			DelConn(addr)
+			return nil, nil, err
+		}
+		defer DelConn(addr)
 	}
 
-	laddr = conn.LocalAddr().(*net.TCPAddr)
+	local := conn.LocalAddr().(*net.TCPAddr)
 	if raddr.IP.To4() != nil {
 		select {
-		case connInfo := <-connInfo4[laddr.Port]:
-			DelConn(raddr.String())
+		case connInfo := <-connInfo4[local.Port]:
 			return conn, connInfo, nil
 		case <-time.After(time.Second):
 		}
 	} else {
 		select {
-		case connInfo := <-connInfo6[laddr.Port]:
-			DelConn(raddr.String())
+		case connInfo := <-connInfo6[local.Port]:
 			return conn, connInfo, nil
 		case <-time.After(time.Second):
 		}
 	}
 
-	DelConn(raddr.String())
 	return conn, nil, nil
 }

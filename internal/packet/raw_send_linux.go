@@ -45,19 +45,23 @@ func sendRawIPTCP(
 	defer conn.Close()
 
 	if hint&TCPHintTTL != 0 {
-		f, err := conn.File()
+		rawConn, err := conn.SyscallConn()
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		fd := int(f.Fd())
-		if network == "ip6:tcp" {
-			err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS, int(ttl))
-		} else {
-			err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TTL, int(ttl))
-		}
-		if err != nil {
+		var sockErr error
+		if err := rawConn.Control(func(rawFD uintptr) {
+			fd := int(rawFD)
+			if network == "ip6:tcp" {
+				sockErr = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS, int(ttl))
+			} else {
+				sockErr = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TTL, int(ttl))
+			}
+		}); err != nil {
 			return err
+		}
+		if sockErr != nil {
+			return sockErr
 		}
 	}
 
