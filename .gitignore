@@ -1,0 +1,29 @@
+# Binaries and build artifacts
+/phantomsocks
+/phantomsocks.exe
+*.exe
+*.test
+*.out
+dist/
+package/
+
+# Local runtime configs and rules (samples live under configs/)
+/config.json
+/*.conf
+/hosts
+*.local.json
+*.local.conf
+
+# TLS certificates and private keys
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

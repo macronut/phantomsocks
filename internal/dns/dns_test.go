@@ -1,0 +1,283 @@
+package dns
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+)
+
+func TestGetQName(t *testing.T) {
+	request := []byte{0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'w', 'w', 'w', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
+	name, qtype, end := GetQName(request)
+	if name != "www.example.com" || qtype != 1 || end != len(request) {
+		t.Fatalf("got %q, %d, %d", name, qtype, end)
+	}
+	for n := range request {
+		if name, _, _ := GetQName(request[:n]); name != "" {
+			t.Fatalf("accepted truncated request of length %d", n)
+		}
+	}
+	for _, name := range []string{strings.Repeat("a", 63) + ".example", strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)} {
+		request := PackRequest(name, 28, 123, "", 0)
+		got, kind, end := GetQName(request)
+		if got != name || kind != 28 || end != len(request) {
+			t.Fatalf("valid boundary name rejected: %q", name)
+		}
+	}
+	bad := append([]byte(nil), request...)
+	bad[12] = 64
+	if name, _, _ := GetQName(bad); name != "" {
+		t.Fatal("accepted oversized label")
+	}
+}
+
+func TestDNSResponseAddresses(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		kind uint16
+		ip   net.IP
+	}{
+		{"ipv4", 1, net.ParseIP("192.0.2.1").To4()},
+		{"ipv6", 28, net.ParseIP("2001:db8::1")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			request := PackRequest("example.com", tt.kind, 123, "", 0)
+			records := new(Records)
+			hint := &RecordAddresses{Addresses: []net.IP{tt.ip}}
+			if tt.kind == 1 {
+				records.IPv4Hint = hint
+			} else {
+				records.IPv6Hint = hint
+			}
+			response := records.BuildResponse(request, int(tt.kind), 60)
+			if binary.BigEndian.Uint16(response[:2]) != 123 || binary.BigEndian.Uint16(response[6:8]) != 1 {
+				t.Fatalf("bad DNS header: %x", response[:12])
+			}
+			answer := response[len(request):]
+			if binary.BigEndian.Uint16(answer[2:4]) != tt.kind || binary.BigEndian.Uint32(answer[6:10]) != 60 || !bytes.Equal(answer[12:], tt.ip) {
+				t.Fatalf("bad answer: %x", answer)
+			}
+			parsed := new(Records)
+			parsed.GetAnswers(response, ServerOptions{})
+			got := parsed.IPv4Hint
+			if tt.kind == 28 {
+				got = parsed.IPv6Hint
+			}
+			if got == nil || len(got.Addresses) != 1 || !got.Addresses[0].Equal(tt.ip) {
+				t.Fatalf("address not parsed: %+v", got)
+			}
+		})
+	}
+}
+
+func TestDNSFakeIPAndNegativeResponses(t *testing.T) {
+	request := PackRequest("example.com", 1, 123, "", 0)
+	response := (&Records{Index: 0x1234}).BuildResponse(request, 1, 60)
+	if !bytes.Equal(response[len(response)-4:], []byte{VirtualAddrPrefix, 0, 0x12, 0x34}) {
+		t.Fatalf("bad fake IP: %x", response)
+	}
+	for _, tt := range []struct {
+		name  string
+		build func([]byte, uint32) []byte
+		rcode byte
+	}{{"nodata", BuildNodata, 0}, {"nxdomain", BuildNxdomain, 3}} {
+		t.Run(tt.name, func(t *testing.T) {
+			response := tt.build(request, 60)
+			if response[3]&15 != tt.rcode || binary.BigEndian.Uint16(response[6:8]) != 0 || binary.BigEndian.Uint16(response[8:10]) != 1 {
+				t.Fatalf("invalid negative response: %x", response)
+			}
+		})
+	}
+}
+
+func TestDNSConcurrentResponseAndUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		records := &Records{IPv4Hint: &RecordAddresses{Addresses: []net.IP{net.IPv4(192, 0, 2, 1)}}}
+		request := PackRequest("example.com", 1, 123, "", 0)
+		response := records.BuildResponse(request, 1, 60)
+		if binary.BigEndian.Uint16(response[6:8]) != 1 || !bytes.Equal(response[len(response)-4:], []byte{192, 0, 2, 1}) {
+			t.Fatalf("invalid A response: %x", response)
+		}
+		var workers sync.WaitGroup
+		for range 4 {
+			workers.Go(func() {
+				for range 10000 {
+					records.BuildResponse(request, 1, 60)
+				}
+			})
+		}
+		workers.Go(func() {
+			for range 10000 {
+				records.GetAnswers(make([]byte, 12), ServerOptions{})
+			}
+		})
+		workers.Wait()
+	})
+}
+
+func TestPackRequestMultiQueryAndECS(t *testing.T) {
+	var opts ServerOptions
+	opts.ApplyHints("multi-query")
+	opts.ECS = "1.2.3.4"
+	opts.Compile()
+
+	if opts.Hints&(HintMultiQuery|HintECS) != (HintMultiQuery | HintECS) {
+		t.Fatalf("expected HintMultiQuery|HintECS, got %#x", opts.Hints)
+	}
+
+	const qtype uint16 = 28 // AAAA
+	req := PackRequestWithOptions("example.com", qtype, 0x1234, opts)
+
+	if binary.BigEndian.Uint16(req[4:6]) != 2 {
+		t.Fatalf("expected QDCOUNT=2, got %d", binary.BigEndian.Uint16(req[4:6]))
+	}
+	if binary.BigEndian.Uint16(req[10:12]) != 1 {
+		t.Fatalf("expected ARCOUNT=1, got %d", binary.BigEndian.Uint16(req[10:12]))
+	}
+	// Question 1: forward compression pointer 0xC012 -> offset 18 (Question 2 QNAME).
+	if binary.BigEndian.Uint16(req[12:14]) != 0xC012 {
+		t.Fatalf("expected forward pointer 0xC012 at offset 12, got %#x", binary.BigEndian.Uint16(req[12:14]))
+	}
+	if binary.BigEndian.Uint16(req[14:16]) != qtype {
+		t.Fatalf("expected Question 1 QType=%d, got %d", qtype, binary.BigEndian.Uint16(req[14:16]))
+	}
+	// Question 2 starts at offset 18 with uncompressed qname and the same QType as Question 1.
+	qname := PackQName("example.com")
+	q2NameEnd := 18 + len(qname)
+	if !bytes.Equal(req[18:q2NameEnd], qname) {
+		t.Fatalf("expected uncompressed qname at offset 18, got %x", req[18:q2NameEnd])
+	}
+	if binary.BigEndian.Uint16(req[q2NameEnd:q2NameEnd+2]) != qtype {
+		t.Fatalf("expected Question 2 QType=%d (matching Question 1), got %d", qtype, binary.BigEndian.Uint16(req[q2NameEnd:q2NameEnd+2]))
+	}
+	// Pre-encoded ECS record appended immediately after Question 2.
+	ecsStart := q2NameEnd + 4
+	if !bytes.Equal(req[ecsStart:], opts.ECSRecord) {
+		t.Fatalf("expected pre-encoded ECS record %x, got %x", opts.ECSRecord, req[ecsStart:])
+	}
+}
+
+func TestDNSFilterPDAndBadSubnet(t *testing.T) {
+	request := PackRequest("example.com", 1, 42, "", 0)
+	src := &Records{IPv4Hint: &RecordAddresses{Addresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(192, 0, 2, 9)}}}
+	response := src.BuildResponse(request, 1, 60)
+
+	opts := ParseOptions("badsubnet=127.0.0.0/8")
+	if opts.Hints&HintFilter != HintBadSubnet {
+		t.Fatalf("expected HintBadSubnet, got %#x", opts.Hints)
+	}
+
+	var parsed Records
+	parsed.GetAnswers(response, opts)
+	if parsed.IPv4Hint == nil || len(parsed.IPv4Hint.Addresses) != 1 {
+		t.Fatalf("expected 1 filtered address, got %+v", parsed.IPv4Hint)
+	}
+	want := net.IPv4(192, 0, 2, 9)
+	if !parsed.IPv4Hint.Addresses[0].Equal(want) {
+		t.Fatalf("got %v, want %v", parsed.IPv4Hint.Addresses[0], want)
+	}
+
+	pdOpts := ParseOptions("pd=2001:db8")
+	if pdOpts.Hints&HintPD == 0 {
+		t.Fatalf("expected HintPD, got %#x", pdOpts.Hints)
+	}
+	req6 := PackRequest("example.com", 28, 43, "", 0)
+	src6 := &Records{IPv6Hint: &RecordAddresses{Addresses: []net.IP{net.ParseIP("::1")}}}
+	resp6 := src6.BuildResponse(req6, 28, 60)
+	var parsed6 Records
+	parsed6.GetAnswers(resp6, pdOpts)
+	if parsed6.IPv6Hint == nil || len(parsed6.IPv6Hint.Addresses) != 1 || !parsed6.IPv6Hint.Addresses[0].Equal(net.ParseIP("2001:db8::1")) {
+		t.Fatalf("unexpected PD-filtered IPv6 answers: %+v", parsed6.IPv6Hint)
+	}
+}
+
+func TestGetNameSafetyAndCompression(t *testing.T) {
+	// 63-byte label followed by compressed pointer to "example.com".
+	label63 := strings.Repeat("a", 63)
+	var msg []byte
+	msg = append(msg, PackQName("example.com")...) // offset 0
+	secondOffset := len(msg)
+	msg = append(msg, 63)
+	msg = append(msg, label63...)
+	msg = append(msg, 0xC0, 0x00) // pointer to offset 0
+
+	name, next := GetName(msg, secondOffset)
+	want := label63 + ".example.com"
+	if name != want || next != len(msg) {
+		t.Fatalf("GetName compressed = (%q, %d), want (%q, %d)", name, next, want, len(msg))
+	}
+
+	// Self-referential pointer loop must terminate safely without stack overflow.
+	loop := []byte{0xC0, 0x00}
+	if name, _ := GetName(loop, 0); name != "" {
+		t.Fatalf("expected empty name for pointer loop, got %q", name)
+	}
+
+	// Out-of-bounds and truncated inputs must not panic.
+	for _, tc := range []struct {
+		buf []byte
+		off int
+	}{
+		{nil, 0},
+		{[]byte{0xC0}, 0},
+		{[]byte{5, 'a', 'b'}, 0},
+		{[]byte{1, 'a', 0}, 10},
+		{[]byte{1, 'a', 0}, -1},
+	} {
+		if name, _ := GetName(tc.buf, tc.off); name != "" {
+			t.Fatalf("expected empty name for malformed input %x@%d, got %q", tc.buf, tc.off, name)
+		}
+	}
+}
+
+func TestDoHServerNameUsesHostname(t *testing.T) {
+	for _, tc := range []struct {
+		addr string
+		want string
+	}{
+		{"https://dns.example.com/dns-query", "dns.example.com"},
+		{"https://dns.example.com:8443/dns-query", "dns.example.com"},
+		{"https://1.1.1.1/dns-query?domain=cloudflare-dns.com", "cloudflare-dns.com"},
+	} {
+		up, err := NewUpstream("test", "", tc.addr)
+		if err != nil {
+			t.Fatalf("NewUpstream(%q): %v", tc.addr, err)
+		}
+		tr := up.httpClient.Transport.(*http.Transport)
+		if tr.TLSClientConfig.ServerName != tc.want {
+			t.Fatalf("NewUpstream(%q) ServerName = %q, want %q", tc.addr, tr.TLSClientConfig.ServerName, tc.want)
+		}
+	}
+}
+
+func TestUpstreamStringRedactsCredentialsAndQuery(t *testing.T) {
+	up, err := NewUpstream("doh", "", "https://alice:secret@dns.example.com/dns-query?token=topsecret&ecs=1.2.3.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := up.String()
+	if strings.Contains(got, "secret") || strings.Contains(got, "topsecret") {
+		t.Fatalf("Upstream.String leaked sensitive data: %q", got)
+	}
+	want := "https://alice:xxxxx@dns.example.com/dns-query"
+	if got != want {
+		t.Fatalf("Upstream.String() = %q, want %q", got, want)
+	}
+}
+
+func FuzzGetQName(f *testing.F) {
+	f.Add(PackRequest("example.com", 1, 123, "", 0))
+	f.Add([]byte{})
+	f.Add(make([]byte, 12))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		name, _, end := GetQName(data)
+		if name != "" && (end < 17 || end > len(data) || len(name) > 253) {
+			t.Fatalf("invalid parsed bounds: %q, %d", name, end)
+		}
+	})
+}

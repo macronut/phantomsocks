@@ -1,0 +1,28 @@
+{
+    "profiles": ["default.conf"],
+    "vaddrprefix": 6,
+    "dns": [
+        {
+            "name": "default",
+            "address": "udp://8.8.8.8:53"
+        }
+    ],
+    "inbounds": [
+        {
+            "name": "Socks",
+            "protocol": "socks",
+            "listen": "127.0.0.1:1080"
+        }
+    ],
+    "outbounds": [
+        {
+            "name": "default",
+            "dns": "default"
+        },
+        {
+            "name": "https",
+            "device": "eth0",
+            "hint": "https"
+        }
+    ]
+}

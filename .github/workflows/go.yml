@@ -1,0 +1,78 @@
+name: Go
+
+on:
+  workflow_call:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        go-version: stable
+
+    - name: Test
+      run: go test -race -timeout 2m ./...
+
+    - name: Build
+      run: |
+        sudo apt update && sudo apt install -y libpcap-dev
+        go build -v ./...
+        go build -v -tags pcap ./...
+        go build -v -tags rawsocket ./...
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        go-version: stable
+
+    - name: Test
+      run: go test -race -timeout 2m ./...
+
+    - name: Build
+      run: |
+        go build -v ./...
+        go build -v -tags pcap ./...
+        go build -v -tags windivert ./...
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        go-version: stable
+
+    - name: Test
+      run: go test -race -timeout 2m ./...
+
+    - name: Install libpcap
+      run: brew install libpcap
+
+    - name: Build
+      run: |
+        export CGO_CFLAGS="-I$(brew --prefix libpcap)/include"
+        export CGO_LDFLAGS="-L$(brew --prefix libpcap)/lib"
+        go build -v ./...
+        go build -v -tags pcap ./...

@@ -1,0 +1,87 @@
+package packet
+
+import "testing"
+
+func TestCurrentBackend(t *testing.T) {
+	b := Current()
+	if b == nil {
+		t.Fatal("Current() returned nil")
+	}
+	if b.Name() == "" {
+		t.Fatal("Current().Name() is empty")
+	}
+	hints := b.Hints()
+	if len(hints) == 0 {
+		t.Fatal("Current().Hints() is empty")
+	}
+	if hints["tcp-frag"].TCP != TCPHintFrag {
+		t.Fatalf("unexpected tcp-frag hint: got %+v", hints["tcp-frag"])
+	}
+	if hints["h3"].HTTP != HTTPHintHTTP3 || hints["h3"].UDP != UDPHintQUIC || hints["h3"].QUIC != 0 {
+		t.Fatalf("unexpected h3 hint: got %+v", hints["h3"])
+	}
+	if hints["ttl"].IP != IPHintTTL || hints["ttl"].TCP != TCPHintTTL || hints["ttl"].QUIC != 0 || hints["ttl"].UDP != 0 {
+		t.Fatalf("expected ttl to stay decoupled from UDP/QUIC, got %+v", hints["ttl"])
+	}
+	if hints["fronting"].HTTP != (HTTPHintStrip|HTTPHintFronting) || hints["fronting"].TCP != 0 {
+		t.Fatalf("expected fronting to imply strip, got %+v", hints["fronting"])
+	}
+	if hints["quic-ttl"].QUIC != (QUICHintFrag|QUICHintTTL) || hints["quic-ttl"].UDP != UDPHintQUIC || hints["quic-ttl"].TCP != 0 {
+		t.Fatalf("expected quic-ttl to imply quic-frag and UDPHintQUIC, got %+v", hints["quic-ttl"])
+	}
+	if hints["quic-rand"].QUIC != (QUICHintFrag|QUICHintRand) || hints["quic-rand"].UDP != UDPHintQUIC || hints["quic-rand"].TCP != 0 {
+		t.Fatalf("expected quic-rand to imply quic-frag and UDPHintQUIC without quic-ttl, got %+v", hints["quic-rand"])
+	}
+	if hints["quic-reverse"].QUIC != (QUICHintFrag|QUICHintReverse) || hints["quic-reverse"].UDP != UDPHintQUIC || hints["quic-reverse"].TCP != 0 {
+		t.Fatalf("expected quic-reverse to imply quic-frag and UDPHintQUIC, got %+v", hints["quic-reverse"])
+	}
+	if hints["quic"].UDP != UDPHintQUIC || hints["quic"].QUIC != 0 || hints["quic"].TCP != 0 || hints["quic"].HTTP != 0 {
+		t.Fatalf("expected quic to set only UDPHintQUIC, got %+v", hints["quic"])
+	}
+	if hints["quic-frag"].QUIC != QUICHintFrag || hints["quic-frag"].UDP != UDPHintQUIC || hints["quic-frag"].HTTP != 0 {
+		t.Fatalf("expected quic-frag to be standalone QUIC hint, got %+v", hints["quic-frag"])
+	}
+	if hints["tls-subfrag"].TLS != TLSHintSubFrag || hints["tls-subfrag"].TCP != 0 || hints["tls-subfrag"].UDP != 0 {
+		t.Fatalf("expected tls-subfrag to be standalone TLS hint, got %+v", hints["tls-subfrag"])
+	}
+	if hints["tls-diffver"].TLS != (TLSHintFrag|TLSHintDiffVer) || hints["tls-diffver"].TCP != 0 || hints["tls-diffver"].UDP != 0 {
+		t.Fatalf("expected tls-diffver to imply tls-frag, got %+v", hints["tls-diffver"])
+	}
+	if hints["quic-bogus"].QUIC != QUICHintBogus || hints["quic-bogus"].UDP != UDPHintQUIC || hints["quic-bogus"].TCP != 0 || hints["quic-bogus"].HTTP != 0 {
+		t.Fatalf("expected quic-bogus to be standalone QUIC hint, got %+v", hints["quic-bogus"])
+	}
+	if hints["quic-ack"].QUIC != QUICHintACK || hints["quic-ack"].UDP != UDPHintQUIC || hints["quic-ack"].TCP != 0 || hints["quic-ack"].HTTP != 0 {
+		t.Fatalf("expected quic-ack to be standalone QUIC hint, got %+v", hints["quic-ack"])
+	}
+	if b.Name() == "user" && b.SupportsInjection() {
+		t.Fatal("user backend should not report SupportsInjection() == true")
+	}
+	if b.Name() != "user" && !b.SupportsInjection() {
+		t.Fatalf("%s backend should report SupportsInjection() == true", b.Name())
+	}
+}
+
+func TestHintsMergeAndZero(t *testing.T) {
+	var h Hints
+	if !h.IsZero() {
+		t.Fatal("zero Hints should report IsZero() == true")
+	}
+	h.Merge(allHints["ttl"])
+	h.Merge(allHints["tls-frag"])
+	h.Merge(allHints["tls-subfrag"])
+	h.Merge(allHints["tls-diffver"])
+	h.Merge(allHints["quic-frag"])
+	h.Merge(allHints["quic-ttl"])
+	h.Merge(allHints["quic-rand"])
+	h.Merge(allHints["quic-reverse"])
+	h.Merge(allHints["quic-bogus"])
+	h.Merge(allHints["quic-ack"])
+	if h.IsZero() {
+		t.Fatal("merged Hints should not be zero")
+	}
+	wantTLS := TLSHintFrag | TLSHintSubFrag | TLSHintDiffVer
+	wantQUIC := QUICHintFrag | QUICHintTTL | QUICHintRand | QUICHintReverse | QUICHintBogus | QUICHintACK
+	if h.IP != IPHintTTL || h.TCP != TCPHintTTL || h.TLS != wantTLS || h.UDP != UDPHintQUIC || h.QUIC != wantQUIC || h.HTTP != 0 {
+		t.Fatalf("unexpected merged Hints: %+v", h)
+	}
+}

@@ -1,0 +1,317 @@
+package config
+
+import (
+	"bufio"
+	"cmp"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/macronut/phantomsocks/internal/dns"
+)
+
+const maxProfileLineBytes = 1024 * 1024
+
+// LoadProfile reads routing rules from a profile file into DefaultProfile.
+func LoadProfile(filename string) error {
+	conf, err := os.Open(filename)
+	if err != nil {
+		return err
+	}
+	defer conf.Close()
+
+	scanner := bufio.NewScanner(conf)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxProfileLineBytes)
+	currentOutbound := DefaultOutbound
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if len(line) == 0 || line[0] == '#' {
+			continue
+		}
+
+		l, _, _ := strings.Cut(line, "#")
+		key, val, hasEq := strings.Cut(l, "=")
+		if hasEq {
+			if err := applyProfileAssignment(line, l, key, val, currentOutbound); err != nil {
+				return err
+			}
+			continue
+		}
+		if key == "" {
+			continue
+		}
+		if section, ok := strings.CutPrefix(key, "["); ok {
+			if outbound, ok := outboundsMap[strings.TrimSuffix(section, "]")]; ok {
+				currentOutbound = outbound
+				slog.Debug("profile outbound", "section", key, "outbound", currentOutbound)
+			} else {
+				slog.Warn("invalid profile outbound", "section", key)
+			}
+			continue
+		}
+		addProfileRoute(key, currentOutbound)
+	}
+
+	if err := scanner.Err(); err != nil {
+		slog.Error("read profile failed", "file", filename, "err", err)
+		return err
+	}
+
+	slices.SortStableFunc(DefaultProfile.IPv4Ranges, func(a, b ipv4Range) int {
+		return cmp.Compare(a.start, b.start)
+	})
+	slices.SortStableFunc(DefaultProfile.IPv6Ranges, func(a, b ipv6Range) int {
+		return cmp.Compare(a.start, b.start)
+	})
+
+	slog.Info("loaded profile", "file", filename)
+	return nil
+}
+
+func applyProfileAssignment(line, entry, key, val string, currentOutbound *Outbound) error {
+	switch {
+	case key == "dns-min-ttl":
+		slog.Debug("profile dns-min-ttl", "line", line)
+		ttl, err := strconv.Atoi(val)
+		if err != nil {
+			slog.Error("invalid profile dns-min-ttl", "line", line, "err", err)
+			return err
+		}
+		dns.MinTTL = uint32(ttl)
+	case key == "subdomain":
+		depth, err := strconv.Atoi(val)
+		if err != nil {
+			slog.Error("invalid profile subdomain depth", "line", line, "err", err)
+			return err
+		}
+		SubdomainDepth = depth
+	case strings.HasSuffix(key, "]"):
+		if domain, kind, ok := strings.Cut(strings.TrimSuffix(key, "]"), "["); ok {
+			if records, ok := dns.Cache[domain]; ok {
+				var err error
+				switch kind {
+				case "cname":
+					records.CNAME = val
+				case "ech":
+					records.ECH, err = base64.StdEncoding.DecodeString(val)
+				}
+				if err != nil {
+					slog.Error("profile entry decode failed", "entry", entry, "err", err)
+				}
+			}
+		}
+	case strings.HasPrefix(val, "["):
+		quote := strings.TrimSuffix(strings.TrimPrefix(val, "["), "]")
+		if records, ok := dns.Cache[quote]; ok {
+			dns.Cache[key] = records
+		}
+		if outbound, ok := DefaultProfile.DomainMap[quote]; ok {
+			DefaultProfile.DomainMap[key] = outbound
+		}
+	default:
+		addProfileRecords(key, val, currentOutbound)
+	}
+	return nil
+}
+
+func addProfileRecords(key, val string, currentOutbound *Outbound) {
+	ip := net.ParseIP(key)
+	records := new(dns.Records)
+	if currentOutbound.Hints.IP&IPHintFakeIP != 0 {
+		records.Index = AddDNSLie(key, currentOutbound)
+		records.ALPN = currentOutbound.Hints.HTTP & HTTPHintALPN
+	}
+
+	for rawAddr := range strings.SplitSeq(val, ",") {
+		parsedIP := net.ParseIP(rawAddr)
+		if parsedIP == nil {
+			if result, ok := dns.Cache[rawAddr]; ok {
+				if result.IPv4Hint != nil {
+					if records.IPv4Hint == nil {
+						records.IPv4Hint = new(dns.RecordAddresses)
+					}
+					records.IPv4Hint.Addresses = append(records.IPv4Hint.Addresses, result.IPv4Hint.Addresses...)
+				}
+				if result.IPv6Hint != nil {
+					if records.IPv6Hint == nil {
+						records.IPv6Hint = new(dns.RecordAddresses)
+					}
+					records.IPv6Hint.Addresses = append(records.IPv6Hint.Addresses, result.IPv6Hint.Addresses...)
+				}
+			} else {
+				records.CNAME = rawAddr
+			}
+			continue
+		}
+
+		if ip4 := parsedIP.To4(); ip4 != nil {
+			if records.IPv4Hint == nil {
+				records.IPv4Hint = new(dns.RecordAddresses)
+			}
+			records.IPv4Hint.Addresses = append(records.IPv4Hint.Addresses, ip4)
+		} else {
+			if records.IPv6Hint == nil {
+				records.IPv6Hint = new(dns.RecordAddresses)
+			}
+			records.IPv6Hint.Addresses = append(records.IPv6Hint.Addresses, parsedIP)
+		}
+	}
+
+	target := key
+	if ip != nil {
+		target = ip.String()
+	}
+	DefaultProfile.DomainMap[target] = currentOutbound
+	dns.Cache[target] = records
+}
+
+func addProfileRoute(key string, currentOutbound *Outbound) {
+	if addr, err := net.ResolveTCPAddr("tcp", key); err == nil {
+		DefaultProfile.DomainMap[addr.String()] = currentOutbound
+		return
+	}
+
+	if prefix, err := netip.ParsePrefix(key); err == nil {
+		if prefix.Addr().Is4() {
+			length := uint32(1) << (32 - prefix.Bits())
+			start := binary.BigEndian.Uint32(prefix.Masked().Addr().AsSlice())
+			DefaultProfile.IPv4Ranges = append(
+				DefaultProfile.IPv4Ranges,
+				ipv4Range{start: start, end: start + length, outbound: currentOutbound},
+			)
+		} else if prefix.Addr().Is6() {
+			length := uint64(1) << (64 - prefix.Bits())
+			start := binary.BigEndian.Uint64(prefix.Masked().Addr().AsSlice()[:16])
+			DefaultProfile.IPv6Ranges = append(
+				DefaultProfile.IPv6Ranges,
+				ipv6Range{start: start, end: start + length, outbound: currentOutbound},
+			)
+		}
+		return
+	}
+
+	if ip := net.ParseIP(key); ip != nil {
+		DefaultProfile.DomainMap[ip.String()] = currentOutbound
+		return
+	}
+
+	if currentOutbound.DNS != nil || currentOutbound.Protocol != 0 {
+		DefaultProfile.DomainMap[key] = currentOutbound
+		dns.Cache[key] = new(dns.Records)
+	} else {
+		DefaultProfile.DomainMap[key] = nil
+	}
+}
+
+// LoadHosts reads tab-separated hosts entries into the DNS cache.
+func LoadHosts(filename string) error {
+	hosts, err := os.Open(filename)
+	if err != nil {
+		return err
+	}
+	defer hosts.Close()
+
+	scanner := bufio.NewScanner(hosts)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxProfileLineBytes)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if len(line) == 0 || line[0] == '#' {
+			continue
+		}
+
+		ipStr, name, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+
+		var records *dns.Records
+		if _, ok := dns.Cache[name]; ok {
+			continue
+		}
+
+		offset := 0
+		for range SubdomainDepth {
+			off := strings.Index(name[offset:], ".")
+			if off == -1 {
+				break
+			}
+			offset += off
+			if result, ok := dns.Cache[name[offset:]]; ok {
+				records = new(dns.Records)
+				*records = *result
+				dns.Cache[name] = records
+				continue
+			}
+			offset++
+		}
+
+		if records == nil {
+			records = new(dns.Records)
+		}
+
+		outbound, _ := DefaultProfile.GetOutbound(name)
+		if outbound != nil && !outbound.Hints.IsZero() {
+			records.Index = AddDNSLie(name, outbound)
+			records.ALPN = outbound.Hints.HTTP & HTTPHintALPN
+		}
+
+		ip := net.ParseIP(ipStr)
+		if ip == nil {
+			slog.Warn("invalid hosts IP", "ip", ipStr, "host", name)
+			continue
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			records.IPv4Hint = &dns.RecordAddresses{TTL: 0x7FFFFFFFFFFFFFFF, Addresses: []net.IP{ip4}}
+		} else {
+			records.IPv6Hint = &dns.RecordAddresses{TTL: 0x7FFFFFFFFFFFFFFF, Addresses: []net.IP{ip}}
+		}
+		dns.Cache[name] = records
+	}
+	if err := scanner.Err(); err != nil {
+		slog.Error("read hosts failed", "file", filename, "err", err)
+		return err
+	}
+
+	return nil
+}
+
+// GetPAC generates a Proxy Auto-Config script for address and profile.
+func GetPAC(address, profile string) string {
+	if profile == "" {
+		const tmpl = `function FindProxyForURL(url, host) {
+	return '%s';
+}`
+		return fmt.Sprintf(tmpl, address)
+	}
+
+	var rule strings.Builder
+	for host := range DefaultProfile.DomainMap {
+		fmt.Fprintf(&rule, "%q:1,\n", host)
+	}
+	const tmpl = `var proxy = 'SOCKS %s';
+var rules = {
+%s}
+function FindProxyForURL(url, host) {
+	if (rules[host] != undefined) {
+		return proxy;
+	}
+	for (var i = 0; i < %d; i++){
+		var dot = host.indexOf(".");
+		if (dot == -1) {return 'DIRECT';}
+		host = host.slice(dot);
+		if (rules[host] != undefined) {return proxy;}
+		host = host.slice(1);
+	}
+	return 'DIRECT';
+}
+`
+	return fmt.Sprintf(tmpl, address, rule.String(), SubdomainDepth)
+}
