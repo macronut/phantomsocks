@@ -3,7 +3,6 @@ package packet
 import (
 	"context"
 	"net"
-	"sync"
 	"syscall"
 	"time"
 
@@ -11,30 +10,15 @@ import (
 	"github.com/macronut/phantomsocks/internal/netutil"
 )
 
-var (
-	tfoCookies sync.Map
-	tfoPayload [64][]byte
-	tfoSynID   uint8
-)
+const tcpStateEstablished uint8 = 1
 
-// DialWithOption opens a TCP connection on Windows with optional TFO TTL tagging and keep-alive.
+// DialWithOption opens a TCP connection on Windows with optional keep-alive.
 func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepalive bool, timeout time.Duration) (net.Conn, error) {
 	d := net.Dialer{Timeout: timeout}
-	if tcpFastOpen || keepalive {
+	if keepalive {
 		d.Control = func(network, address string, c syscall.RawConn) error {
 			return c.Control(func(fd uintptr) {
-				f := syscall.Handle(fd)
-				if tcpFastOpen {
-					if raddr.IP.To4() == nil {
-						syscall.SetsockoptInt(f, syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS, int(tfoSynID)|64)
-					} else {
-						syscall.SetsockoptInt(f, syscall.IPPROTO_IP, syscall.IP_TTL, int(tfoSynID)|64)
-					}
-					tfoSynID++
-				}
-				if keepalive {
-					syscall.SetsockoptInt(f, syscall.SOL_SOCKET, syscall.SO_KEEPALIVE, 1)
-				}
+				syscall.SetsockoptInt(syscall.Handle(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE, 1)
 			})
 		}
 	}

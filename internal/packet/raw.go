@@ -91,19 +91,23 @@ func (rawBackend) SendUDPPacket(laddr, raddr *net.UDPAddr, payload []byte, ttl u
 	defer conn.Close()
 
 	if ttl != 0 {
-		f, err := conn.File()
+		rawConn, err := conn.SyscallConn()
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-		fd := int(f.Fd())
-		if network == "ip6:udp" {
-			err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS, int(ttl))
-		} else {
-			err = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TTL, int(ttl))
-		}
-		if err != nil {
+		var sockErr error
+		if err := rawConn.Control(func(rawFD uintptr) {
+			fd := int(rawFD)
+			if network == "ip6:udp" {
+				sockErr = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS, int(ttl))
+			} else {
+				sockErr = syscall.SetsockoptInt(fd, syscall.IPPROTO_IP, syscall.IP_TTL, int(ttl))
+			}
+		}); err != nil {
 			return err
+		}
+		if sockErr != nil {
+			return sockErr
 		}
 	}
 
@@ -124,14 +128,13 @@ func (rawBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payloa
 	}
 
 	laddr = conn.LocalAddr().(*net.TCPAddr)
-	f, err := conn.(*net.TCPConn).File()
+	rawConn, err := conn.(*net.TCPConn).SyscallConn()
 	if err != nil {
 		conn.Close()
 		return nil, nil, err
 	}
-	fd := int(f.Fd())
-	var connInfo ConnectionInfo
 
+	var connInfo ConnectionInfo
 	if raddr.IP.To4() == nil {
 		connInfo.IP = &layers.IPv6{
 			Version:      6,
@@ -155,46 +158,53 @@ func (rawBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payloa
 	connInfo.TCP.DstPort = layers.TCPPort(raddr.Port)
 	connInfo.TCP.SrcPort = layers.TCPPort(laddr.Port)
 
-	timestamp, _ := unix.GetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_TIMESTAMP)
-	var optionData [8]byte
-	binary.BigEndian.PutUint32(optionData[:], uint32(timestamp)-3600000)
-	connInfo.TCP.Options = []layers.TCPOption{
-		{
-			OptionType:   layers.TCPOptionKindTimestamps,
-			OptionLength: 8,
-			OptionData:   optionData[:],
-		},
-	}
+	var sockErr error
+	if err = rawConn.Control(func(rawFD uintptr) {
+		fd := int(rawFD)
 
-	if err = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR, unix.TCP_REPAIR_ON); err != nil {
+		timestamp, _ := unix.GetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_TIMESTAMP)
+		var optionData [8]byte
+		binary.BigEndian.PutUint32(optionData[:], uint32(timestamp)-3600000)
+		connInfo.TCP.Options = []layers.TCPOption{
+			{
+				OptionType:   layers.TCPOptionKindTimestamps,
+				OptionLength: 8,
+				OptionData:   optionData[:],
+			},
+		}
+
+		if sockErr = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR, unix.TCP_REPAIR_ON); sockErr != nil {
+			return
+		}
+		defer unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR, unix.TCP_REPAIR_OFF)
+
+		if sockErr = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR_QUEUE, 2); sockErr != nil {
+			return
+		}
+
+		var seq int
+		if seq, sockErr = unix.GetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_QUEUE_SEQ); sockErr != nil {
+			return
+		}
+		connInfo.TCP.Seq = uint32(seq) - 1
+
+		if sockErr = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR_QUEUE, 1); sockErr != nil {
+			return
+		}
+
+		var ack int
+		if ack, sockErr = unix.GetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_QUEUE_SEQ); sockErr != nil {
+			return
+		}
+		connInfo.TCP.Ack = uint32(ack)
+	}); err != nil {
 		conn.Close()
 		return nil, nil, err
 	}
-	defer unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR, unix.TCP_REPAIR_OFF)
-
-	if err = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR_QUEUE, 2); err != nil {
+	if sockErr != nil {
 		conn.Close()
-		return nil, nil, err
+		return nil, nil, sockErr
 	}
-
-	seq, err := unix.GetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_QUEUE_SEQ)
-	if err != nil {
-		conn.Close()
-		return nil, nil, err
-	}
-	connInfo.TCP.Seq = uint32(seq) - 1
-
-	if err = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR_QUEUE, 1); err != nil {
-		conn.Close()
-		return nil, nil, err
-	}
-
-	ack, err := unix.GetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_QUEUE_SEQ)
-	if err != nil {
-		conn.Close()
-		return nil, nil, err
-	}
-	connInfo.TCP.Ack = uint32(ack)
 	connInfo.TCP.Window = 32767
 
 	return conn, &connInfo, nil

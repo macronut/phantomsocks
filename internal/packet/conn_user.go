@@ -21,6 +21,9 @@ var userHintMap = selectHints(
 // ConnectionInfo is an empty placeholder in standard (non-injection) builds.
 type ConnectionInfo struct{}
 
+// TFOInjected always returns false in standard builds.
+func (info *ConnectionInfo) TFOInjected() bool { return false }
+
 // Seq returns 0 in standard builds.
 func (info *ConnectionInfo) Seq() uint32 { return 0 }
 

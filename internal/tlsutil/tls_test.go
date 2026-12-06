@@ -189,9 +189,16 @@ func TestFragmentClientHelloModes(t *testing.T) {
 
 	t.Run("tls_frag_matches_legacy_Fragment", func(t *testing.T) {
 		legacy := Fragment(hello, origOffset+origLen/2)
-		modern, _ := FragmentClientHello(hello, origOffset, origLen, FragmentOptions{SplitSNI: true})
+		modern, newOff := FragmentClientHello(hello, origOffset, origLen, FragmentOptions{SplitSNI: true})
 		if !bytes.Equal(modern, legacy) {
 			t.Fatal("FragmentClientHello(SplitSNI) diverged from Fragment")
+		}
+		if newOff != origOffset+2 {
+			t.Fatalf("FragmentClientHello(SplitSNI) offset = %d, want %d (origOffset+2)", newOff, origOffset+2)
+		}
+		_, subAndSplitOff := FragmentClientHello(hello, origOffset, origLen, FragmentOptions{SplitSNI: true, SubHeader: true})
+		if subAndSplitOff != origOffset+2 {
+			t.Fatalf("FragmentClientHello(SplitSNI|SubHeader) offset = %d, want %d (origOffset+2)", subAndSplitOff, origOffset+2)
 		}
 	})
 }

@@ -1,6 +1,13 @@
 package packet
 
-import "net"
+import (
+	"errors"
+	"net"
+	"time"
+)
+
+// ErrFastOpenFailed is returned when a TFO connection falls back to a normal 3-way handshake even after priming the cookie.
+var ErrFastOpenFailed = errors.New("fastopen connect failed")
 
 // Backend abstracts the active packet-capture / raw-injection implementation
 // (user, pcap, rawsocket, or windivert).
@@ -8,6 +15,7 @@ type Backend interface {
 	Name() string
 	Hints() map[string]Hints
 	SupportsInjection() bool
+	SupportsTFOInjection() bool
 	DefaultDevice() string
 	StartMonitor(devices []string) bool
 	DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, *ConnectionInfo, error)
@@ -20,6 +28,7 @@ type Backend interface {
 // baseBackend supplies default no-op implementations for optional backend capabilities.
 type baseBackend struct{}
 
+func (baseBackend) SupportsTFOInjection() bool                                    { return false }
 func (baseBackend) DefaultDevice() string                                         { return "" }
 func (baseBackend) StartMonitor(devices []string) bool                            { return false }
 func (baseBackend) SendUDPPacket(*net.UDPAddr, *net.UDPAddr, []byte, uint8) error { return nil }
@@ -29,4 +38,37 @@ func (baseBackend) RedirectDNS(func(qname string, request []byte) ([]byte, bool)
 // Current returns the active compiled Backend implementation.
 func Current() Backend {
 	return defaultBackend
+}
+
+// EnsureFastOpen verifies that conn is in deferred TCP Fast Open state (not yet TCP_ESTABLISHED).
+// When the first connection completed a normal 3-way handshake (state == 1) to prime the kernel's
+// TFO cookie cache, EnsureFastOpen closes conn and reconnects once so the peer receives data in SYN.
+func EnsureFastOpen(conn net.Conn, laddr, raddr *net.TCPAddr, ttl, mss int, keepalive bool, timeout time.Duration) (net.Conn, error) {
+	state, err := GetTCPState(conn)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+
+	if state != tcpStateEstablished {
+		return conn, nil
+	}
+
+	conn.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	conn, err = DialWithOption(laddr, raddr, ttl, mss, true, keepalive, timeout)
+	if err != nil {
+		return nil, err
+	}
+	state, err = GetTCPState(conn)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if state == tcpStateEstablished {
+		conn.Close()
+		return nil, ErrFastOpenFailed
+	}
+	return conn, nil
 }

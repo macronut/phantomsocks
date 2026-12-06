@@ -15,6 +15,9 @@ import (
 )
 
 const (
+	// TCP_ESTABLISHED in Linux <netinet/tcp.h>.
+	tcpStateEstablished uint8 = 1
+
 	soOriginalDst     = 80
 	ip6tSoOriginalDst = 80
 )
@@ -53,48 +56,73 @@ func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepal
 
 // GetOriginalDST queries SO_ORIGINAL_DST / IP6T_SO_ORIGINAL_DST for a transparently redirected Linux socket.
 func GetOriginalDST(conn *net.TCPConn) (*net.TCPAddr, error) {
-	file, err := conn.File()
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
 	localAddr := conn.LocalAddr()
 	localTCPAddr, err := net.ResolveTCPAddr(localAddr.Network(), localAddr.String())
 	if err != nil {
 		return nil, err
 	}
 
-	if localTCPAddr.IP.To4() == nil {
-		mtuInfo, err := syscall.GetsockoptIPv6MTUInfo(int(file.Fd()), syscall.IPPROTO_IPV6, ip6tSoOriginalDst)
-		if err != nil {
-			return nil, err
-		}
-
-		raw := mtuInfo.Addr
-		var ip net.IP = raw.Addr[:]
-		port := int(raw.Port&0xFF)<<8 | int(raw.Port&0xFF00)>>8
-		tcpAddr := net.TCPAddr{IP: ip, Port: port}
-
-		if tcpAddr.IP.Equal(localTCPAddr.IP) {
-			return nil, nil
-		}
-		return &tcpAddr, nil
-	}
-
-	raw, err := syscall.GetsockoptIPv6Mreq(int(file.Fd()), syscall.IPPROTO_IP, soOriginalDst)
+	rawConn, err := conn.SyscallConn()
 	if err != nil {
 		return nil, err
 	}
 
-	var ip net.IP = raw.Multiaddr[4:8]
-	port := int(raw.Multiaddr[2])<<8 | int(raw.Multiaddr[3])
-	tcpAddr := net.TCPAddr{IP: ip, Port: port}
+	var (
+		tcpAddr *net.TCPAddr
+		sockErr error
+	)
+	if err := rawConn.Control(func(fd uintptr) {
+		if localTCPAddr.IP.To4() == nil {
+			mtuInfo, err := syscall.GetsockoptIPv6MTUInfo(int(fd), syscall.IPPROTO_IPV6, ip6tSoOriginalDst)
+			if err != nil {
+				sockErr = err
+				return
+			}
 
-	if tcpAddr.IP.Equal(localTCPAddr.IP) {
-		return nil, nil
+			raw := mtuInfo.Addr
+			var ip net.IP = raw.Addr[:]
+			port := int(raw.Port&0xFF)<<8 | int(raw.Port&0xFF00)>>8
+			addr := net.TCPAddr{IP: ip, Port: port}
+			if !addr.IP.Equal(localTCPAddr.IP) {
+				tcpAddr = &addr
+			}
+			return
+		}
+
+		raw, err := syscall.GetsockoptIPv6Mreq(int(fd), syscall.IPPROTO_IP, soOriginalDst)
+		if err != nil {
+			sockErr = err
+			return
+		}
+
+		var ip net.IP = raw.Multiaddr[4:8]
+		port := int(raw.Multiaddr[2])<<8 | int(raw.Multiaddr[3])
+		addr := net.TCPAddr{IP: ip, Port: port}
+		if !addr.IP.Equal(localTCPAddr.IP) {
+			tcpAddr = &addr
+		}
+	}); err != nil {
+		return nil, err
 	}
-	return &tcpAddr, nil
+	if sockErr != nil {
+		return nil, sockErr
+	}
+	return tcpAddr, nil
+}
+
+func sendOOB(rawConn syscall.RawConn, data []byte) error {
+	var sendErr error
+	if err := rawConn.Write(func(fd uintptr) bool {
+		err := syscall.Sendto(int(fd), data, syscall.MSG_OOB, nil)
+		if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+			return false
+		}
+		sendErr = err
+		return true
+	}); err != nil {
+		return err
+	}
+	return sendErr
 }
 
 // SendWithOption temporarily applies TOS/TTL socket options and sends payload (optionally with MSG_OOB).
@@ -107,86 +135,125 @@ func SendWithOption(conn net.Conn, payload, oob []byte, tos, ttl int) error {
 		}
 		return nil
 	}
-	f, err := tcpConn.File()
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	fd := int(f.Fd())
-
-	sa, err := syscall.Getsockname(fd)
-	var opt, ttlOpt, tosOpt int
-
-	switch sa.(type) {
-	case *syscall.SockaddrInet4:
-		opt = syscall.IPPROTO_IP
-		ttlOpt = syscall.IP_TTL
-		tosOpt = syscall.IP_TOS
-	case *syscall.SockaddrInet6:
-		opt = syscall.IPPROTO_IPV6
-		ttlOpt = syscall.IPV6_UNICAST_HOPS
-		tosOpt = syscall.IPV6_TCLASS
-	}
-
-	if err == nil && tos != 0 {
-		err = syscall.SetsockoptInt(fd, opt, tosOpt, tos)
-	}
-	if err == nil && ttl != 0 {
-		err = syscall.SetsockoptInt(fd, opt, ttlOpt, ttl)
-	}
+	rawConn, err := tcpConn.SyscallConn()
 	if err != nil {
 		return err
 	}
 
-	syscall.SetNonblock(fd, false)
+	var (
+		opt, ttlOpt, tosOpt int
+		sockErr             error
+	)
+	if err := rawConn.Control(func(rawFD uintptr) {
+		fd := int(rawFD)
+		sa, err := syscall.Getsockname(fd)
+		if err != nil {
+			sockErr = err
+			return
+		}
+		switch sa.(type) {
+		case *syscall.SockaddrInet4:
+			opt = syscall.IPPROTO_IP
+			ttlOpt = syscall.IP_TTL
+			tosOpt = syscall.IP_TOS
+		case *syscall.SockaddrInet6:
+			opt = syscall.IPPROTO_IPV6
+			ttlOpt = syscall.IPV6_UNICAST_HOPS
+			tosOpt = syscall.IPV6_TCLASS
+		}
+		if tos != 0 {
+			if err := syscall.SetsockoptInt(fd, opt, tosOpt, tos); err != nil {
+				sockErr = err
+				return
+			}
+		}
+		if ttl != 0 {
+			if err := syscall.SetsockoptInt(fd, opt, ttlOpt, ttl); err != nil {
+				sockErr = err
+				return
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	if sockErr != nil {
+		return sockErr
+	}
 
+	restoreOptions := func() error {
+		if tos == 0 && ttl == 0 {
+			return nil
+		}
+		var restoreErr error
+		if err := rawConn.Control(func(rawFD uintptr) {
+			fd := int(rawFD)
+			if tos != 0 {
+				if err := syscall.SetsockoptInt(fd, opt, tosOpt, 0); err != nil {
+					restoreErr = err
+					return
+				}
+			}
+			if ttl != 0 {
+				if err := syscall.SetsockoptInt(fd, opt, ttlOpt, 64); err != nil {
+					restoreErr = err
+					return
+				}
+			}
+		}); err != nil {
+			return err
+		}
+		return restoreErr
+	}
+
+	var writeErr error
 	if oob != nil {
 		buf := make([]byte, len(payload)+1)
 		copy(buf, payload)
 		buf[len(payload)] = oob[0]
-		err = syscall.Sendto(fd, buf, syscall.MSG_OOB, nil)
-		if len(oob) > 1 {
-			err = syscall.Sendto(fd, oob[1:2], syscall.MSG_OOB, nil)
+		writeErr = sendOOB(rawConn, buf)
+		if writeErr == nil && len(oob) > 1 {
+			writeErr = sendOOB(rawConn, oob[1:2])
 		}
 	} else {
-		_, err = conn.Write(payload)
+		_, writeErr = conn.Write(payload)
 	}
 
-	syscall.SetNonblock(fd, true)
-
-	if err == nil && tos != 0 {
-		err = syscall.SetsockoptInt(fd, opt, tosOpt, 0)
+	restoreErr := restoreOptions()
+	if writeErr != nil {
+		return writeErr
 	}
-	if err == nil && ttl != 0 {
-		err = syscall.SetsockoptInt(fd, opt, ttlOpt, 64)
-	}
-
-	return err
+	return restoreErr
 }
 
-// GetTCPState returns the Linux TCP_INFO state byte for conn.
+// GetTCPState returns the Linux TCP_INFO state byte for conn without switching conn to blocking mode.
 func GetTCPState(conn net.Conn) (uint8, error) {
 	tcpConn, ok := conn.(*net.TCPConn)
 	if !ok {
 		return 0, nil
 	}
-	f, err := tcpConn.File()
+	rawConn, err := tcpConn.SyscallConn()
 	if err != nil {
 		return 0, err
 	}
-	defer f.Close()
-	fd := f.Fd()
 
-	var tcpInfo syscall.TCPInfo
-	size := unsafe.Sizeof(tcpInfo)
-	_, _, errno := syscall.Syscall6(
-		syscall.SYS_GETSOCKOPT, fd, syscall.SOL_TCP, syscall.TCP_INFO,
-		uintptr(unsafe.Pointer(&tcpInfo)), uintptr(unsafe.Pointer(&size)), 0,
+	var (
+		state   uint8
+		sockErr error
 	)
-	if errno != 0 {
-		return 0, fmt.Errorf("syscall failed. errno=%d", errno)
+	if err := rawConn.Control(func(fd uintptr) {
+		info, err := unix.GetsockoptTCPInfo(int(fd), unix.SOL_TCP, unix.TCP_INFO)
+		if err != nil {
+			sockErr = err
+			return
+		}
+		state = info.State
+	}); err != nil {
+		return 0, err
 	}
-	return tcpInfo.State, nil
+	if sockErr != nil {
+		return 0, sockErr
+	}
+	return state, nil
 }
 
 func setsockoptTCPMD5Sig(fd uintptr, s *unix.TCPMD5Sig) error {
@@ -209,12 +276,10 @@ func SendWithFakePayload(conn net.Conn, fakePayload, realPayload []byte, hint ui
 		return err
 	}
 	fakePayLen := len(fakePayload)
-	f, err := tcpConn.File()
+	rawConn, err := tcpConn.SyscallConn()
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	fd := f.Fd()
 
 	var pipeFds [2]int
 	if err := unix.Pipe(pipeFds[:]); err != nil {
@@ -236,42 +301,83 @@ func SendWithFakePayload(conn net.Conn, fakePayload, realPayload []byte, hint ui
 	defer unix.Munmap(mmapBuf)
 	copy(mmapBuf, fakePayload)
 
-	sa, _ := syscall.Getsockname(int(fd))
-	var opt, value int
+	var (
+		opt, value int
+		sockErr    error
+	)
+	if err := rawConn.Control(func(rawFD uintptr) {
+		fd := int(rawFD)
+		sa, _ := syscall.Getsockname(fd)
+		switch sa.(type) {
+		case *syscall.SockaddrInet4:
+			opt = syscall.IPPROTO_IP
+			value = syscall.IP_TTL
+		case *syscall.SockaddrInet6:
+			opt = syscall.IPPROTO_IPV6
+			value = syscall.IPV6_UNICAST_HOPS
+		}
 
-	switch sa.(type) {
-	case *syscall.SockaddrInet4:
-		opt = syscall.IPPROTO_IP
-		value = syscall.IP_TTL
-	case *syscall.SockaddrInet6:
-		opt = syscall.IPPROTO_IPV6
-		value = syscall.IPV6_UNICAST_HOPS
+		if hint&TCPHintTTL != 0 {
+			if err := unix.SetsockoptInt(fd, opt, value, ttl); err != nil {
+				sockErr = fmt.Errorf("set fake TTL failed: %w", err)
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	if sockErr != nil {
+		return sockErr
 	}
 
-	if hint&TCPHintTTL != 0 {
-		if err := unix.SetsockoptInt(int(fd), opt, value, ttl); err != nil {
-			return fmt.Errorf("set fake TTL failed: %w", err)
+	restoreTTL := func() error {
+		if hint&TCPHintTTL == 0 {
+			return nil
 		}
+		var restoreErr error
+		if err := rawConn.Control(func(rawFD uintptr) {
+			if err := unix.SetsockoptInt(int(rawFD), opt, value, 64); err != nil {
+				restoreErr = fmt.Errorf("set default TTL failed: %w", err)
+			}
+		}); err != nil {
+			return err
+		}
+		return restoreErr
 	}
 
 	iov := unix.Iovec{Base: &mmapBuf[0]}
 	iov.SetLen(fakePayLen)
 
 	if _, _, errno := unix.Syscall6(unix.SYS_VMSPLICE, uintptr(pipeFds[1]), uintptr(unsafe.Pointer(&iov)), 1, 2, 0, 0); errno != 0 {
+		_ = restoreTTL()
 		return fmt.Errorf("vmsplice failed: %w", errno)
 	}
-	if _, _, errno := unix.Syscall6(unix.SYS_SPLICE, uintptr(pipeFds[0]), 0, fd, 0, uintptr(fakePayLen), 0); errno != 0 {
-		return fmt.Errorf("splice failed: %w", errno)
+
+	remaining := fakePayLen
+	for remaining > 0 {
+		var spliceErr error
+		if err := rawConn.Write(func(fd uintptr) bool {
+			n, _, errno := unix.Syscall6(unix.SYS_SPLICE, uintptr(pipeFds[0]), 0, fd, 0, uintptr(remaining), unix.SPLICE_F_NONBLOCK)
+			if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
+				return false
+			}
+			if errno != 0 {
+				spliceErr = fmt.Errorf("splice failed: %w", errno)
+				return true
+			}
+			remaining -= int(n)
+			return true
+		}); err != nil {
+			_ = restoreTTL()
+			return err
+		}
+		if spliceErr != nil {
+			_ = restoreTTL()
+			return spliceErr
+		}
 	}
 
 	time.Sleep(80 * time.Millisecond)
 	copy(mmapBuf, realPayload[:fakePayLen])
 
-	if hint&TCPHintTTL != 0 {
-		if err := unix.SetsockoptInt(int(fd), opt, value, 64); err != nil {
-			return fmt.Errorf("set default TTL failed: %w", err)
-		}
-	}
-
-	return nil
+	return restoreTTL()
 }

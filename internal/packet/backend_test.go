@@ -1,6 +1,10 @@
 package packet
 
-import "testing"
+import (
+	"net"
+	"testing"
+	"time"
+)
 
 func TestCurrentBackend(t *testing.T) {
 	b := Current()
@@ -58,6 +62,35 @@ func TestCurrentBackend(t *testing.T) {
 	}
 	if b.Name() != "user" && !b.SupportsInjection() {
 		t.Fatalf("%s backend should report SupportsInjection() == true", b.Name())
+	}
+	if b.Name() == "windivert" && !b.SupportsTFOInjection() {
+		t.Fatal("windivert backend should report SupportsTFOInjection() == true")
+	}
+	if b.Name() != "windivert" && b.SupportsTFOInjection() {
+		t.Fatalf("%s backend should report SupportsTFOInjection() == false", b.Name())
+	}
+}
+
+func TestEnsureFastOpenNonTCPAndTFOInjected(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	got, err := EnsureFastOpen(c1, nil, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}, 0, 0, false, time.Second)
+	if err != nil {
+		t.Fatalf("EnsureFastOpen failed on non-TCP conn: %v", err)
+	}
+	if got != c1 {
+		t.Fatalf("EnsureFastOpen returned unexpected conn")
+	}
+
+	var nilInfo *ConnectionInfo
+	if nilInfo.TFOInjected() {
+		t.Fatal("nil ConnectionInfo should report TFOInjected() == false")
+	}
+	var zeroInfo ConnectionInfo
+	if zeroInfo.TFOInjected() {
+		t.Fatal("zero ConnectionInfo should report TFOInjected() == false")
 	}
 }
 
