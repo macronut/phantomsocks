@@ -4,8 +4,8 @@ A cross-platform proxy client/server for Linux/Windows/macOS with Pcap/RawSocket
 ```
 ./phantomsocks -h
 Usage of ./phantomsocks:
-  -log int
-    	LogLevel
+  -log string
+    	Log level (error, warn, info, debug, off) (default "error")
   -maxprocs int
     	MaxProcesses
   -install
@@ -24,6 +24,24 @@ Usage of ./phantomsocks:
     "vaddrprefix": 6,
     "proxy": "socks://address:port",
     "profiles": ["1.conf", "2.conf", "3.conf"],
+    "dns": [
+        {
+            "name": "default",
+            "address": "udp://8.8.8.8:53"
+        },
+        {
+            "name": "doh",
+            "address": "https://cloudflare-dns.com/dns-query"
+        },
+        {
+            "name": "dot",
+            "address": "tls://8.8.8.8:853"
+        },
+        {
+            "name": "ecs",
+            "address": "udp://8.8.8.8:53/?ecs=35.190.247.1"
+        }
+    ],
     "inbounds": [
         {
             "name": "dns",
@@ -49,25 +67,25 @@ Usage of ./phantomsocks:
     "outbounds": [
         {
             "name": "default",
-            "dns": "udp://8.8.8.8:53"
+            "dns": "default"
         },
         {
             "name": "https",
-            "dns": "udp://8.8.8.8:53",
+            "dns": "default",
             "device": "eth0",
             "hint": "https"
         },
         {
             "name": "doh",
-            "dns": "https://cloudflare-dns.com/dns-query"
+            "dns": "doh"
         },
         {
             "name": "dot",
-            "dns": "tls://8.8.8.8:853"
+            "dns": "dot"
         },
         {
             "name": "ecs",
-            "dns": "udp://8.8.8.8:53/?ecs=35.190.247.1"
+            "dns": "ecs"
         },
         {
             "name": "socks5",
@@ -76,7 +94,7 @@ Usage of ./phantomsocks:
         },
         {
             "name": "socks4",
-            "dns": "udp://8.8.8.8:53",
+            "dns": "default",
             "protocol": "socks4",
             "address": "127.0.0.1:1080"
         }
@@ -201,58 +219,30 @@ config.json:
   domain
 ```
 ## Installation
-go get github.com/macronut/phantomsocks
+```
+go install github.com/macronut/phantomsocks/cmd/phantomsocks@latest
+```
+
+Sample configuration files are located in `configs/` (`configs/config.json` and `configs/default.conf`).
 
 ## Compile
-cd $GOPATH/src/github.com/macronut/phantomsocks/
-
-go build
+```
+go build ./cmd/phantomsocks
+```
 
 ### pcap version
 static linking for pcap
 ```
 sudo apt-get install -y libpcap-dev
-go build -tags pcap -ldflags '-extldflags "-static"'
+go build -tags pcap -ldflags '-extldflags "-static"' ./cmd/phantomsocks
 ```
 ### raw socket version
 raw socket is Linux only
 ```
-go build -tags rawsocket
+go build -tags rawsocket ./cmd/phantomsocks
 ```
 ### windivert version
 windivert is Windows only
 ```
-env GOOS=windows GOARCH=amd64 go build -tags windivert
-```
-
-### cross & static compile pcap version on Ubuntu 18.04
-Install dependencies
-```
-apt-get install git autoconf automake bison build-essential flex gawk gettext gperf libtool pkg-config libpcap-dev
-```
-Download & uncompress tool-chain
-```
-cd ~/Downloads
-wget https://downloads.openwrt.org/releases/19.07.2/targets/ramips/mt7621/openwrt-sdk-19.07.2-ramips-mt7621_gcc-7.5.0_musl.Linux-x86_64.tar.xz
-tar -xJvf openwrt-sdk-19.07.2-ramips-mt7621_gcc-7.5.0_musl.Linux-x86_64.tar.xz
-```
-Set environment variable
-```
-export PATH=$PATH:~/Downloads/openwrt-sdk-19.07.2-ramips-mt7621_gcc-7.5.0_musl.Linux-x86_64/staging_dir/toolchain-mipsel_24kc_gcc-7.5.0_musl/bin: && export STAGING_DIR=~/Downloads/openwrt-sdk-19.07.2-ramips-mt7621_gcc-7.5.0_musl.Linux-x86_64/staging_dir/toolchain-mipsel_24kc_gcc-7.5.0_musl
-```
-Download & uncompress libpcap
-```
-wget https://www.tcpdump.org/release/libpcap-1.9.1.tar.gz
-tar -xzvf libpcap-1.9.1.tar.gz
-```
-Build libpcap
-```
-cd libpcap-1.9.1
-./configure --host=mipsel-openwrt-linux-musl --prefix='~/Downloads/openwrt-sdk-19.07.2-ramips-mt7621_gcc-7.5.0_musl.Linux-x86_64/staging_dir/toolchain-mipsel_24kc_gcc-7.5.0_musl'
-make && make install 
-```
-Build phantomsocks
-```
-cd ~/go/src/github.com/Macronut/phantomsocks
-env GOOS=linux GOARCH=mipsle CGO_ENABLED=1 CC='~/Downloads/openwrt-sdk-19.07.2-ramips-mt7621_gcc-7.5.0_musl.Linux-x86_64/staging_dir/toolchain-mipsel_24kc_gcc-7.5.0_musl/bin/mipsel-openwrt-linux-gcc'  go build  -ldflags '-extldflags "-static"'
+env GOOS=windows GOARCH=amd64 go build -tags windivert ./cmd/phantomsocks
 ```

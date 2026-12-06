@@ -1,6 +1,6 @@
 module github.com/macronut/phantomsocks
 
-go 1.18
+go 1.26.11
 
 require (
 	github.com/chai2010/winsvc v0.0.0-20200705094454-db7ec320025c

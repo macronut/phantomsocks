@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/go.yml
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [ linux, windows, darwin ]
+        goarch: [ amd64, arm64 ]
+        variant: [ standard ]
+        include:
+          - goos: linux
+            goarch: arm
+            variant: rawsocket
+          - goos: linux
+            goarch: mips
+            variant: rawsocket
+          - goos: linux
+            goarch: mipsle
+            variant: rawsocket
+          - goos: linux
+            goarch: amd64
+            variant: rawsocket
+          - goos: linux
+            goarch: arm64
+            variant: rawsocket
+          - goos: windows
+            goarch: amd64
+            variant: windivert
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - name: Build and package
+        shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          package_arch="$GOARCH"
+          if [ "$GOARCH" = arm ]; then
+            export GOARM=7,softfloat
+            package_arch=armv7
+          fi
+          name="phantomsocks-${GOOS}-${package_arch}-${VARIANT}"
+          mkdir -p "package/$name" dist
+          binary=phantomsocks
+          if [ "$GOOS" = windows ]; then binary=phantomsocks.exe; fi
+          tags=""
+          if [ "$VARIANT" != standard ]; then tags="$VARIANT"; fi
+          if [[ "$GOARCH" == mips* ]]; then export GOMIPS=softfloat; fi
+          go build -trimpath -tags "$tags" -ldflags "-s -w" -o "package/$name/$binary" ./cmd/phantomsocks
+          cp configs/config.json configs/default.conf README.md LICENSE "package/$name/"
+          if [ "$GOOS" = windows ]; then
+            (cd package && zip -r "../dist/$name.zip" "$name")
+          else
+            tar -czf "dist/$name.tar.gz" -C package "$name"
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}-${{ matrix.variant }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Publish release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          # Assemble assets in a draft before making the release public.
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --draft --generate-notes
+          fi
+          if [ "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" != true ]; then
+            echo "Release already published; existing assets will not be overwritten."
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" ./* --clobber
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            gh release edit "$RELEASE_TAG" --draft=false --prerelease
+          else
+            gh release edit "$RELEASE_TAG" --draft=false --latest
+          fi

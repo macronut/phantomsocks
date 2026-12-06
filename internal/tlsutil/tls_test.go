@@ -1,0 +1,344 @@
+package tlsutil
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"io"
+	"math/big"
+	"net"
+	"testing"
+	"time"
+)
+
+type captureConn struct {
+	*bytes.Reader
+	written bytes.Buffer
+}
+
+func (c *captureConn) Write(b []byte) (int, error)      { return c.written.Write(b) }
+func (c *captureConn) Close() error                     { return nil }
+func (c *captureConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *captureConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *captureConn) SetDeadline(time.Time) error      { return nil }
+func (c *captureConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *captureConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestTLSClientHello(t *testing.T) {
+	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		conn := &captureConn{Reader: bytes.NewReader(nil)}
+		client := tls.Client(conn, &tls.Config{ServerName: "example.com", MinVersion: version, MaxVersion: version})
+		// EOF is expected: capture a real ClientHello without a TLS server.
+		if err := client.Handshake(); err == nil {
+			t.Fatal("unexpected completed handshake")
+		}
+		hello := conn.written.Bytes()
+		offset, length, _ := GetSNI(hello)
+		if offset < 0 || offset+length > len(hello) || string(hello[offset:offset+length]) != "example.com" {
+			t.Fatalf("SNI not parsed: %d %d", offset, length)
+		}
+		if got := GetTLSVersion(hello); got != version {
+			t.Fatalf("TLS version: got %x, want %x", got, version)
+		}
+		for n := range hello {
+			off, size, _ := GetSNI(hello[:n])
+			if off < 0 || size < 0 || off+size > n {
+				t.Fatalf("invalid SNI bounds for prefix %d", n)
+			}
+		}
+	}
+}
+
+type parsedTLSRecord struct {
+	contentType byte
+	version     uint16
+	payload     []byte
+}
+
+func parseTLSRecords(t *testing.T, data []byte) []parsedTLSRecord {
+	t.Helper()
+	var records []parsedTLSRecord
+	for off := 0; off < len(data); {
+		if off+5 > len(data) {
+			t.Fatalf("truncated record header at offset %d", off)
+		}
+		recLen := int(binary.BigEndian.Uint16(data[off+3 : off+5]))
+		if off+5+recLen > len(data) {
+			t.Fatalf("truncated record payload at offset %d: need %d, have %d", off, recLen, len(data)-off-5)
+		}
+		records = append(records, parsedTLSRecord{
+			contentType: data[off],
+			version:     binary.BigEndian.Uint16(data[off+1 : off+3]),
+			payload:     data[off+5 : off+5+recLen],
+		})
+		off += 5 + recLen
+	}
+	return records
+}
+
+func captureClientHello(t *testing.T, sni string, version uint16) []byte {
+	t.Helper()
+	conn := &captureConn{Reader: bytes.NewReader(nil)}
+	client := tls.Client(conn, &tls.Config{ServerName: sni, MinVersion: version, MaxVersion: version})
+	_ = client.Handshake()
+	hello := conn.written.Bytes()
+	if len(hello) < 10 {
+		t.Fatalf("failed to capture ClientHello: len=%d", len(hello))
+	}
+	return append([]byte(nil), hello...)
+}
+
+func generateSelfSignedCert(t *testing.T, host string) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: host},
+		DNSNames:     []string{host},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}
+}
+
+func TestFragmentClientHelloModes(t *testing.T) {
+	hello := captureClientHello(t, "www.example.com", tls.VersionTLS13)
+	origOffset, origLen, _ := GetSNI(hello)
+	if origLen == 0 {
+		t.Fatal("expected SNI in captured ClientHello")
+	}
+	origPayload := hello[5:]
+	origVer := binary.BigEndian.Uint16(hello[1:3])
+
+	t.Run("sub_header_fragmentation", func(t *testing.T) {
+		out, newOff := FragmentClientHello(hello, origOffset, origLen, FragmentOptions{SubHeader: true})
+		recs := parseTLSRecords(t, out)
+		if len(recs) != 2 {
+			t.Fatalf("expected 2 records, got %d", len(recs))
+		}
+		if len(recs[0].payload) >= 4 || len(recs[0].payload) == 0 {
+			t.Fatalf("first record payload len=%d, want 1..3", len(recs[0].payload))
+		}
+		if recs[0].version != origVer || recs[1].version != origVer {
+			t.Fatalf("unexpected record versions: %#x %#x, want %#x", recs[0].version, recs[1].version, origVer)
+		}
+		if !bytes.Equal(append(append([]byte(nil), recs[0].payload...), recs[1].payload...), origPayload) {
+			t.Fatal("reassembled payload mismatch")
+		}
+		if string(out[newOff:newOff+origLen]) != "www.example.com" {
+			t.Fatalf("updated SNI offset mismatch: got %q", string(out[newOff:newOff+origLen]))
+		}
+	})
+
+	t.Run("different_version_fragments", func(t *testing.T) {
+		out, _ := FragmentClientHello(hello, origOffset, origLen, FragmentOptions{DiffVersions: true})
+		recs := parseTLSRecords(t, out)
+		if len(recs) != 2 {
+			t.Fatalf("expected 2 records, got %d", len(recs))
+		}
+		if recs[0].version != 0x0303 || recs[1].version != 0x0301 {
+			t.Fatalf("versions=%#x,%#x, want 0x0303,0x0301", recs[0].version, recs[1].version)
+		}
+		if !bytes.Equal(append(append([]byte(nil), recs[0].payload...), recs[1].payload...), origPayload) {
+			t.Fatal("reassembled payload mismatch")
+		}
+	})
+
+	t.Run("combined_sub_header_split_sni_diff_versions", func(t *testing.T) {
+		out, _ := FragmentClientHello(hello, origOffset, origLen, FragmentOptions{
+			SplitSNI:     true,
+			SubHeader:    true,
+			DiffVersions: true,
+		})
+		recs := parseTLSRecords(t, out)
+		if len(recs) != 3 {
+			t.Fatalf("expected 3 records, got %d", len(recs))
+		}
+		if len(recs[0].payload) >= 4 || len(recs[0].payload) == 0 {
+			t.Fatalf("first record payload len=%d, want 1..3", len(recs[0].payload))
+		}
+		if recs[0].version != 0x0303 || recs[1].version != 0x0301 || recs[2].version != 0x0301 {
+			t.Fatalf("versions=%#x,%#x,%#x, want 0x0303,0x0301,0x0301",
+				recs[0].version, recs[1].version, recs[2].version)
+		}
+		var reassembled []byte
+		for _, r := range recs {
+			reassembled = append(reassembled, r.payload...)
+		}
+		if !bytes.Equal(reassembled, origPayload) {
+			t.Fatal("reassembled payload mismatch")
+		}
+	})
+
+	t.Run("tls_frag_matches_legacy_Fragment", func(t *testing.T) {
+		legacy := Fragment(hello, origOffset+origLen/2)
+		modern, _ := FragmentClientHello(hello, origOffset, origLen, FragmentOptions{SplitSNI: true})
+		if !bytes.Equal(modern, legacy) {
+			t.Fatal("FragmentClientHello(SplitSNI) diverged from Fragment")
+		}
+	})
+}
+
+func TestFragmentClientHelloEndToEndHandshake(t *testing.T) {
+	const host = "frag.example.com"
+	cert := generateSelfSignedCert(t, host)
+
+	modes := []struct {
+		name string
+		opts FragmentOptions
+	}{
+		{"subfrag", FragmentOptions{SubHeader: true}},
+		{"diffver", FragmentOptions{DiffVersions: true}},
+		{"subfrag_diffver", FragmentOptions{SubHeader: true, DiffVersions: true}},
+		{"frag_subfrag_diffver", FragmentOptions{SplitSNI: true, SubHeader: true, DiffVersions: true}},
+	}
+
+	for _, ver := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		for _, mode := range modes {
+			t.Run(tls.VersionName(ver)+"/"+mode.name, func(t *testing.T) {
+				cRaw, proxyC := net.Pipe()
+				proxyS, sRaw := net.Pipe()
+				defer cRaw.Close()
+				defer proxyC.Close()
+				defer proxyS.Close()
+				defer sRaw.Close()
+
+				// Transparent proxy rewriting only the initial ClientHello record layer (no MITM).
+				go func() {
+					buf := make([]byte, 4096)
+					n, err := proxyC.Read(buf)
+					if err != nil {
+						return
+					}
+					hello := buf[:n]
+					off, length, _ := GetSNI(hello)
+					rewritten, _ := FragmentClientHello(hello, off, length, mode.opts)
+					if _, err := proxyS.Write(rewritten); err != nil {
+						return
+					}
+					go io.Copy(proxyS, proxyC)
+					io.Copy(proxyC, proxyS)
+				}()
+
+				serverErr := make(chan error, 1)
+				go func() {
+					srv := tls.Server(sRaw, &tls.Config{
+						Certificates: []tls.Certificate{cert},
+						MinVersion:   ver,
+						MaxVersion:   ver,
+					})
+					if err := srv.Handshake(); err != nil {
+						serverErr <- err
+						return
+					}
+					if srv.ConnectionState().ServerName != host {
+						serverErr <- io.ErrUnexpectedEOF
+						return
+					}
+					_, err := srv.Write([]byte("pong"))
+					serverErr <- err
+				}()
+
+				cli := tls.Client(cRaw, &tls.Config{
+					ServerName:         host,
+					InsecureSkipVerify: true,
+					MinVersion:         ver,
+					MaxVersion:         ver,
+				})
+				if err := cli.Handshake(); err != nil {
+					t.Fatalf("client Handshake failed: %v", err)
+				}
+				reply := make([]byte, 4)
+				if _, err := io.ReadFull(cli, reply); err != nil {
+					t.Fatalf("client Read failed: %v", err)
+				}
+				if string(reply) != "pong" {
+					t.Fatalf("reply=%q, want pong", string(reply))
+				}
+				if err := <-serverErr; err != nil {
+					t.Fatalf("server error: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestGetHostAndGetRequestHost(t *testing.T) {
+	tests := []struct {
+		name        string
+		input       string
+		wantHost    string
+		wantReqHost string
+	}{
+		{
+			name:        "standard_http11",
+			input:       "GET /index.html HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n",
+			wantHost:    "example.com",
+			wantReqHost: "example.com",
+		},
+		{
+			name:        "lowercase_with_port_and_ows",
+			input:       "GET / HTTP/1.1\r\nhost:\t  sub.example.com:8080  \r\n\r\n",
+			wantHost:    "sub.example.com:8080",
+			wantReqHost: "sub.example.com:8080",
+		},
+		{
+			name:        "ignores_host_in_post_body",
+			input:       "POST /upload HTTP/1.1\r\nContent-Length: 24\r\n\r\nHost: body.example.com\r\n",
+			wantHost:    "",
+			wantReqHost: "",
+		},
+		{
+			name:        "body_chunk_starting_with_host",
+			input:       "Host: body.example.com\r\nmore data\r\n",
+			wantHost:    "body.example.com",
+			wantReqHost: "",
+		},
+		{
+			name:        "truncated_without_newline",
+			input:       "GET / HTTP/1.1\r\nHost: partial.example",
+			wantHost:    "",
+			wantReqHost: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := []byte(tt.input)
+			off, length := GetHost(b)
+			got := ""
+			if length > 0 {
+				got = string(b[off : off+length])
+			}
+			if got != tt.wantHost {
+				t.Fatalf("GetHost=%q (off=%d len=%d), want %q", got, off, length, tt.wantHost)
+			}
+
+			rOff, rLen := GetRequestHost(b)
+			gotReq := ""
+			if rLen > 0 {
+				gotReq = string(b[rOff : rOff+rLen])
+			}
+			if gotReq != tt.wantReqHost {
+				t.Fatalf("GetRequestHost=%q, want %q", gotReq, tt.wantReqHost)
+			}
+		})
+	}
+}
