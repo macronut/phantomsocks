@@ -201,6 +201,7 @@ func startService() {
 	config.PassiveMode = passiveMode
 	config.CreateDNS(proxyConfig.DNS)
 	devices := config.CreateOutbounds(proxyConfig.Outbounds)
+	defer config.CloseOutbounds()
 
 	for _, filename := range proxyConfig.Profiles {
 		if err := config.LoadProfile(filename); err != nil {

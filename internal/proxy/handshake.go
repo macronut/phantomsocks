@@ -34,6 +34,32 @@ func DialStrip(outbound *config.Outbound, host, fronting string) (*tls.Conn, err
 		conf.ServerName = fronting
 	}
 
+	if isTunnelOutbound(outbound) {
+		if outbound.Tunnel == nil {
+			return nil, errors.New("tunnel outbound not initialized")
+		}
+		ap := netutil.TCPAddrPort(addr)
+		if !ap.IsValid() || !ap.Addr().Is6() {
+			return nil, errors.New("tunnel requires an IPv6 destination")
+		}
+		ctx := context.Background()
+		var cancel context.CancelFunc
+		if outbound.Timeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, time.Millisecond*time.Duration(outbound.Timeout))
+			defer cancel()
+		}
+		rawConn, err := outbound.Tunnel.DialTCP(ctx, ap)
+		if err != nil {
+			return nil, err
+		}
+		tlsConn := tls.Client(rawConn, conf)
+		if err := tlsConn.Handshake(); err != nil {
+			rawConn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
+
 	return tls.Dial("tcp", addr.String(), conf)
 }
 
@@ -57,7 +83,7 @@ func Handshake(outbound *config.Outbound, conn net.Conn, synPacket *packet.Conne
 	)
 
 	switch outbound.Protocol {
-	case config.ProtocolDirect, config.ProtocolRedirect, config.ProtocolNAT64:
+	case config.ProtocolDirect, config.ProtocolRedirect, config.ProtocolNAT64, config.Protocol6in4, config.Protocol6to4:
 	case config.ProtocolHTTP:
 		proxySeq, err = handshakeHTTP(outbound, conn, synPacket, host, port, tcpHint)
 	case config.ProtocolHTTPS:
@@ -269,6 +295,19 @@ func DialUDPWithDeadline(outbound *config.Outbound, host string, port int, deadl
 			laddr = &net.UDPAddr{IP: localTCP.IP}
 		}
 		return net.DialUDP("udp", laddr, &net.UDPAddr{IP: raddr.IP, Port: raddr.Port})
+	case config.Protocol6in4, config.Protocol6to4:
+		if outbound.Tunnel == nil {
+			return nil, errors.New("tunnel outbound not initialized")
+		}
+		start := rand.IntN(len(raddrs))
+		for i := range len(raddrs) {
+			ap := netutil.TCPAddrPort(raddrs[(i+start)%len(raddrs)])
+			if !ap.IsValid() || !ap.Addr().Is6() {
+				continue
+			}
+			return outbound.Tunnel.DialUDP(ap)
+		}
+		return nil, errors.New("tunnel requires an IPv6 destination")
 	case config.ProtocolSOCKS5:
 		if host == "" {
 			return nil, errInvalidProxy

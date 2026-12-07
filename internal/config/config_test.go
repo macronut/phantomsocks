@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"strings"
 	"testing"
@@ -173,5 +174,72 @@ func TestOutboundLogValueRedactsAuthorization(t *testing.T) {
 	}
 	if !strings.Contains(out, "outbound.protocol=http") || !strings.Contains(out, "outbound.address=127.0.0.1:8080") {
 		t.Fatalf("unexpected Outbound LogValue output: %s", out)
+	}
+}
+
+func TestTunnelOutboundConfig(t *testing.T) {
+	prevProfile := DefaultProfile
+	prevOutbound := DefaultOutbound
+	prevOutbounds := outboundsMap
+	prevDNS := dnsMap
+	t.Cleanup(func() {
+		CloseOutbounds()
+		DefaultProfile = prevProfile
+		DefaultOutbound = prevOutbound
+		outboundsMap = prevOutbounds
+		dnsMap = prevDNS
+	})
+
+	raw := `[
+		{
+			"name": "he-6in4",
+			"protocol": "6in4",
+			"device": "eth0",
+			"address": "203.0.113.26",
+			"mtu": 1280,
+			"tunnel": {
+				"ip6addr": "2001:db8:1::2/64",
+				"tunnel_id": "123456",
+				"username": "alice",
+				"update_key": "secret",
+				"interval": 300
+			}
+		},
+		{
+			"name": "auto-6to4",
+			"protocol": "6to4",
+			"device": "eth0"
+		}
+	]`
+
+	var cfgs []OutboundConfig
+	if err := json.Unmarshal([]byte(raw), &cfgs); err != nil {
+		t.Fatalf("unmarshal OutboundConfig: %v", err)
+	}
+	if cfgs[0].Tunnel == nil || cfgs[0].Tunnel.IP6Addr != "2001:db8:1::2/64" || cfgs[0].Tunnel.TunnelID != "123456" || cfgs[0].Tunnel.UpdateKey != "secret" || cfgs[0].Tunnel.Interval != 300 {
+		t.Fatalf("unexpected 6in4 OutboundConfig: %+v, Tunnel=%+v", cfgs[0], cfgs[0].Tunnel)
+	}
+
+	CreateOutbounds(cfgs)
+	ob6in4 := GetOutboundByName("he-6in4")
+	if ob6in4 == nil || ob6in4.Protocol != Protocol6in4 {
+		t.Fatalf("unexpected 6in4 outbound: %+v", ob6in4)
+	}
+	if ob6in4.Hints.IP&IPHintIPv6 == 0 || ob6in4.Hints.IP&IPHintIPv4 != 0 {
+		t.Fatalf("6in4 outbound should default to IPHintIPv6, got %#x", ob6in4.Hints.IP)
+	}
+	if protocolName(ob6in4.Protocol) != "6in4" {
+		t.Fatalf("protocolName(Protocol6in4) = %q, want 6in4", protocolName(ob6in4.Protocol))
+	}
+
+	ob6to4 := GetOutboundByName("auto-6to4")
+	if ob6to4 == nil || ob6to4.Protocol != Protocol6to4 {
+		t.Fatalf("unexpected 6to4 outbound: %+v", ob6to4)
+	}
+	if ob6to4.Hints.IP&IPHintIPv6 == 0 || ob6to4.Hints.IP&IPHintIPv4 != 0 {
+		t.Fatalf("6to4 outbound should default to IPHintIPv6, got %#x", ob6to4.Hints.IP)
+	}
+	if protocolName(ob6to4.Protocol) != "6to4" {
+		t.Fatalf("protocolName(Protocol6to4) = %q, want 6to4", protocolName(ob6to4.Protocol))
 	}
 }

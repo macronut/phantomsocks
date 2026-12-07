@@ -9,6 +9,37 @@ import (
 // ErrFastOpenFailed is returned when a TFO connection falls back to a normal 3-way handshake even after priming the cookie.
 var ErrFastOpenFailed = errors.New("fastopen connect failed")
 
+// PacketSender represents a tracked TCP connection capable of sending
+// modified packets at a tracked sequence number.
+// Both host packet backends (pcap, rawsocket, windivert) and userspace
+// 6in4/6to4 tunnels implement this interface.
+type PacketSender interface {
+	Seq() uint32
+	SetSeq(seq uint32)
+	AddTCPSeq(delta uint32)
+	SendModifiedPacket(payload []byte, tcpHint uint32, ttl uint8, count int) error
+}
+
+type backendSender struct {
+	backend Backend
+	info    *ConnectionInfo
+}
+
+// NewBackendSender wraps a Backend and ConnectionInfo as a unified PacketSender.
+func NewBackendSender(backend Backend, info *ConnectionInfo) PacketSender {
+	if backend == nil || info == nil {
+		return nil
+	}
+	return &backendSender{backend: backend, info: info}
+}
+
+func (s *backendSender) Seq() uint32            { return s.info.Seq() }
+func (s *backendSender) SetSeq(seq uint32)      { s.info.SetSeq(seq) }
+func (s *backendSender) AddTCPSeq(delta uint32) { s.info.AddTCPSeq(delta) }
+func (s *backendSender) SendModifiedPacket(payload []byte, tcpHint uint32, ttl uint8, count int) error {
+	return s.backend.ModifyAndSendPacket(s.info, payload, tcpHint, ttl, count)
+}
+
 // Backend abstracts the active packet-capture / raw-injection implementation
 // (user, pcap, rawsocket, or windivert).
 type Backend interface {

@@ -347,7 +347,7 @@ func TestWriteInjectionPayloadIndependentOOBAndTTL(t *testing.T) {
 			connInfo.SetSeq(initSeq)
 			tracksSeq := connInfo.Seq() == initSeq
 
-			if err := writeInjectionPayload(backend, stream, connInfo, fragHello, fakePayload, cut, tc.tcpHint, 3); err != nil {
+			if err := writeInjectionPayload(packet.NewBackendSender(backend, connInfo), stream, fragHello, fakePayload, cut, tc.tcpHint, 3); err != nil {
 				t.Fatalf("writeInjectionPayload: %v", err)
 			}
 
