@@ -1,0 +1,74 @@
+package tunnel
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+
+	"github.com/macronut/phantomsocks/internal/packet"
+)
+
+const (
+	// Protocol6in4 selects a static point-to-point IPv6-over-IPv4 (RFC 4213) tunnel.
+	Protocol6in4 = "6in4"
+	// Protocol6to4 selects an automatic 6to4 (RFC 3056, 2002::/16) tunnel.
+	Protocol6to4 = "6to4"
+)
+
+var (
+	// ErrNotEnabled is returned when the binary was built without -tags tunnel.
+	ErrNotEnabled = errors.New("6in4/6to4 tunnel support requires building with -tags tunnel")
+	// ErrUnsupportedBackend is returned when the active packet backend cannot carry Protocol 41 (e.g. user build).
+	ErrUnsupportedBackend = errors.New("6in4/6to4 tunnel requires pcap, rawsocket (Linux), or windivert (Windows) backend")
+	// ErrNotReady is returned when the tunnel interface does not currently have a usable IPv4 address.
+	ErrNotReady = errors.New("tunnel is not ready (waiting for interface IPv4 address)")
+)
+
+// Settings holds tunnel-specific configuration nested under an outbound's "tunnel" object.
+// TunnelID, Username, UpdateKey/Password, and Interval configure automatic Hurricane Electric
+// Tunnelbroker IPv4 endpoint updates (6in4 only).
+type Settings struct {
+	IP6Addr   string `json:"ip6addr,omitempty"`
+	TunnelID  string `json:"tunnel_id,omitempty"`
+	Username  string `json:"username,omitempty"`
+	UpdateKey string `json:"update_key,omitempty"`
+	Password  string `json:"password,omitempty"`
+	Interval  int    `json:"interval,omitempty"`
+}
+
+// Config describes a 6in4 or 6to4 outbound tunnel.
+type Config struct {
+	Name     string
+	Protocol string
+	Device   string
+	Peer     string
+	MTU      int
+	Settings *Settings
+}
+
+// Endpoint is an active userspace IPv6 tunnel endpoint used by outbound dialers.
+type Endpoint interface {
+	DialTCP(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
+	DialTCPWithSender(ctx context.Context, addr netip.AddrPort, cfg packet.DialConfig) (net.Conn, packet.PacketSender, error)
+	DialUDP(addr netip.AddrPort) (net.Conn, error)
+	LocalAddr() netip.Addr
+	Close() error
+}
+
+// PacketLink exchanges complete outer IPv4 Protocol 41 datagrams.
+// One reader and one serialized writer may run concurrently.
+// WritePacket must not retain buffers; Close must unblock pending I/O.
+type PacketLink interface {
+	ReadPacket([]byte) (int, error)
+	WritePacket([]byte) error
+	Close() error
+}
+
+// DeliveryError wraps a non-fatal per-packet routing or neighbor resolution failure.
+type DeliveryError struct {
+	Err error
+}
+
+func (e *DeliveryError) Error() string { return e.Err.Error() }
+func (e *DeliveryError) Unwrap() error { return e.Err }

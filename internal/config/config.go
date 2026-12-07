@@ -13,8 +13,9 @@ import (
 	"github.com/macronut/phantomsocks/internal/dns"
 	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/packet"
-	"github.com/macronut/phantomsocks/internal/socks5"
 	"github.com/macronut/phantomsocks/internal/quic"
+	"github.com/macronut/phantomsocks/internal/socks5"
+	"github.com/macronut/phantomsocks/internal/tunnel"
 )
 
 // DNSConfig describes a reusable upstream DNS server in config.json.
@@ -41,6 +42,9 @@ type InboundConfig struct {
 	Script     string `json:"script,omitempty"`
 }
 
+// TunnelConfig holds tunnel-specific settings for 6in4 and 6to4 outbounds.
+type TunnelConfig = tunnel.Settings
+
 // OutboundConfig describes an outbound profile in config.json.
 type OutboundConfig struct {
 	Name   string `json:"name,omitempty"`
@@ -51,10 +55,11 @@ type OutboundConfig struct {
 	TTL    int    `json:"ttl,omitempty"`
 	MaxTTL int    `json:"maxttl,omitempty"`
 
-	Protocol string `json:"protocol,omitempty"`
-	Address  string `json:"address,omitempty"`
-	Username string `json:"username,omitempty"`
-	Password string `json:"password,omitempty"`
+	Protocol string        `json:"protocol,omitempty"`
+	Address  string        `json:"address,omitempty"`
+	Tunnel   *TunnelConfig `json:"tunnel,omitempty"`
+	Username string        `json:"username,omitempty"`
+	Password string        `json:"password,omitempty"`
 
 	Timeout  int    `json:"timeout,omitempty"`
 	Fallback string `json:"fallback,omitempty"`
@@ -68,6 +73,8 @@ const (
 	ProtocolHTTPS    = 0x4
 	ProtocolSOCKS4   = 0x5
 	ProtocolSOCKS5   = 0x6
+	Protocol6in4     = 0x7
+	Protocol6to4     = 0x8
 )
 
 // Hints groups outbound behavior flags by protocol layer.
@@ -168,6 +175,7 @@ type Outbound struct {
 	Protocol      byte
 	Address       string
 	Authorization string
+	Tunnel        tunnel.Endpoint
 
 	Timeout  uint16
 	Fallback *Outbound
@@ -189,6 +197,10 @@ func protocolName(protocol byte) string {
 		return "socks4"
 	case ProtocolSOCKS5:
 		return "socks5"
+	case Protocol6in4:
+		return "6in4"
+	case Protocol6to4:
+		return "6to4"
 	default:
 		return fmt.Sprintf("unknown(%d)", protocol)
 	}
@@ -376,8 +388,18 @@ func (p *Profile) GetOutboundByIP(ip net.IP) *Outbound {
 	return DefaultOutbound
 }
 
+// CloseOutbounds shuts down any active tunnel outbounds.
+func CloseOutbounds() {
+	for _, ob := range outboundsMap {
+		if ob != nil && ob.Tunnel != nil {
+			_ = ob.Tunnel.Close()
+		}
+	}
+}
+
 // CreateOutbounds initializes outbound routes and starts the connection monitor.
 func CreateOutbounds(outbounds []OutboundConfig) []string {
+	CloseOutbounds()
 	DefaultProfile = &Profile{DomainMap: make(map[string]*Outbound)}
 	outboundsMap = make(map[string]*Outbound)
 
@@ -464,17 +486,47 @@ func CreateOutbounds(outbounds []OutboundConfig) []string {
 			} else {
 				outbound.Authorization = auth
 			}
+		case "6in4", "6to4":
+			if cfg.Protocol == "6in4" {
+				outbound.Protocol = Protocol6in4
+			} else {
+				outbound.Protocol = Protocol6to4
+			}
+			if outbound.Device == "" {
+				outbound.Device = backend.DefaultDevice()
+			}
+			ep, err := tunnel.New(tunnel.Config{
+				Name:     cfg.Name,
+				Protocol: cfg.Protocol,
+				Device:   outbound.Device,
+				Peer:     cfg.Address,
+				MTU:      cfg.MTU,
+				Settings: cfg.Tunnel,
+			})
+			if err != nil {
+				slog.Error("init tunnel outbound failed", "outbound", cfg.Name, "protocol", cfg.Protocol, "err", err)
+			} else {
+				outbound.Tunnel = ep
+			}
 		}
 
 		outboundsMap[cfg.Name] = outbound
 
-		if hints.TCP&TCPHintFake != 0 {
+		isTunnel := outbound.Protocol == Protocol6in4 || outbound.Protocol == Protocol6to4
+		if !isTunnel && hints.TCP&TCPHintFake != 0 {
 			if outbound.Device == "" {
 				outbound.Device = backend.DefaultDevice()
 			}
 			if _, ok := outboundsMap[outbound.Device]; !ok && !slices.Contains(devices, outbound.Device) {
 				devices = append(devices, outbound.Device)
 			}
+		}
+
+		if isTunnel {
+			if hints.IP&(IPHintIPv4|IPHintIPv6) == 0 {
+				outbound.Hints.IP |= IPHintIPv6
+			}
+			continue
 		}
 
 		if outbound.Device != "" && hints.IP&(IPHintIPv4|IPHintIPv6) == 0 {

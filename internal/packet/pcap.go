@@ -24,7 +24,7 @@ var pcapHintMap = selectHints(
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"ttl", "w-md5", "n-ack", "w-csum", "w-seq", "w-time", "oob",
+	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
 	"tfo", "udp", "quic", "no-tcp", "delay",
 	"reverse", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "keep-alive", "synx2", "zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",

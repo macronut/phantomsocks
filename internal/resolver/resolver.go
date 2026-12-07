@@ -88,6 +88,8 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 		ipv6 := ipHint&config.IPHintIPv6 != 0
 		if outbound.Protocol == config.ProtocolNAT64 {
 			qtype = 1
+		} else if outbound.Protocol == config.Protocol6in4 || outbound.Protocol == config.Protocol6to4 {
+			qtype = 28
 		} else if ipv4 == ipv6 {
 			ch := make(chan []net.IP, 1)
 			go func() {
@@ -389,7 +391,7 @@ func ResolveTCPAddrs(outbound *config.Outbound, host string, port int) ([]*net.T
 // GetRemoteAddresses resolves the target TCP endpoints for outbound according to its protocol.
 func GetRemoteAddresses(outbound *config.Outbound, host string, port int) ([]*net.TCPAddr, error) {
 	switch outbound.Protocol {
-	case config.ProtocolDirect:
+	case config.ProtocolDirect, config.Protocol6in4, config.Protocol6to4:
 		return ResolveTCPAddrs(outbound, host, port)
 	case config.ProtocolRedirect:
 		if outbound.Address != "" {
