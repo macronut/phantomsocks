@@ -88,6 +88,8 @@ type Stack struct {
 	sendMu  sync.Mutex
 	sendID  uint16
 	sendBuf []byte
+
+	tfo tfoState
 }
 
 // NewStack initializes a gVisor IPv6 netstack backed by link.
@@ -321,6 +323,16 @@ func (t *Stack) receive() error {
 		if payload == nil || netip.AddrFrom16([16]byte(payload[24:40])) != t.ipv6 {
 			continue
 		}
+		if packets, handled := t.processInboundTFO(payload); handled {
+			for _, p := range packets {
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					Payload: buffer.MakeWithData(p),
+				})
+				t.endpoint.InjectInbound(ipv6.ProtocolNumber, pkt)
+				pkt.DecRef()
+			}
+			continue
+		}
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: buffer.MakeWithData(payload),
 		})
@@ -336,14 +348,22 @@ func (t *Stack) send(ctx context.Context) error {
 			return nil
 		}
 		view := pkt.ToView()
+		raw := view.AsSlice()
 		if t.sixToFour != nil {
-			if _, err := t.PacketDestination(view.AsSlice()); err != nil {
+			if _, err := t.PacketDestination(raw); err != nil {
 				view.Release()
 				pkt.DecRef()
 				continue
 			}
 		}
-		err := t.WriteIPv6Packets(view.AsSlice())
+		var err error
+		if packets, handled := t.processOutboundTFO(raw); handled {
+			if len(packets) > 0 {
+				err = t.WriteIPv6Packets(packets...)
+			}
+		} else {
+			err = t.WriteIPv6Packets(raw)
+		}
 		view.Release()
 		pkt.DecRef()
 		if err != nil {

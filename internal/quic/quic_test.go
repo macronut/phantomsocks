@@ -370,8 +370,8 @@ func TestQUICInitialTTLReverseAndGuards(t *testing.T) {
 	t.Run("reverse", func(t *testing.T) {
 		conn := &mockTTLConn{}
 		opts := WriteOptions{FakeTTL: 2, Reverse: true}
-		if err := WriteInitial(conn, initial, opts); err != nil {
-			t.Fatalf("WriteInitial: %v", err)
+		if err := WriteDatagram(conn, initial, opts, &InitialRewriter{}); err != nil {
+			t.Fatalf("WriteDatagram: %v", err)
 		}
 		if len(conn.writes) != 4 {
 			t.Fatalf("expected 4 packets, got %d", len(conn.writes))
@@ -389,8 +389,8 @@ func TestQUICInitialTTLReverseAndGuards(t *testing.T) {
 
 	t.Run("zero_ttl_skips_fake", func(t *testing.T) {
 		conn := &mockTTLConn{}
-		if err := WriteInitial(conn, initial, WriteOptions{}); err != nil {
-			t.Fatalf("WriteInitial: %v", err)
+		if err := WriteDatagram(conn, initial, WriteOptions{}, &InitialRewriter{}); err != nil {
+			t.Fatalf("WriteDatagram: %v", err)
 		}
 		if len(conn.writes) != 2 {
 			t.Fatalf("expected only 2 real packets when TTL=0, got %d", len(conn.writes))
@@ -400,10 +400,10 @@ func TestQUICInitialTTLReverseAndGuards(t *testing.T) {
 	t.Run("socks_udp_conn_skips_fake", func(t *testing.T) {
 		transport := &bufferConn{}
 		socksConn := socks5.NewUDPConn(transport, nil, "192.0.2.1", 443)
-		if err := WriteInitial(socksConn, initial, WriteOptions{FakeTTL: 3}); err != nil {
-			t.Fatalf("WriteInitial: %v", err)
+		if err := WriteDatagram(socksConn, initial, WriteOptions{FakeTTL: 3}, &InitialRewriter{}); err != nil {
+			t.Fatalf("WriteDatagram: %v", err)
 		}
-		realFrags := FragmentInitial(initial)
+		realFrags := (&InitialRewriter{}).RewriteClient(initial)
 		expectedLen := 0
 		for _, f := range realFrags {
 			expectedLen += socksConn.HeaderLen() + len(f)
@@ -462,8 +462,8 @@ func TestUDPConnTTLSetAndRestore(t *testing.T) {
 		t.Fatalf("RestoreUDPConnTTL: %v", err)
 	}
 
-	if err := WriteInitial(cli, initial, WriteOptions{FakeTTL: 3}); err != nil {
-		t.Fatalf("WriteInitial on real UDPConn: %v", err)
+	if err := WriteDatagram(cli, initial, WriteOptions{FakeTTL: 3}, &InitialRewriter{}); err != nil {
+		t.Fatalf("WriteDatagram on real UDPConn: %v", err)
 	}
 
 	afterTTL, err := netutil.SetUDPConnTTL(cli, prevBefore)

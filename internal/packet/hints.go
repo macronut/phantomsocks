@@ -8,8 +8,6 @@ const (
 	IPHintIPv4   uint32 = 1 << 0
 	IPHintIPv6   uint32 = 1 << 1
 	IPHintFakeIP uint32 = 1 << 2
-	IPHintTTL    uint32 = 1 << 3
-	IPHintDF     uint32 = 1 << 4
 )
 
 // TCP transport, fragmentation, OOB, TFO, and fake-packet injection hint bitmasks.
@@ -32,6 +30,7 @@ const (
 	TCPHintFrag      uint32 = 1 << 14
 	TCPHintKeepAlive uint32 = 1 << 15
 	TCPHintSYNX2     uint32 = 1 << 16
+	TCPHintDF        uint32 = 1 << 17
 
 	TCPHintFake   = TCPHintTTL | TCPHintWMD5 | TCPHintNACK | TCPHintWACK | TCPHintWCSUM | TCPHintWSEQ | TCPHintWTIME
 	TCPHintModify = TCPHintFake | TCPHintTFO | TCPHintOOB | TCPHintFrag | TCPHintReverse
@@ -131,8 +130,8 @@ var allHints = map[string]Hints{
 	"tls-subfrag": {TLS: TLSHintSubFrag},
 	"tls-diffver": {TLS: TLSHintFrag | TLSHintDiffVer},
 
-	"ttl": {IP: IPHintTTL, TCP: TCPHintTTL},
-	"df":  {IP: IPHintDF},
+	"ttl": {TCP: TCPHintTTL},
+	"df":  {TCP: TCPHintDF},
 
 	"w-md5":      {TCP: TCPHintWMD5},
 	"n-ack":      {TCP: TCPHintNACK},
@@ -171,6 +170,22 @@ func selectHints(names ...string) map[string]Hints {
 		}
 	}
 	return m
+}
+
+var tunnelHintMap = selectHints(
+	"none",
+	"https", "h2", "h3",
+	"ipv4", "ipv6", "fakeip",
+	"move", "strip", "fronting", "tls1.3",
+	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
+	"tfo", "udp", "quic", "no-tcp", "delay",
+	"reverse", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "keep-alive", "synx2", "zero",
+	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
+)
+
+// TunnelHints returns the hint map supported by userspace 6in4/6to4 tunnel outbounds.
+func TunnelHints() map[string]Hints {
+	return tunnelHintMap
 }
 
 // DialConfig carries the per-outbound TCP parameters needed when dialing with connection tracking.

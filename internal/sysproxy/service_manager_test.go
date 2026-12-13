@@ -12,7 +12,7 @@ import (
 )
 
 func TestServiceDefinitions(t *testing.T) {
-	data, err := serviceDefinition("systemd", "/opt/a b/bin", "/opt/100%", []string{"-c", "a\"b\\c$HOME%.json", "-passive=true"})
+	data, err := serviceDefinition("systemd", "/opt/a b/bin", "/opt/100%", []string{"-c", "a\"b\\c$HOME%.json", "-log=info"})
 	if err != nil {
 		t.Fatal(err)
 	}

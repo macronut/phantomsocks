@@ -6,8 +6,6 @@ A cross-platform proxy client/server for Linux/Windows/macOS with Pcap/RawSocket
 Usage of ./phantomsocks:
   -log string
     	Log level (error, warn, info, debug, off) (default "error")
-  -maxprocs int
-    	MaxProcesses
   -install
     	Install service
   -remove
@@ -38,7 +36,7 @@ sudo /absolute/path/phantomsocks -stop
 sudo /absolute/path/phantomsocks -remove
 ```
 
-- `-install` registers the service at boot without starting it, recording the executable path, working directory (executable directory on Windows, current directory on Linux/macOS), and runtime flags (`-c`, `-log`, `-maxprocs`, `-passive`). Run `-remove` before reinstalling with new options.
+- `-install` registers the service at boot without starting it, recording the executable path, working directory (executable directory on Windows, current directory on Linux/macOS), and runtime flags (`-c`, `-log`). Run `-remove` before reinstalling with new options.
 - Unexpected exits restart after 5 s (Windows SCM and OpenRC cap at 5 restarts/hour; macOS restarts on non-zero exit).
 
 ## Domain matching

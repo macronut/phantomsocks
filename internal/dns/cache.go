@@ -149,10 +149,3 @@ func GetLie(index int) (Lie, bool) {
 	}
 	return lies[index], true
 }
-
-// LieCount returns the number of registered FakeIP entries.
-func LieCount() int {
-	liesLock.Lock()
-	defer liesLock.Unlock()
-	return len(lies)
-}

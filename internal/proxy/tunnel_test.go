@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -50,12 +51,15 @@ func (s *mockPacketSender) SendModifiedPacket(payload []byte, tcpHint uint32, tt
 }
 
 type mockTunnelEndpoint struct {
-	mu          sync.Mutex
-	dialedTCP   []netip.AddrPort
-	dialedUDP   []netip.AddrPort
-	tcpPeerConn net.Conn
-	udpPeerConn net.Conn
-	lastSender  *mockPacketSender
+	mu           sync.Mutex
+	dialedTCP    []netip.AddrPort
+	dialedUDP    []netip.AddrPort
+	tcpPeerConn  net.Conn
+	udpPeerConn  net.Conn
+	lastSender   *mockPacketSender
+	tfoPayloads  [][]byte
+	tfoSentLimit int
+	tfoErr       error
 }
 
 func (m *mockTunnelEndpoint) DialTCP(_ context.Context, addr netip.AddrPort) (net.Conn, error) {
@@ -76,6 +80,29 @@ func (m *mockTunnelEndpoint) DialTCPWithSender(_ context.Context, addr netip.Add
 	sender := &mockPacketSender{seq: 5000}
 	m.lastSender = sender
 	return c1, sender, nil
+}
+
+func (m *mockTunnelEndpoint) DialTCPFastOpen(_ context.Context, addr netip.AddrPort, cfg packet.DialConfig, payload []byte) (net.Conn, int, packet.PacketSender, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.dialedTCP = append(m.dialedTCP, addr)
+	m.tfoPayloads = append(m.tfoPayloads, append([]byte(nil), payload...))
+	if m.tfoErr != nil {
+		return nil, 0, nil, m.tfoErr
+	}
+	c1, c2 := net.Pipe()
+	m.tcpPeerConn = c2
+	sent := len(payload)
+	if m.tfoSentLimit > 0 && sent > m.tfoSentLimit {
+		sent = m.tfoSentLimit
+	}
+	var sender packet.PacketSender
+	if cfg.TCPHint&packet.TCPHintFake != 0 {
+		s := &mockPacketSender{seq: 5000}
+		m.lastSender = s
+		sender = s
+	}
+	return c1, sent, sender, nil
 }
 
 func (m *mockTunnelEndpoint) DialUDP(addr netip.AddrPort) (net.Conn, error) {
@@ -207,4 +234,100 @@ func TestDialTCPTunnelInjection(t *testing.T) {
 	if wantSeq := uint32(5000 + len(payload)); sender.Seq() != wantSeq {
 		t.Fatalf("sender.Seq() = %d, want %d", sender.Seq(), wantSeq)
 	}
+}
+
+func TestDialTCPTunnelFastOpen(t *testing.T) {
+	payload := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	hostOffset := 22
+	hostLen := len("example.com")
+
+	t.Run("tfo full payload", func(t *testing.T) {
+		ep := &mockTunnelEndpoint{}
+		ob := &config.Outbound{
+			Protocol: config.Protocol6in4,
+			Tunnel:   ep,
+			Hints: config.Hints{
+				IP:  config.IPHintIPv6,
+				TCP: config.TCPHintTFO,
+			},
+			Timeout: 5000,
+		}
+		conn, sender, err := DialTCP(ob, "2001:db8::1", 443, payload, hostOffset, hostLen)
+		if err != nil {
+			t.Fatalf("DialTCP TFO failed: %v", err)
+		}
+		defer conn.Close()
+		if sender != nil {
+			t.Fatalf("expected nil sender for pure TFO, got %v", sender)
+		}
+		if len(ep.tfoPayloads) != 1 || string(ep.tfoPayloads[0]) != string(payload) {
+			t.Fatalf("tfoPayloads = %q, want %q", ep.tfoPayloads, payload)
+		}
+	})
+
+	t.Run("tfo frag with ttl sender", func(t *testing.T) {
+		ep := &mockTunnelEndpoint{}
+		ob := &config.Outbound{
+			Protocol: config.Protocol6to4,
+			Tunnel:   ep,
+			TTL:      3,
+			Hints: config.Hints{
+				IP:  config.IPHintIPv6,
+				TCP: config.TCPHintTFO | config.TCPHintFrag | config.TCPHintTTL,
+			},
+			Timeout: 5000,
+		}
+
+		wantTFOLen := hostOffset + hostLen/2
+		wantTail := payload[wantTFOLen:]
+		tailCh := make(chan []byte, 1)
+		go func() {
+			for {
+				ep.mu.Lock()
+				peer := ep.tcpPeerConn
+				ep.mu.Unlock()
+				if peer != nil {
+					buf := make([]byte, len(wantTail))
+					_, _ = io.ReadFull(peer, buf)
+					peer.Close()
+					tailCh <- buf
+					return
+				}
+			}
+		}()
+
+		conn, sender, err := DialTCP(ob, "2001:db8::1", 443, payload, hostOffset, hostLen)
+		if err != nil {
+			t.Fatalf("DialTCP TFO+frag+ttl failed: %v", err)
+		}
+		defer conn.Close()
+		if sender == nil {
+			t.Fatal("expected non-nil sender when TFO is combined with TTL")
+		}
+		if len(ep.tfoPayloads) != 1 || string(ep.tfoPayloads[0]) != string(payload[:wantTFOLen]) {
+			t.Fatalf("tfoPayload = %q, want %q", ep.tfoPayloads, payload[:wantTFOLen])
+		}
+		if gotTail := <-tailCh; string(gotTail) != string(wantTail) {
+			t.Fatalf("post-TFO tail = %q, want %q", gotTail, wantTail)
+		}
+		if wantSeq := uint32(5000 + len(wantTail)); sender.Seq() != wantSeq {
+			t.Fatalf("sender.Seq() = %d, want %d", sender.Seq(), wantSeq)
+		}
+	})
+
+	t.Run("tfo failure does not fall back", func(t *testing.T) {
+		ep := &mockTunnelEndpoint{tfoErr: packet.ErrFastOpenFailed}
+		ob := &config.Outbound{
+			Protocol: config.Protocol6in4,
+			Tunnel:   ep,
+			Hints: config.Hints{
+				IP:  config.IPHintIPv6,
+				TCP: config.TCPHintTFO,
+			},
+			Timeout: 5000,
+		}
+		if _, _, err := DialTCP(ob, "2001:db8::1", 443, payload, hostOffset, hostLen); !errors.Is(err, packet.ErrFastOpenFailed) {
+			t.Fatalf("DialTCP err = %v, want ErrFastOpenFailed", err)
+		}
+	})
 }

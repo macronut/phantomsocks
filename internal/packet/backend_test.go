@@ -24,8 +24,11 @@ func TestCurrentBackend(t *testing.T) {
 	if hints["h3"].HTTP != HTTPHintHTTP3 || hints["h3"].UDP != UDPHintQUIC || hints["h3"].QUIC != 0 {
 		t.Fatalf("unexpected h3 hint: got %+v", hints["h3"])
 	}
-	if hints["ttl"].IP != IPHintTTL || hints["ttl"].TCP != TCPHintTTL || hints["ttl"].QUIC != 0 || hints["ttl"].UDP != 0 {
-		t.Fatalf("expected ttl to stay decoupled from UDP/QUIC, got %+v", hints["ttl"])
+	if hints["ttl"].IP != 0 || hints["ttl"].TCP != TCPHintTTL || hints["ttl"].QUIC != 0 || hints["ttl"].UDP != 0 {
+		t.Fatalf("expected ttl to set only TCPHintTTL, got %+v", hints["ttl"])
+	}
+	if b.SupportsInjection() && (hints["df"].TCP != TCPHintDF || hints["df"].IP != 0) {
+		t.Fatalf("expected df to set only TCPHintDF, got %+v", hints["df"])
 	}
 	if hints["fronting"].HTTP != (HTTPHintStrip|HTTPHintFronting) || hints["fronting"].TCP != 0 {
 		t.Fatalf("expected fronting to imply strip, got %+v", hints["fronting"])
@@ -114,7 +117,7 @@ func TestHintsMergeAndZero(t *testing.T) {
 	}
 	wantTLS := TLSHintFrag | TLSHintSubFrag | TLSHintDiffVer
 	wantQUIC := QUICHintFrag | QUICHintTTL | QUICHintRand | QUICHintReverse | QUICHintBogus | QUICHintACK
-	if h.IP != IPHintTTL || h.TCP != TCPHintTTL || h.TLS != wantTLS || h.UDP != UDPHintQUIC || h.QUIC != wantQUIC || h.HTTP != 0 {
+	if h.IP != 0 || h.TCP != TCPHintTTL || h.TLS != wantTLS || h.UDP != UDPHintQUIC || h.QUIC != wantQUIC || h.HTTP != 0 {
 		t.Fatalf("unexpected merged Hints: %+v", h)
 	}
 }

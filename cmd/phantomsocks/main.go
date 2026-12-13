@@ -11,8 +11,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -30,11 +28,9 @@ import (
 )
 
 var (
-	configFile  = "config.json"
-	logLevel    = "error"
-	maxProcs    = 1
-	passiveMode = false
-	allowlist   map[string]bool
+	configFile = "config.json"
+	logLevel   = "error"
+	allowlist  map[string]bool
 )
 
 func configureLogging(levelStr string) {
@@ -188,11 +184,6 @@ func startService() {
 		panic(err)
 	}
 
-	if maxProcs > 0 {
-		runtime.GOMAXPROCS(maxProcs)
-	}
-
-	config.PassiveMode = passiveMode
 	config.CreateDNS(proxyConfig.DNS)
 	devices := config.CreateOutbounds(proxyConfig.Outbounds)
 	defer config.CloseOutbounds()
@@ -289,8 +280,6 @@ func main() {
 
 	flag.StringVar(&configFile, "c", "config.json", "Config file")
 	flag.StringVar(&logLevel, "log", "error", "Log level (error, warn, info, debug, off)")
-	flag.IntVar(&maxProcs, "maxprocs", 0, "Max processes")
-	flag.BoolVar(&passiveMode, "passive", false, "Passive mode")
 	flag.BoolVar(&flagServiceInstall, "install", false, "Install service")
 	flag.BoolVar(&flagServiceRemove, "remove", false, "Remove service")
 	flag.BoolVar(&flagServiceStart, "start", false, "Start service")
@@ -298,7 +287,7 @@ func main() {
 	flag.Parse()
 
 	if flagServiceInstall {
-		sysproxy.InstallService("-c", configFile, "-log", logLevel, "-maxprocs", strconv.Itoa(maxProcs), "-passive="+strconv.FormatBool(passiveMode))
+		sysproxy.InstallService("-c", configFile, "-log", logLevel)
 		return
 	}
 	if flagServiceRemove {

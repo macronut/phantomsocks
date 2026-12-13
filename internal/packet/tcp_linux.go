@@ -256,18 +256,6 @@ func GetTCPState(conn net.Conn) (uint8, error) {
 	return state, nil
 }
 
-func setsockoptTCPMD5Sig(fd uintptr, s *unix.TCPMD5Sig) error {
-	size := unsafe.Sizeof(*s)
-	_, _, errno := syscall.Syscall6(
-		syscall.SYS_SETSOCKOPT, fd, syscall.IPPROTO_TCP, syscall.TCP_MD5SIG,
-		uintptr(unsafe.Pointer(s)), uintptr(unsafe.Pointer(&size)), 0,
-	)
-	if errno != 0 {
-		return fmt.Errorf("syscall failed. errno=%d", errno)
-	}
-	return nil
-}
-
 // SendWithFakePayload uses Linux vmsplice/splice with a low TTL to transmit fakePayload before rewriting the shared page to realPayload.
 func SendWithFakePayload(conn net.Conn, fakePayload, realPayload []byte, hint uint32, ttl int) error {
 	tcpConn, ok := conn.(*net.TCPConn)

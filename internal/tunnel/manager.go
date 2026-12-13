@@ -392,6 +392,15 @@ func (m *Manager) DialTCPWithSender(ctx context.Context, addr netip.AddrPort, cf
 	return sess.stack.DialTCPWithSender(ctx, addr, cfg)
 }
 
+// DialTCPFastOpen opens a forced TCP Fast Open IPv6 connection via the active tunnel session.
+func (m *Manager) DialTCPFastOpen(ctx context.Context, addr netip.AddrPort, cfg packet.DialConfig, payload []byte) (net.Conn, int, packet.PacketSender, error) {
+	sess := m.activeSession()
+	if sess == nil {
+		return nil, 0, nil, ErrNotReady
+	}
+	return sess.stack.DialTCPFastOpen(ctx, addr, cfg, payload)
+}
+
 // DialUDP opens an IPv6 UDP connection via the active tunnel session.
 func (m *Manager) DialUDP(addr netip.AddrPort) (net.Conn, error) {
 	sess := m.activeSession()

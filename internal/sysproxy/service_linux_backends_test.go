@@ -136,7 +136,7 @@ func TestLinuxScriptArguments(t *testing.T) {
 	}
 	executable := "/opt/a '$HOME;`echo BAD`/phantomsocks"
 	directory := "/work/with 'quotes' and $HOME"
-	args := []string{"-c", "a b'\"$HOME;`echo BAD`\\file.json", "", "-passive=true"}
+	args := []string{"-c", "a b'\"$HOME;`echo BAD`\\file.json", "", "-log=info"}
 	for _, backend := range []string{"procd", "openrc", "runit"} {
 		t.Run(backend, func(t *testing.T) {
 			script := string(linuxServiceScript(backend, executable, directory, args))

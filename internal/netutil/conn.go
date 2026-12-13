@@ -26,11 +26,6 @@ func Relay(left, right net.Conn) error {
 	return <-errCh
 }
 
-// IsAddressInUse reports whether err wraps syscall.EADDRINUSE.
-func IsAddressInUse(err error) bool {
-	return errors.Is(err, syscall.EADDRINUSE)
-}
-
 // IsNormalError reports whether err is a transient network error worth retrying on another IP.
 func IsNormalError(err error) bool {
 	opErr, ok := errors.AsType[*net.OpError](err)

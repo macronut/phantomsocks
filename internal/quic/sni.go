@@ -7,40 +7,6 @@ import (
 	"log/slog"
 )
 
-func extractCryptoStream(frames []byte) ([]byte, error) {
-	var stream []byte
-	for off := 0; off < len(frames); {
-		start := off
-		frameType := frames[start]
-		end, err := frameEnd(frames, start)
-		if err != nil {
-			return nil, err
-		}
-		off = end
-		if frameType != quicFrameCrypto {
-			continue
-		}
-		pos := start + 1
-		offset, err := varintAt(frames, &pos)
-		if err != nil {
-			return nil, err
-		}
-		length, err := varintAt(frames, &pos)
-		if err != nil || length > uint64(end-pos) {
-			return nil, errors.New("short crypto frame")
-		}
-		streamEnd := offset + length
-		if streamEnd < offset || streamEnd > UDPPacketSize {
-			return nil, errors.New("invalid crypto frame range")
-		}
-		if int(streamEnd) > len(stream) {
-			stream = append(stream, make([]byte, int(streamEnd)-len(stream))...)
-		}
-		copy(stream[int(offset):], frames[pos:pos+int(length)])
-	}
-	return stream, nil
-}
-
 func clientHelloComplete(clientHello []byte) bool {
 	if len(clientHello) < 4 || clientHello[0] != tlsHandshakeClientHello {
 		return false
