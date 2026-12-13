@@ -18,12 +18,12 @@ import (
 	"github.com/quic-go/quic-go/http3"
 )
 
-func TestDoH3WithOutboundH3AndQUICInitialDesync(t *testing.T) {
+func TestDoH3WithOutboundH3AndQUICInitialFrag(t *testing.T) {
 	loadTestProfile(t, []config.OutboundConfig{
 		{Name: "default", DNS: "udp://127.0.0.1:53"},
-		{Name: "doh3-desync", DNS: "udp://127.0.0.1:53", Hint: "h3,quic-frag"},
+		{Name: "doh3-frag", DNS: "udp://127.0.0.1:53", Hint: "h3,quic-frag"},
 	}, `
-[doh3-desync]
+[doh3-frag]
 example.com
 `)
 

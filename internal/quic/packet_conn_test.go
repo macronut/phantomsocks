@@ -41,7 +41,7 @@ func (m *mockPacketConn) SetDeadline(time.Time) error      { return nil }
 func (m *mockPacketConn) SetReadDeadline(time.Time) error  { return nil }
 func (m *mockPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
-func TestWrapPacketConnDesyncAndPassthrough(t *testing.T) {
+func TestWrapPacketConnRewriteAndPassthrough(t *testing.T) {
 	const version uint32 = 0x00000001
 	dcid := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
 	ch := buildTestTLSClientHello("dns.example.com", 0)

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	mathrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
@@ -39,11 +40,38 @@ func shouldUseInjection(backend packet.Backend, tcpHint uint32) bool {
 }
 
 func isTunnelOutbound(outbound *config.Outbound) bool {
-	return outbound != nil && (outbound.Protocol == config.Protocol6in4 || outbound.Protocol == config.Protocol6to4)
+	return outbound != nil && (outbound.Protocol == config.Protocol6in4 ||
+		outbound.Protocol == config.Protocol6to4 ||
+		outbound.Protocol == config.ProtocolConnectIP)
 }
 
-// DialTCP dials host:port through outbound using either userspace socket techniques, a 6in4/6to4 tunnel, or raw packet injection.
+func tunnelAcceptsAddr(outbound *config.Outbound, ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	if outbound != nil && outbound.Protocol == config.ProtocolConnectIP {
+		ipHint := outbound.Hints.IP & (config.IPHintIPv4 | config.IPHintIPv6)
+		if ipHint == 0 {
+			return true
+		}
+		if ip.Is4() {
+			return ipHint&config.IPHintIPv4 != 0
+		}
+		return ipHint&config.IPHintIPv6 != 0
+	}
+	return ip.Is6()
+}
+
+// DialTCP dials host:port through outbound using HTTP/2 or HTTP/3 CONNECT, a 6in4/6to4/connect-ip tunnel, userspace sockets, or raw packet injection.
 func DialTCP(outbound *config.Outbound, host string, port int, header []byte, offset, length int) (net.Conn, packet.PacketSender, error) {
+	if outbound.IsHTTP3Proxy() {
+		return dialHTTP3ProxyTCP(outbound, host, port, header)
+	}
+	if outbound.IsHTTP2Proxy() {
+		return dialHTTP2ProxyTCP(outbound, host, port, header)
+	}
+
 	raddrs, err := resolver.GetRemoteAddresses(outbound, host, port)
 	if err != nil {
 		return nil, nil, err
@@ -67,8 +95,9 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, header []byte,
 	}
 
 	tcpHint := outbound.Hints.TCP
-	useTFO := tcpHint&config.TCPHintTFO != 0 && len(header) > 0
-	useInjection := tcpHint&config.TCPHintFake != 0
+	isConnectIP := outbound.Protocol == config.ProtocolConnectIP
+	useTFO := !isConnectIP && tcpHint&config.TCPHintTFO != 0 && len(header) > 0
+	useInjection := !isConnectIP && tcpHint&config.TCPHintFake != 0
 	dialCfg := outbound.DialConfig()
 	timeout := time.Millisecond * time.Duration(outbound.Timeout)
 
@@ -93,7 +122,7 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, header []byte,
 	for i := range raddrsLen {
 		raddr := raddrs[(i+raddrIndex)%raddrsLen]
 		ap := netutil.TCPAddrPort(raddr)
-		if !ap.IsValid() || !ap.Addr().Is6() {
+		if !ap.IsValid() || !tunnelAcceptsAddr(outbound, ap.Addr()) {
 			continue
 		}
 
@@ -104,7 +133,7 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, header []byte,
 		}
 		if useTFO {
 			conn, tfoSent, sender, lastErr = outbound.Tunnel.DialTCPFastOpen(ctx, ap, dialCfg, tfoPayload)
-		} else if useInjection || tcpHint != 0 {
+		} else if !isConnectIP && (useInjection || tcpHint != 0) {
 			conn, sender, lastErr = outbound.Tunnel.DialTCPWithSender(ctx, ap, dialCfg)
 		} else {
 			conn, lastErr = outbound.Tunnel.DialTCP(ctx, ap)
@@ -119,6 +148,9 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, header []byte,
 	if conn == nil {
 		if lastErr != nil {
 			return nil, nil, lastErr
+		}
+		if isConnectIP {
+			return nil, nil, errors.New("connect-ip tunnel has no matching destination address")
 		}
 		return nil, nil, errors.New("tunnel requires an IPv6 destination")
 	}
@@ -162,7 +194,11 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, header []byte,
 	if len(header) == 0 {
 		return conn, nil, nil
 	}
-	if err := writeTunnelPayload(conn, header, offset, length, tcpHint); err != nil {
+	innerTCPHint := tcpHint
+	if outbound.ConnectIPUsesHTTP2() {
+		innerTCPHint = 0
+	}
+	if err := writeTunnelPayload(conn, header, offset, length, innerTCPHint); err != nil {
 		conn.Close()
 		return nil, nil, err
 	}
@@ -256,7 +292,7 @@ func dialUserspace(outbound *config.Outbound, raddrs []*net.TCPAddr, host string
 			}
 			return nil, nil, err
 		}
-		if outbound.Protocol == config.ProtocolHTTPS {
+		if outbound.IsHTTPSProxy() {
 			if headerLen > 0 {
 				if _, err = conn.Write(header); err != nil {
 					conn.Close()
@@ -518,9 +554,9 @@ func dialWithInjection(outbound *config.Outbound, backend packet.Backend, raddrs
 	}
 
 	var (
-		synPacket     *packet.ConnectionInfo
-		dialedLAddr   *net.TCPAddr
-		dialedRAddr   *net.TCPAddr
+		synPacket   *packet.ConnectionInfo
+		dialedLAddr *net.TCPAddr
+		dialedRAddr *net.TCPAddr
 	)
 	for _, raddr := range raddrs {
 		laddr, err := netutil.GetLocalTCPAddr(device, raddr.IP.To4() == nil)
@@ -580,7 +616,7 @@ func dialWithInjection(outbound *config.Outbound, backend packet.Backend, raddrs
 			}
 			return nil, nil, err
 		}
-		if outbound.Protocol == config.ProtocolHTTPS {
+		if outbound.IsHTTPSProxy() {
 			conn.Write(b)
 			return conn, packet.NewBackendSender(backend, synPacket), nil
 		}

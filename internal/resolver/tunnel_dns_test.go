@@ -530,7 +530,7 @@ func countTLSHandshakeRecords(b []byte) int {
 	return count
 }
 
-func TestDoTAndDoHStreamDesyncOver6in4Tunnel(t *testing.T) {
+func TestDoTAndDoHStreamHintsOver6in4Tunnel(t *testing.T) {
 	cert := newTestTunnelCert(t, "dns6.example.com")
 	serverIP := netip.MustParseAddr("2001:db8::53")
 	localIP := netip.MustParseAddr("2001:db8::2")
@@ -610,7 +610,7 @@ func TestDoTAndDoHStreamDesyncOver6in4Tunnel(t *testing.T) {
 		{"doh", "https://[2001:db8::53]/dns-query?domain=dns6.example.com&hint=insecure", 0x2202},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			up, err := dns.NewUpstream("desync-"+tc.name, "", tc.addr)
+			up, err := dns.NewUpstream("hint-"+tc.name, "", tc.addr)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -619,7 +619,7 @@ func TestDoTAndDoHStreamDesyncOver6in4Tunnel(t *testing.T) {
 			req := dns.PackRequest("www.example.com", 1, tc.id, "", 0)
 			resp, err := up.Lookup(req, dnsDialers)
 			if err != nil {
-				t.Fatalf("%s with TLS/TCP desync over 6in4 failed: %v", tc.name, err)
+				t.Fatalf("%s with TLS/TCP hints over 6in4 failed: %v", tc.name, err)
 			}
 			if len(resp) != len(req) || binary.BigEndian.Uint16(resp[:2]) != tc.id {
 				t.Fatalf("%s unexpected DNS response: %x", tc.name, resp)
@@ -628,7 +628,7 @@ func TestDoTAndDoHStreamDesyncOver6in4Tunnel(t *testing.T) {
 	}
 
 	if len(dialRecords) != 2 {
-		t.Fatalf("expected 2 desync TCPDialer calls (DoT + DoH), got %d", len(dialRecords))
+		t.Fatalf("expected 2 TCPDialer calls (DoT + DoH), got %d", len(dialRecords))
 	}
 	for i, recs := range dialRecords {
 		if recs < 2 {
@@ -639,8 +639,8 @@ func TestDoTAndDoHStreamDesyncOver6in4Tunnel(t *testing.T) {
 		}
 	}
 
-	// Closing deferredDesyncConn before Write must unblock concurrent Read cleanly.
-	dc := newDeferredDesyncConn(ob, "2001:db8::53", 853)
+	// Closing deferredHintConn before Write must unblock concurrent Read cleanly.
+	dc := newDeferredHintConn(ob, "2001:db8::53", 853)
 	readErrCh := make(chan error, 1)
 	go func() {
 		var buf [8]byte

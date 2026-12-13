@@ -134,12 +134,12 @@ func (c *countingPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	return n, addr, err
 }
 
-func TestDoQWithOutboundQUICInitialDesync(t *testing.T) {
+func TestDoQWithOutboundQUICInitialFrag(t *testing.T) {
 	loadTestProfile(t, []config.OutboundConfig{
 		{Name: "default", DNS: "udp://127.0.0.1:53"},
-		{Name: "doq-desync", DNS: "udp://127.0.0.1:53", Hint: "quic-frag"},
+		{Name: "doq-frag", DNS: "udp://127.0.0.1:53", Hint: "quic-frag"},
 	}, `
-[doq-desync]
+[doq-frag]
 example.com
 `)
 
@@ -212,7 +212,7 @@ example.com
 	})
 
 	up, err := dns.NewUpstreamWithParams(dns.UpstreamParams{
-		Name:    "doq-desync",
+		Name:    "doq-frag",
 		Address: "quic://" + ep.LocalAddr().String(),
 		Domain:  "example.com",
 		Hint:    "insecure",
@@ -226,7 +226,7 @@ example.com
 	resp, err := up.Lookup(req, dnsDialers)
 	t.Logf("server saw %d Initial datagrams", initialDatagrams.Load())
 	if err != nil {
-		t.Fatalf("DoQ lookup with QUIC Initial desync failed: %v", err)
+		t.Fatalf("DoQ lookup with QUIC Initial frag failed: %v", err)
 	}
 	if len(resp) != len(req) || binary.BigEndian.Uint16(resp[:2]) != 0x6666 {
 		t.Fatalf("unexpected DoQ response: %x", resp)

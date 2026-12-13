@@ -1,0 +1,704 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
+
+	"github.com/macronut/phantomsocks/internal/config"
+	"github.com/macronut/phantomsocks/internal/masque"
+)
+
+func newHTTP2TestCert(t *testing.T, dnsName string) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{dnsName},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+type h2TestRing struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    bytes.Buffer
+	closed bool
+}
+
+func newH2TestRing() *h2TestRing {
+	r := &h2TestRing{}
+	r.cond = sync.NewCond(&r.mu)
+	return r
+}
+
+func (r *h2TestRing) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for r.buf.Len() == 0 {
+		if r.closed {
+			return 0, io.EOF
+		}
+		r.cond.Wait()
+	}
+	return r.buf.Read(p)
+}
+
+func (r *h2TestRing) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return 0, net.ErrClosed
+	}
+	n, err := r.buf.Write(p)
+	r.cond.Broadcast()
+	return n, err
+}
+
+func (r *h2TestRing) Close() {
+	r.mu.Lock()
+	r.closed = true
+	r.cond.Broadcast()
+	r.mu.Unlock()
+}
+
+type h2TestPipeEnd struct {
+	r    *h2TestRing
+	w    *h2TestRing
+	addr net.Addr
+}
+
+func newH2TestStreamPair() (net.Conn, net.Conn) {
+	a2b := newH2TestRing()
+	b2a := newH2TestRing()
+	return &h2TestPipeEnd{r: b2a, w: a2b, addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}},
+		&h2TestPipeEnd{r: a2b, w: b2a, addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}}
+}
+
+func (e *h2TestPipeEnd) Read(p []byte) (int, error)  { return e.r.Read(p) }
+func (e *h2TestPipeEnd) Write(p []byte) (int, error) { return e.w.Write(p) }
+func (e *h2TestPipeEnd) Close() error {
+	e.r.Close()
+	e.w.Close()
+	return nil
+}
+func (e *h2TestPipeEnd) LocalAddr() net.Addr              { return e.addr }
+func (e *h2TestPipeEnd) RemoteAddr() net.Addr             { return e.addr }
+func (e *h2TestPipeEnd) SetDeadline(time.Time) error      { return nil }
+func (e *h2TestPipeEnd) SetReadDeadline(time.Time) error  { return nil }
+func (e *h2TestPipeEnd) SetWriteDeadline(time.Time) error { return nil }
+
+type testHTTP2ProxyServer struct {
+	tlsCfg               *tls.Config
+	wantAuth             string
+	enableExtendedConn   bool
+	capsuleHeader        string
+	connectUDPStatusCode int
+
+	mu          sync.Mutex
+	gotTCPHosts []string
+	gotUDPPaths []string
+	connCount   atomic.Int32
+	activeConns []net.Conn
+}
+
+func (ts *testHTTP2ProxyServer) openConn(context.Context, string, int, masque.OuterTCPConfig) (net.Conn, error) {
+	cPipe, sPipe := newH2TestStreamPair()
+	ts.mu.Lock()
+	ts.activeConns = append(ts.activeConns, sPipe)
+	ts.mu.Unlock()
+	go ts.serve(tls.Server(sPipe, ts.tlsCfg.Clone()))
+	return cPipe, nil
+}
+
+func (ts *testHTTP2ProxyServer) serve(tc *tls.Conn) {
+	defer tc.Close()
+	if err := tc.Handshake(); err != nil {
+		return
+	}
+	preface := make([]byte, len(http2.ClientPreface))
+	if _, err := io.ReadFull(tc, preface); err != nil || string(preface) != http2.ClientPreface {
+		return
+	}
+	ts.connCount.Add(1)
+
+	fr := http2.NewFramer(tc, tc)
+	fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
+
+	var writeMu sync.Mutex
+	writeHeaders := func(streamID uint32, endStream bool, fields ...hpack.HeaderField) error {
+		var buf bytes.Buffer
+		enc := hpack.NewEncoder(&buf)
+		for _, hf := range fields {
+			_ = enc.WriteField(hf)
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return fr.WriteHeaders(http2.HeadersFrameParam{
+			StreamID:      streamID,
+			BlockFragment: buf.Bytes(),
+			EndHeaders:    true,
+			EndStream:     endStream,
+		})
+	}
+	writeData := func(streamID uint32, p []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return fr.WriteData(streamID, false, p)
+	}
+
+	settings := []http2.Setting{
+		{ID: http2.SettingInitialWindowSize, Val: 4 << 20},
+	}
+	if ts.enableExtendedConn {
+		settings = append(settings, http2.Setting{ID: http2.SettingEnableConnectProtocol, Val: 1})
+	}
+	writeMu.Lock()
+	err := fr.WriteSettings(settings...)
+	if err == nil {
+		err = fr.WriteWindowUpdate(0, (4<<20)-65535)
+	}
+	writeMu.Unlock()
+	if err != nil {
+		return
+	}
+
+	type streamState struct {
+		isUDP bool
+		pipe  *h2TestRing
+	}
+	streams := make(map[uint32]*streamState)
+
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			for _, st := range streams {
+				st.pipe.Close()
+			}
+			return
+		}
+		switch f := f.(type) {
+		case *http2.SettingsFrame:
+			if !f.IsAck() {
+				writeMu.Lock()
+				_ = fr.WriteSettingsAck()
+				writeMu.Unlock()
+			}
+		case *http2.PingFrame:
+			if !f.IsAck() {
+				writeMu.Lock()
+				_ = fr.WritePing(true, f.Data)
+				writeMu.Unlock()
+			}
+		case *http2.MetaHeadersFrame:
+			hdrs := make(map[string]string)
+			for _, hf := range f.Fields {
+				hdrs[hf.Name] = hf.Value
+			}
+			if hdrs[":method"] != http.MethodConnect {
+				_ = writeHeaders(f.StreamID, true, hpack.HeaderField{Name: ":status", Value: "405"})
+				continue
+			}
+			if ts.wantAuth != "" && hdrs["proxy-authorization"] != ts.wantAuth {
+				_ = writeHeaders(f.StreamID, true, hpack.HeaderField{Name: ":status", Value: "407"})
+				continue
+			}
+
+			switch hdrs[":protocol"] {
+			case "":
+				// RFC 9113 Section 8.5 CONNECT MUST NOT include :scheme or :path.
+				if hdrs[":scheme"] != "" || hdrs[":path"] != "" || hdrs[":authority"] == "" {
+					_ = writeHeaders(f.StreamID, true, hpack.HeaderField{Name: ":status", Value: "400"})
+					continue
+				}
+				ts.mu.Lock()
+				ts.gotTCPHosts = append(ts.gotTCPHosts, hdrs[":authority"])
+				ts.mu.Unlock()
+				_ = writeHeaders(f.StreamID, false, hpack.HeaderField{Name: ":status", Value: "200"})
+				st := &streamState{isUDP: false, pipe: newH2TestRing()}
+				streams[f.StreamID] = st
+				go func(id uint32, p *h2TestRing) {
+					buf := make([]byte, 4096)
+					for {
+						n, err := p.Read(buf)
+						if err != nil {
+							return
+						}
+						if err := writeData(id, append([]byte("tcp:"), buf[:n]...)); err != nil {
+							return
+						}
+					}
+				}(f.StreamID, st.pipe)
+
+			case connectUDPProtocol:
+				ts.mu.Lock()
+				ts.gotUDPPaths = append(ts.gotUDPPaths, hdrs[":path"])
+				ts.mu.Unlock()
+				status := ts.connectUDPStatusCode
+				if status == 0 {
+					status = http.StatusOK
+				}
+				respFields := []hpack.HeaderField{{Name: ":status", Value: string(rune('0'+status/100)) + string(rune('0'+(status/10)%10)) + string(rune('0'+status%10))}}
+				if ts.capsuleHeader != "" {
+					respFields = append(respFields, hpack.HeaderField{Name: "capsule-protocol", Value: ts.capsuleHeader})
+				}
+				_ = writeHeaders(f.StreamID, status != http.StatusOK, respFields...)
+				if status != http.StatusOK {
+					continue
+				}
+				st := &streamState{isUDP: true, pipe: newH2TestRing()}
+				streams[f.StreamID] = st
+				go func(id uint32, p *h2TestRing) {
+					// Send an unknown capsule + non-zero context DATAGRAM capsule to verify client filtering.
+					var noise []byte
+					noise = appendProxyVarint(noise, 0x99)
+					noise = appendProxyVarint(noise, 4)
+					noise = append(noise, "skip"...)
+					noise = appendProxyVarint(noise, capsuleTypeDatagram)
+					noise = appendProxyVarint(noise, 5)
+					noise = appendProxyVarint(noise, 7)
+					noise = append(noise, "drop"...)
+					_ = writeData(id, noise)
+
+					parser := newProxyCapsuleParser(p)
+					for {
+						ct, cr, err := parser.Next()
+						if err != nil {
+							return
+						}
+						if ct != capsuleTypeDatagram {
+							_, _ = io.Copy(io.Discard, cr)
+							continue
+						}
+						dg, err := io.ReadAll(cr)
+						if err != nil {
+							return
+						}
+						cid, n, err := parseProxyVarint(dg)
+						if err != nil || cid != connectUDPDatagramCtxID {
+							continue
+						}
+						reply := append([]byte("udp:"), dg[n:]...)
+						var out []byte
+						out = appendProxyVarint(out, capsuleTypeDatagram)
+						out = appendProxyVarint(out, uint64(1+len(reply)))
+						out = appendProxyVarint(out, connectUDPDatagramCtxID)
+						out = append(out, reply...)
+						if err := writeData(id, out); err != nil {
+							return
+						}
+					}
+				}(f.StreamID, st.pipe)
+
+			default:
+				_ = writeHeaders(f.StreamID, true, hpack.HeaderField{Name: ":status", Value: "501"})
+			}
+
+		case *http2.DataFrame:
+			if st := streams[f.StreamID]; st != nil {
+				if data := f.Data(); len(data) > 0 {
+					_, _ = st.pipe.Write(data)
+					writeMu.Lock()
+					_ = fr.WriteWindowUpdate(0, uint32(len(data)))
+					_ = fr.WriteWindowUpdate(f.StreamID, uint32(len(data)))
+					writeMu.Unlock()
+				}
+				if f.StreamEnded() {
+					st.pipe.Close()
+					delete(streams, f.StreamID)
+				}
+			}
+		case *http2.RSTStreamFrame:
+			if st := streams[f.StreamID]; st != nil {
+				st.pipe.Close()
+				delete(streams, f.StreamID)
+			}
+		}
+	}
+}
+
+func TestHTTP2ProxyConnectAndConnectUDP(t *testing.T) {
+	const wantAuth = "Basic dXNlcjpwYXNz"
+	cert := newHTTP2TestCert(t, "proxy.example.com")
+	srv := &testHTTP2ProxyServer{
+		tlsCfg: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{http2.NextProtoTLS},
+		},
+		wantAuth:           wantAuth,
+		enableExtendedConn: true,
+		capsuleHeader:      "?1",
+	}
+	t.Cleanup(func() {
+		closeAllHTTP2Clients()
+		srv.mu.Lock()
+		for _, c := range srv.activeConns {
+			_ = c.Close()
+		}
+		srv.mu.Unlock()
+	})
+
+	prevOpener := http2OpenOuterConn
+	http2OpenOuterConn = srv.openConn
+	t.Cleanup(func() { http2OpenOuterConn = prevOpener })
+
+	// 1. ProtocolHTTP with hint "h2" (NO udp hint): TCP CONNECT works, UDP CONNECT-UDP rejected.
+	obTCPOnly := &config.Outbound{
+		Protocol:      config.ProtocolHTTP,
+		Address:       "proxy.example.com:443",
+		Authorization: wantAuth,
+		Hints: config.Hints{
+			HTTP: config.HTTPHintHTTP2,
+			TLS:  config.TLSHintInsecure,
+		},
+		Timeout: 5000,
+	}
+	if _, err := DialUDP(obTCPOnly, "198.51.100.1", 53); err == nil {
+		t.Fatal("expected HTTP/2 DialUDP without udp hint to fail")
+	}
+
+	// 2. ProtocolHTTP with hint "h2,udp": multiplexed RFC 9113 §8.5 TCP + RFC 9298 UDP on one connection.
+	ob := &config.Outbound{
+		Protocol:      config.ProtocolHTTP,
+		Address:       "proxy.example.com:443",
+		Authorization: wantAuth,
+		Hints: config.Hints{
+			HTTP: config.HTTPHintHTTP2,
+			UDP:  config.UDPHintUDP,
+			TLS:  config.TLSHintInsecure,
+		},
+		Timeout: 5000,
+	}
+
+	c1, sender, err := DialTCP(ob, "example.com", 443, []byte("hello"), 0, 0)
+	if err != nil {
+		t.Fatalf("DialTCP(h2) #1: %v", err)
+	}
+	if sender != nil {
+		t.Fatalf("expected nil sender for h2 proxy, got %v", sender)
+	}
+	c2, _, err := DialTCP(ob, "other.example.com", 8443, []byte("world"), 0, 0)
+	if err != nil {
+		t.Fatalf("DialTCP(h2) #2: %v", err)
+	}
+
+	got1 := make([]byte, len("tcp:hello"))
+	if _, err := io.ReadFull(c1, got1); err != nil || string(got1) != "tcp:hello" {
+		t.Fatalf("tcp #1 echo = (%q, %v)", got1, err)
+	}
+	got2 := make([]byte, len("tcp:world"))
+	if _, err := io.ReadFull(c2, got2); err != nil || string(got2) != "tcp:world" {
+		t.Fatalf("tcp #2 echo = (%q, %v)", got2, err)
+	}
+	_ = c1.Close()
+	_ = c2.Close()
+
+	// Multiplexed RFC 9298 CONNECT-UDP over the exact same HTTP/2 connection.
+	u, err := DialUDP(ob, "2001:db8::53", 53)
+	if err != nil {
+		t.Fatalf("DialUDP(h2): %v", err)
+	}
+	_ = u.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := u.Write([]byte("ping")); err != nil {
+		t.Fatalf("udp Write: %v", err)
+	}
+	ubuf := make([]byte, 64)
+	n, err := u.Read(ubuf)
+	if err != nil || string(ubuf[:n]) != "udp:ping" {
+		t.Fatalf("udp echo = (%q, %v), want udp:ping", ubuf[:n], err)
+	}
+	_ = u.Close()
+
+	if gotConns := srv.connCount.Load(); gotConns != 1 {
+		t.Fatalf("expected 1 multiplexed HTTP/2 connection for 2 TCP + 1 UDP streams, got %d", gotConns)
+	}
+
+	srv.mu.Lock()
+	if len(srv.gotTCPHosts) != 2 || srv.gotTCPHosts[0] != "example.com:443" || srv.gotTCPHosts[1] != "other.example.com:8443" {
+		srv.mu.Unlock()
+		t.Fatalf("unexpected TCP CONNECT authorities: %v", srv.gotTCPHosts)
+	}
+	if len(srv.gotUDPPaths) != 1 || srv.gotUDPPaths[0] != "/.well-known/masque/udp/2001%3Adb8%3A%3A53/53/" {
+		srv.mu.Unlock()
+		t.Fatalf("unexpected UDP CONNECT-UDP paths: %v", srv.gotUDPPaths)
+	}
+	// Drop underlying HTTP/2 connection and verify transparent reconnect.
+	_ = srv.activeConns[0].Close()
+	srv.mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		http2ClientsMu.Lock()
+		cl := http2Clients[ob]
+		http2ClientsMu.Unlock()
+		if cl != nil && cl.activeConn() == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	c3, _, err := DialTCP(ob, "reconn.example.com", 443, []byte("again"), 0, 0)
+	if err != nil {
+		t.Fatalf("DialTCP(h2) after reconnect: %v", err)
+	}
+	got3 := make([]byte, len("tcp:again"))
+	if _, err := io.ReadFull(c3, got3); err != nil || string(got3) != "tcp:again" {
+		t.Fatalf("tcp reconnect echo = (%q, %v)", got3, err)
+	}
+	_ = c3.Close()
+	if srv.connCount.Load() < 2 {
+		t.Fatalf("expected reconnect to establish a 2nd HTTP/2 connection, got %d", srv.connCount.Load())
+	}
+}
+
+func TestHTTP2ConnectUDPRejections(t *testing.T) {
+	cases := []struct {
+		name          string
+		enableExtConn bool
+		capsuleHeader string
+		statusCode    int
+	}{
+		{name: "no_extended_connect", enableExtConn: false, capsuleHeader: "?1", statusCode: http.StatusOK},
+		{name: "missing_capsule", enableExtConn: true, capsuleHeader: "", statusCode: http.StatusOK},
+		{name: "false_capsule", enableExtConn: true, capsuleHeader: "?0", statusCode: http.StatusOK},
+		{name: "http_403", enableExtConn: true, capsuleHeader: "?1", statusCode: http.StatusForbidden},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cert := newHTTP2TestCert(t, "proxy.example.com")
+			srv := &testHTTP2ProxyServer{
+				tlsCfg: &tls.Config{
+					Certificates: []tls.Certificate{cert},
+					NextProtos:   []string{http2.NextProtoTLS},
+				},
+				enableExtendedConn:   tc.enableExtConn,
+				capsuleHeader:        tc.capsuleHeader,
+				connectUDPStatusCode: tc.statusCode,
+			}
+			t.Cleanup(func() {
+				closeAllHTTP2Clients()
+				srv.mu.Lock()
+				for _, c := range srv.activeConns {
+					_ = c.Close()
+				}
+				srv.mu.Unlock()
+			})
+
+			prevOpener := http2OpenOuterConn
+			http2OpenOuterConn = srv.openConn
+			t.Cleanup(func() { http2OpenOuterConn = prevOpener })
+
+			ob := &config.Outbound{
+				Protocol: config.ProtocolHTTP,
+				Address:  "proxy.example.com:443",
+				Hints: config.Hints{
+					HTTP: config.HTTPHintHTTP2,
+					UDP:  config.UDPHintUDP,
+					TLS:  config.TLSHintInsecure,
+				},
+				Timeout: 2000,
+			}
+			if _, err := DialUDP(ob, "198.51.100.1", 53); err == nil {
+				t.Fatalf("expected HTTP/2 DialUDP to fail for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestHTTP1ConnectUDPUpgrade(t *testing.T) {
+	const wantAuth = "Basic dXNlcjpwYXNz"
+	cert := newHTTP2TestCert(t, "proxy.example.com")
+
+	runCase := func(t *testing.T, useTLS bool) {
+		t.Helper()
+		var gotPath, gotUpgrade, gotAuth string
+		var mu sync.Mutex
+
+		prevOpener := http1OpenOuterConn
+		http1OpenOuterConn = func(context.Context, string, int, masque.OuterTCPConfig) (net.Conn, error) {
+			cPipe, sPipe := newH2TestStreamPair()
+			go func() {
+				var conn net.Conn = sPipe
+				if useTLS {
+					tc := tls.Server(sPipe, &tls.Config{
+						Certificates: []tls.Certificate{cert},
+						NextProtos:   []string{"http/1.1"},
+					})
+					if err := tc.Handshake(); err != nil {
+						_ = tc.Close()
+						return
+					}
+					conn = tc
+				}
+				defer conn.Close()
+
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				mu.Lock()
+				gotPath = req.RequestURI
+				gotUpgrade = req.Header.Get("Upgrade")
+				gotAuth = req.Header.Get("Proxy-Authorization")
+				mu.Unlock()
+
+				resp := "HTTP/1.1 101 Switching Protocols\r\n" +
+					"Connection: Upgrade\r\n" +
+					"Upgrade: connect-udp\r\n" +
+					"Capsule-Protocol: ?1\r\n\r\n"
+				// Send response headers plus an unknown capsule in the same write to verify bufio preservation.
+				var out bytes.Buffer
+				out.WriteString(resp)
+				out.Write(appendProxyVarint(nil, 0x99))
+				out.Write(appendProxyVarint(nil, 4))
+				out.WriteString("skip")
+				if _, err := conn.Write(out.Bytes()); err != nil {
+					return
+				}
+
+				parser := newProxyCapsuleParser(br)
+				for {
+					ct, cr, err := parser.Next()
+					if err != nil {
+						return
+					}
+					if ct != capsuleTypeDatagram {
+						_, _ = io.Copy(io.Discard, cr)
+						continue
+					}
+					dg, err := io.ReadAll(cr)
+					if err != nil {
+						return
+					}
+					cid, n, err := parseProxyVarint(dg)
+					if err != nil || cid != connectUDPDatagramCtxID {
+						continue
+					}
+					reply := append([]byte("h1udp:"), dg[n:]...)
+					var frame []byte
+					frame = appendProxyVarint(frame, capsuleTypeDatagram)
+					frame = appendProxyVarint(frame, uint64(1+len(reply)))
+					frame = appendProxyVarint(frame, connectUDPDatagramCtxID)
+					frame = append(frame, reply...)
+					if _, err := conn.Write(frame); err != nil {
+						return
+					}
+				}
+			}()
+			return cPipe, nil
+		}
+		t.Cleanup(func() { http1OpenOuterConn = prevOpener })
+
+		ob := &config.Outbound{
+			Protocol:      config.ProtocolHTTP,
+			Address:       "proxy.example.com:8080",
+			Authorization: wantAuth,
+			Hints: config.Hints{
+				UDP: config.UDPHintUDP,
+				TLS: config.TLSHintInsecure,
+			},
+			Timeout: 5000,
+		}
+		if useTLS {
+			ob.Address = "proxy.example.com:443"
+			ob.Hints.HTTP = config.HTTPHintHTTPS
+		}
+
+		u, err := DialUDP(ob, "2001:db8::53", 53)
+		if err != nil {
+			t.Fatalf("DialUDP(http1 tls=%v): %v", useTLS, err)
+		}
+		defer u.Close()
+
+		if _, err := u.Write([]byte("ping")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		buf := make([]byte, 64)
+		n, err := u.Read(buf)
+		if err != nil || string(buf[:n]) != "h1udp:ping" {
+			t.Fatalf("Read = (%q, %v), want h1udp:ping", buf[:n], err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if gotPath != "/.well-known/masque/udp/2001%3Adb8%3A%3A53/53/" || gotUpgrade != connectUDPProtocol || gotAuth != wantAuth {
+			t.Fatalf("unexpected upgrade request: path=%q upgrade=%q auth=%q", gotPath, gotUpgrade, gotAuth)
+		}
+	}
+
+	t.Run("plain_http1", func(t *testing.T) { runCase(t, false) })
+	t.Run("https_http1", func(t *testing.T) { runCase(t, true) })
+
+	t.Run("without_udp_hint_rejected", func(t *testing.T) {
+		ob := &config.Outbound{
+			Protocol: config.ProtocolHTTP,
+			Address:  "proxy.example.com:8080",
+		}
+		if _, err := DialUDP(ob, "198.51.100.1", 53); err == nil {
+			t.Fatal("expected HTTP/1.1 DialUDP without udp hint to fail")
+		}
+	})
+
+	t.Run("rejects_non_101_or_bad_capsule", func(t *testing.T) {
+		badResponses := []string{
+			"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+			"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCapsule-Protocol: ?1\r\n\r\n",
+			"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?0\r\n\r\n",
+		}
+		for _, rawResp := range badResponses {
+			prevOpener := http1OpenOuterConn
+			http1OpenOuterConn = func(context.Context, string, int, masque.OuterTCPConfig) (net.Conn, error) {
+				cPipe, sPipe := newH2TestStreamPair()
+				go func() {
+					defer sPipe.Close()
+					br := bufio.NewReader(sPipe)
+					_, _ = http.ReadRequest(br)
+					_, _ = io.WriteString(sPipe, rawResp)
+				}()
+				return cPipe, nil
+			}
+			ob := &config.Outbound{
+				Protocol: config.ProtocolHTTP,
+				Address:  "proxy.example.com:8080",
+				Hints:    config.Hints{UDP: config.UDPHintUDP},
+				Timeout:  2000,
+			}
+			_, err := DialUDP(ob, "198.51.100.1", 53)
+			http1OpenOuterConn = prevOpener
+			if err == nil {
+				t.Fatalf("expected DialUDP to reject response %q", rawResp)
+			}
+		}
+	})
+}

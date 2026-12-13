@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/macronut/phantomsocks/internal/dns"
+	"github.com/macronut/phantomsocks/internal/masque"
 )
 
 func TestCreateDNSAndSharedReference(t *testing.T) {
@@ -25,7 +26,7 @@ func TestCreateDNSAndSharedReference(t *testing.T) {
 	CreateDNS([]DNSConfig{
 		{Name: "google", Address: "udp://8.8.8.8:53/?ecs=1.2.3.4"},
 		{Name: "dot", Protocol: "tls", Address: "8.8.8.8:853"},
-		{Name: "doh", Address: "https://1.1.1.1/dns-query?domain=cloudflare-dns.com"},
+		{Name: "doh", Address: "https://8.8.8.8/dns-query?domain=dns.google"},
 		{
 			Name:      "multi",
 			Address:   "udp://8.8.4.4:53",
@@ -246,5 +247,202 @@ func TestTunnelOutboundConfig(t *testing.T) {
 	}
 	if protocolName(ob6to4.Protocol) != "6to4" {
 		t.Fatalf("protocolName(Protocol6to4) = %q, want 6to4", protocolName(ob6to4.Protocol))
+	}
+}
+
+func TestHTTP3AndConnectIPOutboundConfig(t *testing.T) {
+	prevProfile := DefaultProfile
+	prevOutbound := DefaultOutbound
+	prevOutbounds := outboundsMap
+	prevDNS := dnsMap
+	t.Cleanup(func() {
+		CloseOutbounds()
+		DefaultProfile = prevProfile
+		DefaultOutbound = prevOutbound
+		outboundsMap = prevOutbounds
+		dnsMap = prevDNS
+	})
+
+	raw := `[
+		{
+			"name": "http-udp",
+			"protocol": "http",
+			"address": "proxy.example.com:8080",
+			"hint": "udp"
+		},
+		{
+			"name": "https-hint",
+			"protocol": "http",
+			"address": "proxy.example.com:443",
+			"hint": "https,insecure"
+		},
+		{
+			"name": "https-udp",
+			"protocol": "http",
+			"address": "proxy.example.com:443",
+			"hint": "https,udp"
+		},
+		{
+			"name": "h2-proxy",
+			"protocol": "http",
+			"address": "proxy.example.com:443",
+			"username": "alice",
+			"password": "secret",
+			"hint": "h2,udp,insecure"
+		},
+		{
+			"name": "h2-tcp-only",
+			"protocol": "http",
+			"address": "proxy.example.com:443",
+			"hint": "h2"
+		},
+		{
+			"name": "h3-proxy",
+			"protocol": "http",
+			"address": "https://proxy.example.com/.well-known/masque/udp/{target_host}/{target_port}/",
+			"username": "alice",
+			"password": "secret",
+			"hint": "h3,udp,quic-frag,insecure"
+		},
+		{
+			"name": "h3-alias",
+			"protocol": "h3",
+			"address": "proxy.example.com:443"
+		},
+		{
+			"name": "cip-dual",
+			"protocol": "connect-ip",
+			"address": "https://masque.example.com/.well-known/masque/ip/{target}/{ipproto}/",
+			"username": "alice",
+			"password": "secret",
+			"hint": "quic-frag,insecure",
+			"mtu": 1280
+		},
+		{
+			"name": "cip-h2",
+			"protocol": "connect-ip",
+			"device": "eth0",
+			"address": "masque.example.com:443",
+			"hint": "h2,ttl,tcp-frag,tls-frag,tfo",
+			"ttl": 5,
+			"mtu": 1280
+		},
+		{
+			"name": "cip-v4",
+			"protocol": "connect-ip",
+			"address": "masque.example.com:443",
+			"tunnel": {
+				"uri": "https://tunnel.example.net/",
+				"ip4addr": "10.200.0.2/32",
+				"private_key": "dGVzdC1rZXk=",
+				"public_key": "dGVzdC1wdWI="
+			}
+		},
+		{
+			"name": "cip-v6",
+			"protocol": "connect-ip",
+			"address": "masque.example.com:443",
+			"tunnel": {
+				"ip6addr": "2001:db8:1::2/128"
+			}
+		}
+	]`
+
+	var cfgs []OutboundConfig
+	if err := json.Unmarshal([]byte(raw), &cfgs); err != nil {
+		t.Fatalf("unmarshal OutboundConfig: %v", err)
+	}
+	if cfgs[9].Tunnel == nil || cfgs[9].Tunnel.IP4Addr != "10.200.0.2/32" || cfgs[9].Tunnel.URI != "https://tunnel.example.net/" || cfgs[9].Tunnel.PrivateKey != "dGVzdC1rZXk=" || cfgs[9].Tunnel.PublicKey != "dGVzdC1wdWI=" {
+		t.Fatalf("unexpected cip-v4 Tunnel config: %+v", cfgs[9].Tunnel)
+	}
+
+	devices := ConfigureOutbounds(cfgs)
+
+	obHTTPUDP := GetOutboundByName("http-udp")
+	if obHTTPUDP == nil || obHTTPUDP.Protocol != ProtocolHTTP || obHTTPUDP.IsHTTPSProxy() || !obHTTPUDP.SupportsConnectUDP() {
+		t.Fatalf("unexpected http-udp outbound: %+v", obHTTPUDP)
+	}
+
+	obHTTPS := GetOutboundByName("https-hint")
+	if obHTTPS == nil || obHTTPS.Protocol != ProtocolHTTP || !obHTTPS.IsHTTPSProxy() || obHTTPS.SupportsConnectUDP() {
+		t.Fatalf("unexpected https-hint outbound: %+v", obHTTPS)
+	}
+
+	obHTTPSUDP := GetOutboundByName("https-udp")
+	if obHTTPSUDP == nil || obHTTPSUDP.Protocol != ProtocolHTTP || !obHTTPSUDP.IsHTTPSProxy() || !obHTTPSUDP.SupportsConnectUDP() {
+		t.Fatalf("unexpected https-udp outbound: %+v", obHTTPSUDP)
+	}
+
+	obH2Proxy := GetOutboundByName("h2-proxy")
+	if obH2Proxy == nil || obH2Proxy.Protocol != ProtocolHTTP || !obH2Proxy.IsHTTP2Proxy() || !obH2Proxy.SupportsConnectUDP() {
+		t.Fatalf("unexpected h2-proxy outbound: %+v", obH2Proxy)
+	}
+	obH2TCPOnly := GetOutboundByName("h2-tcp-only")
+	if obH2TCPOnly == nil || !obH2TCPOnly.IsHTTP2Proxy() || obH2TCPOnly.SupportsConnectUDP() {
+		t.Fatalf("unexpected h2-tcp-only outbound: %+v", obH2TCPOnly)
+	}
+
+	obH3 := GetOutboundByName("h3-proxy")
+	if obH3 == nil || obH3.Protocol != ProtocolHTTP || !obH3.IsHTTP3Proxy() || !obH3.SupportsConnectUDP() {
+		t.Fatalf("unexpected h3-proxy outbound: %+v", obH3)
+	}
+	if protocolName(obH3.Protocol) != "http" {
+		t.Fatalf("protocolName(ProtocolHTTP) = %q, want http", protocolName(obH3.Protocol))
+	}
+	if obH3.Authorization != "Basic YWxpY2U6c2VjcmV0" {
+		t.Fatalf("h3 Authorization = %q", obH3.Authorization)
+	}
+	if obH3.Hints.QUIC != QUICHintFrag || obH3.Hints.TLS != TLSHintInsecure {
+		t.Fatalf("unexpected h3 hints: %+v", obH3.Hints)
+	}
+
+	obH3Alias := GetOutboundByName("h3-alias")
+	if obH3Alias == nil || obH3Alias.Protocol != ProtocolHTTP || !obH3Alias.IsHTTP3Proxy() || obH3Alias.SupportsConnectUDP() {
+		t.Fatalf("unexpected h3-alias outbound: %+v", obH3Alias)
+	}
+
+	obDual := GetOutboundByName("cip-dual")
+	if obDual == nil || obDual.Protocol != ProtocolConnectIP {
+		t.Fatalf("unexpected cip-dual outbound: %+v", obDual)
+	}
+	if protocolName(obDual.Protocol) != "connect-ip" {
+		t.Fatalf("protocolName(ProtocolConnectIP) = %q, want connect-ip", protocolName(obDual.Protocol))
+	}
+	if obDual.Authorization != "Basic YWxpY2U6c2VjcmV0" {
+		t.Fatalf("Authorization = %q, want Basic YWxpY2U6c2VjcmV0", obDual.Authorization)
+	}
+	if obDual.Hints.IP != IPHintIPv4|IPHintIPv6 {
+		t.Fatalf("cip-dual IP hints = %#x, want dual-stack %#x", obDual.Hints.IP, IPHintIPv4|IPHintIPv6)
+	}
+	if obDual.Hints.QUIC != QUICHintFrag || obDual.Hints.TLS != TLSHintInsecure || obDual.Hints.TCP != 0 {
+		t.Fatalf("unexpected cip-dual hints: %+v", obDual.Hints)
+	}
+	if obDual.ConnectIPUsesHTTP2() == masque.ConnectIPHTTP3Supported() {
+		t.Fatalf("cip-dual ConnectIPUsesHTTP2() = %v, want %v (ConnectIPHTTP3Supported=%v)",
+			obDual.ConnectIPUsesHTTP2(), !masque.ConnectIPHTTP3Supported(), masque.ConnectIPHTTP3Supported())
+	}
+
+	obH2 := GetOutboundByName("cip-h2")
+	if obH2 == nil || obH2.Protocol != ProtocolConnectIP {
+		t.Fatalf("unexpected cip-h2 outbound: %+v", obH2)
+	}
+	if !obH2.ConnectIPUsesHTTP2() {
+		t.Fatal("expected cip-h2 ConnectIPUsesHTTP2() = true")
+	}
+	if obH2.Hints.HTTP != HTTPHintHTTP2 || obH2.Hints.TCP != (TCPHintTTL|TCPHintFrag|TCPHintTFO) || obH2.Hints.TLS != TLSHintFrag {
+		t.Fatalf("unexpected cip-h2 hints: %+v", obH2.Hints)
+	}
+	if len(devices) != 1 || devices[0] != "eth0" {
+		t.Fatalf("expected H2 connect-ip with ttl hint to register capture device eth0, got %v", devices)
+	}
+
+	obV4 := GetOutboundByName("cip-v4")
+	if obV4 == nil || obV4.Hints.IP != IPHintIPv4 {
+		t.Fatalf("cip-v4 IP hints = %#x, want IPHintIPv4", obV4.Hints.IP)
+	}
+
+	obV6 := GetOutboundByName("cip-v6")
+	if obV6 == nil || obV6.Hints.IP != IPHintIPv6 {
+		t.Fatalf("cip-v6 IP hints = %#x, want IPHintIPv6", obV6.Hints.IP)
 	}
 }

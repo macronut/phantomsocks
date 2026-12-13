@@ -151,7 +151,7 @@ func redirectTLS(client net.Conn, addr *net.TCPAddr, outbound *config.Outbound, 
 		}
 	}
 
-	if outbound.Hints.TLS&config.TLSHintRecordFrag != 0 {
+	if !outbound.ConnectIPUsesHTTP2() && !outbound.IsHTTP2Proxy() && outbound.Hints.TLS&config.TLSHintRecordFrag != 0 {
 		header, offset = tlsutil.FragmentClientHello(header, offset, length, tlsutil.FragmentOptions{
 			SplitSNI:     outbound.Hints.TLS&config.TLSHintFrag != 0,
 			SubHeader:    outbound.Hints.TLS&config.TLSHintSubFrag != 0,
@@ -199,10 +199,10 @@ func redirectHTTP(client net.Conn, outbound *config.Outbound, domain string, por
 	slog.Info("Redirect", "client", client.RemoteAddr(), "domain", domain, "port", port, "device", outbound.Device, "elapsed", time.Since(startTime))
 
 	switch {
-	case outbound.Hints.HTTP&config.HTTPHintHTTP3 != 0:
+	case outbound.Protocol != config.ProtocolHTTP && outbound.Hints.HTTP&config.HTTPHintHTTP3 != 0:
 		tlsutil.HTTPMove(client, "h3", header)
 		return nil, true
-	case outbound.Hints.HTTP&config.HTTPHintHTTPS != 0:
+	case outbound.Protocol != config.ProtocolHTTP && outbound.Hints.HTTP&config.HTTPHintHTTPS != 0:
 		tlsutil.HTTPMove(client, "https", header)
 		return nil, true
 	case outbound.Hints.HTTP&config.HTTPHintMove != 0:

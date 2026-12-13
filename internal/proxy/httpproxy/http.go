@@ -114,6 +114,11 @@ func Serve(client net.Conn) {
 		return
 	}
 
+	if method == "GET" && strings.HasPrefix(target, "/") {
+		serveConnectUDP(client, b[:n])
+		return
+	}
+
 	authority := strings.TrimPrefix(target, "http://")
 	if i := strings.IndexByte(authority, '/'); i >= 0 {
 		authority = authority[:i]
