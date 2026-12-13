@@ -8,12 +8,11 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/packet"
 )
 
@@ -87,47 +86,6 @@ func resolveInterfaceIPv4(name string, preferred, exclude netip.Addr, requirePub
 		return interfaceAddress{}, fmt.Errorf("interface %s: %w", name, err)
 	}
 	return interfaceAddress{ip: ip, index: iface.Index}, nil
-}
-
-func detectDefaultDevice() string {
-	switch runtime.GOOS {
-	case "linux", "android":
-		out, err := exec.Command("ip", "r").CombinedOutput()
-		if err != nil {
-			return ""
-		}
-		for line := range strings.SplitSeq(string(out), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) > 4 && fields[0] == "default" {
-				return fields[4]
-			}
-		}
-	case "darwin", "freebsd", "openbsd", "netbsd", "dragonfly":
-		out, err := exec.Command("route", "-n", "get", "default").CombinedOutput()
-		if err != nil {
-			return ""
-		}
-		for line := range strings.SplitSeq(string(out), "\n") {
-			line = strings.TrimSpace(line)
-			if iface, ok := strings.CutPrefix(line, "interface:"); ok {
-				return strings.TrimSpace(iface)
-			}
-		}
-	case "windows":
-		out, err := exec.Command("route", "print", "0.0.0.0").CombinedOutput()
-		if err != nil {
-			return ""
-		}
-		for line := range strings.SplitSeq(string(out), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) >= 5 && fields[0] == "0.0.0.0" && fields[1] == "0.0.0.0" {
-				if name := interfaceByIPv4(fields[3]); name != "" {
-					return name
-				}
-			}
-		}
-	}
-	return ""
 }
 
 func interfaceByIPv4(ipStr string) string {
@@ -214,7 +172,7 @@ func newManager(
 
 	device := strings.TrimSpace(cfg.Device)
 	if device == "" {
-		device = detectDefaultDevice()
+		device, _ = netutil.DefaultRouteDevice(interfaceByIPv4)
 	}
 	if device == "" {
 		return nil, fmt.Errorf("%s requires a network device", cfg.Protocol)
@@ -270,18 +228,12 @@ func newManager(
 		slog.Warn("tunnel initial setup deferred, will retry", "name", m.name, "protocol", m.protocol, "device", m.device, "err", err)
 	}
 
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		m.watchLoop()
-	}()
+	m.wg.Go(m.watchLoop)
 
 	if m.he != nil {
-		m.wg.Add(1)
-		go func() {
-			defer m.wg.Done()
+		m.wg.Go(func() {
 			m.he.monitor(m.ctx, m.currentLocalIPv4, m.heFetch)
-		}()
+		})
 	}
 
 	return m, nil

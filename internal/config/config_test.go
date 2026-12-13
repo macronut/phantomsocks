@@ -37,7 +37,7 @@ func TestCreateDNSAndSharedReference(t *testing.T) {
 		},
 	})
 
-	CreateOutbounds([]OutboundConfig{
+	ConfigureOutbounds([]OutboundConfig{
 		{Name: "default", DNS: "google"},
 		{Name: "https", DNS: "google", Hint: "https"},
 		{Name: "tls", DNS: "dot"},
@@ -92,7 +92,7 @@ func TestQUICWriteOptionsHints(t *testing.T) {
 		dnsMap = prevDNS
 	})
 
-	CreateOutbounds([]OutboundConfig{
+	ConfigureOutbounds([]OutboundConfig{
 		{Name: "default"},
 		{Name: "bogus", Hint: "quic-bogus"},
 		{Name: "ack", Hint: "quic-ack"},
@@ -142,7 +142,7 @@ func TestOutboundLogValueRedactsAuthorization(t *testing.T) {
 		dnsMap = prevDNS
 	})
 
-	CreateOutbounds([]OutboundConfig{
+	ConfigureOutbounds([]OutboundConfig{
 		{Name: "default"},
 		{Name: "http-noauth", Protocol: "http", Address: "127.0.0.1:8080"},
 		{Name: "http-auth", Protocol: "http", Address: "127.0.0.1:8080", Username: "alice", Password: "super-secret"},
@@ -220,7 +220,7 @@ func TestTunnelOutboundConfig(t *testing.T) {
 		t.Fatalf("unexpected 6in4 OutboundConfig: %+v, Tunnel=%+v", cfgs[0], cfgs[0].Tunnel)
 	}
 
-	CreateOutbounds(cfgs)
+	ConfigureOutbounds(cfgs)
 	ob6in4 := GetOutboundByName("he-6in4")
 	if ob6in4 == nil || ob6in4.Protocol != Protocol6in4 {
 		t.Fatalf("unexpected 6in4 outbound: %+v", ob6in4)

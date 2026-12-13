@@ -39,6 +39,13 @@ func LoadProfile(filename string) error {
 
 		l, _, _ := strings.Cut(line, "#")
 		key, val, hasEq := strings.Cut(l, "=")
+		domain := key
+		if hasEq && strings.HasSuffix(key, "]") {
+			domain, _, _ = strings.Cut(key, "[")
+		}
+		if !strings.HasPrefix(key, "[") && oversizedRule(domain, filename) {
+			continue
+		}
 		if hasEq {
 			if err := applyProfileAssignment(line, l, key, val, currentOutbound); err != nil {
 				return err
@@ -76,6 +83,15 @@ func LoadProfile(filename string) error {
 	return nil
 }
 
+func oversizedRule(name, filename string) bool {
+	limit := domainRuleLimit(name)
+	if len(name) <= limit {
+		return false
+	}
+	slog.Warn("skipping oversized domain rule", "file", filename, "bytes", len(name), "limit", limit, "prefix", name[:limit])
+	return true
+}
+
 func applyProfileAssignment(line, entry, key, val string, currentOutbound *Outbound) error {
 	switch {
 	case key == "dns-min-ttl":
@@ -87,12 +103,7 @@ func applyProfileAssignment(line, entry, key, val string, currentOutbound *Outbo
 		}
 		dns.MinTTL = uint32(ttl)
 	case key == "subdomain":
-		depth, err := strconv.Atoi(val)
-		if err != nil {
-			slog.Error("invalid profile subdomain depth", "line", line, "err", err)
-			return err
-		}
-		SubdomainDepth = depth
+		return nil // Ignore the retired setting in existing profiles.
 	case strings.HasSuffix(key, "]"):
 		if domain, kind, ok := strings.Cut(strings.TrimSuffix(key, "]"), "["); ok {
 			if records, ok := dns.Cache[domain]; ok {
@@ -113,8 +124,8 @@ func applyProfileAssignment(line, entry, key, val string, currentOutbound *Outbo
 		if records, ok := dns.Cache[quote]; ok {
 			dns.Cache[key] = records
 		}
-		if outbound, ok := DefaultProfile.DomainMap[quote]; ok {
-			DefaultProfile.DomainMap[key] = outbound
+		if outbound, ok := DefaultProfile.domainMap[quote]; ok {
+			DefaultProfile.setDomain(key, outbound)
 		}
 	default:
 		addProfileRecords(key, val, currentOutbound)
@@ -169,13 +180,13 @@ func addProfileRecords(key, val string, currentOutbound *Outbound) {
 	if ip != nil {
 		target = ip.String()
 	}
-	DefaultProfile.DomainMap[target] = currentOutbound
+	DefaultProfile.setDomain(target, currentOutbound)
 	dns.Cache[target] = records
 }
 
 func addProfileRoute(key string, currentOutbound *Outbound) {
 	if addr, err := net.ResolveTCPAddr("tcp", key); err == nil {
-		DefaultProfile.DomainMap[addr.String()] = currentOutbound
+		DefaultProfile.setDomain(addr.String(), currentOutbound)
 		return
 	}
 
@@ -199,15 +210,15 @@ func addProfileRoute(key string, currentOutbound *Outbound) {
 	}
 
 	if ip := net.ParseIP(key); ip != nil {
-		DefaultProfile.DomainMap[ip.String()] = currentOutbound
+		DefaultProfile.setDomain(ip.String(), currentOutbound)
 		return
 	}
 
 	if currentOutbound.DNS != nil || currentOutbound.Protocol != 0 {
-		DefaultProfile.DomainMap[key] = currentOutbound
+		DefaultProfile.setDomain(key, currentOutbound)
 		dns.Cache[key] = new(dns.Records)
 	} else {
-		DefaultProfile.DomainMap[key] = nil
+		DefaultProfile.setDomain(key, nil)
 	}
 }
 
@@ -228,7 +239,7 @@ func LoadHosts(filename string) error {
 		}
 
 		ipStr, name, ok := strings.Cut(line, "\t")
-		if !ok {
+		if !ok || (strings.HasPrefix(name, ".") && oversizedRule(name, filename)) {
 			continue
 		}
 
@@ -237,24 +248,9 @@ func LoadHosts(filename string) error {
 			continue
 		}
 
-		offset := 0
-		for range SubdomainDepth {
-			off := strings.Index(name[offset:], ".")
-			if off == -1 {
-				break
-			}
-			offset += off
-			if result, ok := dns.Cache[name[offset:]]; ok {
-				records = new(dns.Records)
-				*records = *result
-				dns.Cache[name] = records
-				continue
-			}
-			offset++
-		}
-
-		if records == nil {
-			records = new(dns.Records)
+		records = new(dns.Records)
+		if parent := dns.LoadParentCache(name); parent != nil {
+			*records = *parent
 		}
 
 		outbound, _ := DefaultProfile.GetOutbound(name)
@@ -293,7 +289,7 @@ func GetPAC(address, profile string) string {
 	}
 
 	var rule strings.Builder
-	for host := range DefaultProfile.DomainMap {
+	for host := range DefaultProfile.domainMap {
 		fmt.Fprintf(&rule, "%q:1,\n", host)
 	}
 	const tmpl = `var proxy = 'SOCKS %s';
@@ -303,7 +299,7 @@ function FindProxyForURL(url, host) {
 	if (rules[host] != undefined) {
 		return proxy;
 	}
-	for (var i = 0; i < %d; i++){
+	while (host.length) {
 		var dot = host.indexOf(".");
 		if (dot == -1) {return 'DIRECT';}
 		host = host.slice(dot);
@@ -313,5 +309,5 @@ function FindProxyForURL(url, host) {
 	return 'DIRECT';
 }
 `
-	return fmt.Sprintf(tmpl, address, rule.String(), SubdomainDepth)
+	return fmt.Sprintf(tmpl, address, rule.String())
 }

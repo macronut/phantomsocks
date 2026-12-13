@@ -20,13 +20,7 @@ func TCPAddrPort(addr *net.TCPAddr) netip.AddrPort {
 }
 
 func validOptionalPort(port string) bool {
-	if port == "" {
-		return true
-	}
-	if port[0] != ':' {
-		return false
-	}
-	for _, b := range port[1:] {
+	for _, b := range port {
 		if b < '0' || b > '9' {
 			return false
 		}
@@ -36,16 +30,12 @@ func validOptionalPort(port string) bool {
 
 // SplitHostPort splits an optional host:port string, stripping IPv6 brackets.
 func SplitHostPort(hostport string) (host string, port int) {
-	var err error
 	host = hostport
-
-	colon := strings.LastIndexByte(host, ':')
-	if colon != -1 && validOptionalPort(host[colon:]) {
-		port, err = strconv.Atoi(host[colon+1:])
-		if err != nil {
-			port = 0
+	if h, p, ok := strings.CutLast(hostport, ":"); ok && validOptionalPort(p) {
+		host = h
+		if n, err := strconv.Atoi(p); err == nil {
+			port = n
 		}
-		host = host[:colon]
 	}
 
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {

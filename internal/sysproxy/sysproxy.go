@@ -15,7 +15,7 @@ func SetKeepAlive(conn net.Conn) error {
 }
 
 // InstallService installs the OS background service.
-func InstallService() {}
+func InstallService(args ...string) {}
 
 // RemoveService removes the OS background service.
 func RemoveService() {}

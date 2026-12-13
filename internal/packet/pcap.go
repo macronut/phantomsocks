@@ -3,16 +3,15 @@
 package packet
 
 import (
+	"encoding/binary"
 	"errors"
 	"log/slog"
 	"net"
 	"os"
-	"os/exec"
 	"runtime"
-	"strings"
-	"time"
+	"slices"
+	"sync"
 
-	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
 
@@ -30,11 +29,7 @@ var pcapHintMap = selectHints(
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 
-var (
-	connWait4  [65536]uint32
-	connWait6  [65536]uint32
-	pcapHandle *pcap.Handle
-)
+var pcapMonitors deviceMonitorSet
 
 type pcapBackend struct {
 	baseBackend
@@ -47,95 +42,54 @@ func (pcapBackend) Hints() map[string]Hints { return pcapHintMap }
 func (pcapBackend) SupportsInjection() bool { return true }
 
 func (pcapBackend) DefaultDevice() string {
-	switch runtime.GOOS {
-	case "linux", "android":
-		out, err := exec.Command("ip", "r").CombinedOutput()
-		if err != nil {
-			slog.Error("detect default device failed", "err", err)
-			return ""
-		}
-		for line := range strings.SplitSeq(string(out), "\n") {
-			route := strings.Fields(line)
-			if len(route) > 4 && route[0] == "default" {
-				return route[4]
-			}
-		}
-	case "windows":
-		out, err := exec.Command("route", "print", "0.0.0.0").CombinedOutput()
-		if err != nil {
-			slog.Error("detect default device failed", "err", err)
-			return ""
-		}
-		for line := range strings.SplitSeq(string(out), "\n") {
-			route := strings.Fields(line)
-			if len(route) >= 5 && route[0] == "0.0.0.0" && route[1] == "0.0.0.0" {
-				if name := getDevFromIP(route[3]); name != "" {
-					return name
-				}
-			}
-		}
-	case "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos":
-		out, err := exec.Command("route", "-n", "get", "default").CombinedOutput()
-		if err != nil {
-			slog.Error("detect default device failed", "err", err)
-			return ""
-		}
-		for line := range strings.SplitSeq(string(out), "\n") {
-			line = strings.TrimSpace(line)
-			if iface, ok := strings.CutPrefix(line, "interface:"); ok {
-				return strings.TrimSpace(iface)
-			}
-		}
+	name, err := netutil.DefaultRouteDevice(getDevFromIP)
+	if err != nil {
+		slog.Error("detect default device failed", "err", err)
 	}
-	return ""
+	return name
 }
 
-func (pcapBackend) StartMonitor(devices []string) bool {
-	for i := 0; i < 65536; i++ {
-		connInfo4[i] = make(chan *ConnectionInfo)
-		connInfo6[i] = make(chan *ConnectionInfo)
+func ensurePcapMonitor(device string) bool {
+	if !pcapMonitors.tryAdd(device) {
+		return false
 	}
-
-	for _, dev := range devices {
-		go monitorPcapDevice(dev)
-	}
-
+	go monitorPcapDevice(device)
 	return true
 }
 
+func ensurePcapMonitorForIP(ip net.IP) {
+	if dev := interfaceNameForIP(ip); dev != "" {
+		ensurePcapMonitor(dev)
+	}
+}
+
+func (pcapBackend) StartMonitor(devices []string) bool {
+	started := false
+	for _, dev := range devices {
+		if ensurePcapMonitor(dev) {
+			started = true
+		}
+	}
+	return started
+}
+
+func (pcapBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, *ConnectionInfo, error) {
+	return dialTrackedHandshake(laddr, raddr, cfg, nil, ensurePcapMonitorForIP)
+}
+
 func pcapWriteEthernetPacket(connInfo *ConnectionInfo, payload []byte, hint uint32, ttl uint8, count int) error {
-	if connInfo.Link == nil {
+	if connInfo.Link == nil || connInfo.sendLink == nil {
 		return errors.New("Invalid LinkLayer")
 	}
 
-	tcpLayer := buildModifiedTCP(connInfo, hint, false)
+	tcpLayer := buildModifiedTCP(connInfo, hint, len(connInfo.TCP.Options) > 0)
 	payload, options := applyTCPHints(tcpLayer, payload, hint)
 	link := connInfo.Link.(*layers.Ethernet)
 	outgoingPacket := serializePacketLayers(link, connInfo.IP, tcpLayer, payload, hint, ttl, options)
 
-	for i := 0; i < count; i++ {
-		if err := pcapHandle.WritePacketData(outgoingPacket); err != nil {
+	for range count {
+		if err := connInfo.sendLink(outgoingPacket); err != nil {
 			return err
-		}
-	}
-
-	return nil
-}
-
-func waitForPcapConnInfo(raddr, laddr *net.TCPAddr) *ConnectionInfo {
-	defer DelConn(raddr.String())
-
-	if raddr.IP.To4() != nil {
-		select {
-		case connInfo := <-connInfo4[laddr.Port]:
-			return connInfo
-		case <-time.After(time.Second):
-		}
-	} else {
-		select {
-		case connInfo := <-connInfo6[laddr.Port]:
-			return connInfo
-		case <-time.After(time.Second):
 		}
 	}
 
@@ -183,179 +137,116 @@ func findDev(name string) string {
 	return ""
 }
 
+func pcapFrameIPData(linkType layers.LinkType, frame []byte) (ipData []byte, isEthernet bool, ok bool) {
+	switch linkType {
+	case layers.LinkTypeEthernet:
+		if len(frame) < 14 {
+			return nil, false, false
+		}
+		etherType := binary.BigEndian.Uint16(frame[12:14])
+		if etherType != 0x0800 && etherType != 0x86dd {
+			return nil, false, false
+		}
+		return frame[14:], true, true
+	case layers.LinkTypeLinuxSLL:
+		if len(frame) < 16 {
+			return nil, false, false
+		}
+		proto := binary.BigEndian.Uint16(frame[14:16])
+		if proto != 0x0800 && proto != 0x86dd {
+			return nil, false, false
+		}
+		return frame[16:], false, true
+	case layers.LinkTypeNull, layers.LinkTypeLoop:
+		if len(frame) < 4 {
+			return nil, false, false
+		}
+		return frame[4:], false, true
+	case layers.LinkTypeRaw, layers.LinkTypeIPv4, layers.LinkTypeIPv6:
+		return frame, false, true
+	default:
+		return nil, false, false
+	}
+}
+
 func monitorPcapDevice(device string) {
+	defer pcapMonitors.remove(device)
+
+	pcapDev := device
 	slog.Info("pcap monitoring device", "device", device)
 	if runtime.GOOS == "windows" {
-		device = findDev(device)
+		pcapDev = findDev(device)
+		if pcapDev == "" {
+			slog.Error("pcap device not found", "device", device)
+			return
+		}
 	}
 
 	const snapLen int32 = 65535
 	const filter = "(ip6[6]==6 and ip6[53]&2==2) or (tcp[13]&2==2)"
 
-	var err error
-	pcapHandle, err = pcap.OpenLive(device, snapLen, true, pcap.BlockForever)
+	handle, err := pcap.OpenLive(pcapDev, snapLen, true, pcap.BlockForever)
 	if err != nil {
-		slog.Error("pcap open live failed", "device", device, "err", err)
+		slog.Error("pcap open live failed", "device", pcapDev, "err", err)
+		return
+	}
+	defer handle.Close()
+
+	if err = handle.SetBPFFilter(filter); err != nil {
+		slog.Error("pcap set BPF filter failed", "device", pcapDev, "err", err)
 		return
 	}
 
-	if err = pcapHandle.SetBPFFilter(filter); err != nil {
-		slog.Error("pcap set BPF filter failed", "device", device, "err", err)
-		return
+	var writeMu sync.Mutex
+	writeFrame := func(raw []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return handle.WritePacketData(raw)
 	}
-	defer pcapHandle.Close()
+	linkType := handle.LinkType()
 
-	packetSource := gopacket.NewPacketSource(pcapHandle, pcapHandle.LinkType())
-	packetSource.NoCopy = false
+	handshakes.addMonitor()
+	defer handshakes.removeMonitor()
+
 	for {
-		packet, err := packetSource.NextPacket()
+		data, _, err := handle.ReadPacketData()
 		if err != nil {
-			slog.Error("pcap read packet failed", "err", err)
+			slog.Error("pcap read packet failed", "device", pcapDev, "err", err)
 			continue
 		}
-
-		link := packet.LinkLayer()
-		ip := packet.NetworkLayer()
-		tcp := packet.TransportLayer().(*layers.TCP)
-		synack := tcp.SYN && tcp.ACK
-
-		switch ip := ip.(type) {
-		case *layers.IPv4:
-			var (
-				srcPort layers.TCPPort
-				synAddr string
-				hint    uint32
-			)
-			if synack {
-				hint = connWait4[tcp.DstPort]
-				if hint == 0 {
-					continue
-				}
-				srcPort = tcp.DstPort
-				addr := net.TCPAddr{IP: ip.SrcIP, Port: int(tcp.SrcPort)}
-				synAddr = addr.String()
-			} else {
-				srcPort = tcp.SrcPort
-				addr := net.TCPAddr{IP: ip.DstIP, Port: int(tcp.DstPort)}
-				synAddr = addr.String()
-				if result, ok := connSyn.Load(synAddr); ok {
-					hint = result.(synInfo).Hint
-				}
-			}
-
-			if hint == 0 {
-				continue
-			}
-
-			if synack {
-				srcIP := ip.DstIP
-				ip.DstIP = ip.SrcIP
-				ip.SrcIP = srcIP
-				ip.TTL = 64
-
-				tcp.DstPort = tcp.SrcPort
-				tcp.SrcPort = srcPort
-				ack := tcp.Seq + 1
-				tcp.Seq = tcp.Ack - 1
-				tcp.Ack = ack
-			}
-
-			ch := connInfo4[srcPort]
-			var connInfo *ConnectionInfo
-			switch link := link.(type) {
-			case *layers.Ethernet:
-				if synack {
-					srcMAC := link.DstMAC
-					link.DstMAC = link.SrcMAC
-					link.SrcMAC = srcMAC
-				}
-				connInfo = &ConnectionInfo{Link: link, IP: ip, TCP: *tcp}
-			default:
-				connInfo = &ConnectionInfo{IP: ip, TCP: *tcp}
-			}
-
-			if hint&TCPHintSYNX2 != 0 {
-				if synack {
-					connWait4[srcPort] = 0
-				} else {
-					sendPacket(packet)
-				}
-			}
-
-			go func() {
-				select {
-				case ch <- connInfo:
-				case <-time.After(2 * time.Second):
-				}
-			}()
-		case *layers.IPv6:
-			var (
-				srcPort layers.TCPPort
-				synAddr string
-				hint    uint32
-			)
-			if synack {
-				hint = connWait6[tcp.DstPort]
-				if hint == 0 {
-					continue
-				}
-				srcPort = tcp.DstPort
-				addr := net.TCPAddr{IP: ip.SrcIP, Port: int(tcp.SrcPort)}
-				synAddr = addr.String()
-			} else {
-				srcPort = tcp.SrcPort
-				addr := net.TCPAddr{IP: ip.DstIP, Port: int(tcp.DstPort)}
-				synAddr = addr.String()
-				if result, ok := connSyn.Load(synAddr); ok {
-					hint = result.(synInfo).Hint
-				}
-			}
-
-			if hint == 0 {
-				continue
-			}
-
-			if synack {
-				srcIP := ip.DstIP
-				ip.DstIP = ip.SrcIP
-				ip.SrcIP = srcIP
-				ip.HopLimit = 64
-
-				tcp.DstPort = tcp.SrcPort
-				tcp.SrcPort = srcPort
-				ack := tcp.Seq + 1
-				tcp.Seq = tcp.Ack - 1
-				tcp.Ack = ack
-			}
-
-			ch := connInfo6[srcPort]
-			var connInfo *ConnectionInfo
-			switch link := link.(type) {
-			case *layers.Ethernet:
-				if synack {
-					srcMAC := link.DstMAC
-					link.DstMAC = link.SrcMAC
-					link.SrcMAC = srcMAC
-				}
-				connInfo = &ConnectionInfo{Link: link, IP: ip, TCP: *tcp}
-			default:
-				connInfo = &ConnectionInfo{IP: ip, TCP: *tcp}
-			}
-
-			if hint&TCPHintSYNX2 != 0 {
-				if synack {
-					connWait6[srcPort] = 0
-				} else {
-					sendPacket(packet)
-				}
-			}
-
-			go func() {
-				select {
-				case ch <- connInfo:
-				case <-time.After(2 * time.Second):
-				}
-			}()
-		}
+		handleCapturedPcapFrame(linkType, data, writeFrame)
 	}
+}
+
+func handleCapturedPcapFrame(linkType layers.LinkType, frame []byte, writeFrame func([]byte) error) {
+	ipData, isEthernet, ok := pcapFrameIPData(linkType, frame)
+	if !ok {
+		return
+	}
+	pkt, ok := parseCapturedIPTCP(ipData)
+	if !ok {
+		return
+	}
+	w := handshakes.lookup(pkt.handshakeKey())
+	if w == nil {
+		return
+	}
+
+	if !pkt.synAck {
+		_, doSYNX2, _, _ := w.recordSYN(pkt.seq, pkt.window)
+		if doSYNX2 {
+			frameCopy := slices.Clone(frame)
+			rawTCPCopy := slices.Clone(pkt.rawTCP)
+			ipLayer := pkt.outboundIPLayer(64)
+			go sendPcapDuplicateSYN(isEthernet, frameCopy, ipLayer, rawTCPCopy, writeFrame)
+		}
+		return
+	}
+
+	_, clientWin, _, _, _ := w.evaluateSYNACK(pkt.ack, false)
+	var link *layers.Ethernet
+	if isEthernet {
+		link = invertEthernetHeader(frame)
+	}
+	w.deliver(pkt.buildClientConnInfo(clientWin, 64, 64, link, writeFrame))
 }

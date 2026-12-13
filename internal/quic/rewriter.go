@@ -431,10 +431,7 @@ func decorateInitialPlaintext(plaintext []byte, opts WriteOptions) ([]byte, bool
 		return plaintext, false
 	}
 
-	out := make([]byte, 0, len(prefix)+len(kept))
-	out = append(out, prefix...)
-	out = append(out, kept...)
-	return out, true
+	return slices.Concat(prefix, kept), true
 }
 
 func decorateInitialDatagrams(datagrams [][]byte, opts WriteOptions, expectedPN uint64) [][]byte {

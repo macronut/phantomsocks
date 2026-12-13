@@ -22,8 +22,7 @@ type udpSessionKey struct {
 	port int
 }
 
-func makeUDPSessionKey(srcAddr *net.UDPAddr, host string, port int) udpSessionKey {
-	ap := srcAddr.AddrPort()
+func makeUDPSessionKey(ap netip.AddrPort, host string, port int) udpSessionKey {
 	if ap.Addr().Is4In6() {
 		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	}
@@ -38,14 +37,14 @@ type udpSession struct {
 
 type udpPending struct {
 	quic.Pending
-	srcAddr  net.UDPAddr
+	srcAddr  netip.AddrPort
 	header   []byte
 	host     string
 	port     int
 	outbound *config.Outbound
 }
 
-func udpRunSession(local *net.UDPConn, srcAddr net.UDPAddr, key udpSessionKey, session udpSession, connLock *sync.Mutex, connMap map[udpSessionKey]udpSession) {
+func udpRunSession(local *net.UDPConn, srcAddr netip.AddrPort, key udpSessionKey, session udpSession, connLock *sync.Mutex, connMap map[udpSessionKey]udpSession) {
 	hdrLen := len(session.header)
 	data := make([]byte, quic.UDPPacketSize+256)
 	copy(data, session.header)
@@ -63,11 +62,11 @@ func udpRunSession(local *net.UDPConn, srcAddr net.UDPAddr, key udpSessionKey, s
 		session.Conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
 		reply := session.RewriteServer(data[hdrLen : hdrLen+n])
 		copy(data[hdrLen:], reply)
-		local.WriteToUDP(data[:hdrLen+len(reply)], &srcAddr)
+		local.WriteToUDPAddrPort(data[:hdrLen+len(reply)], srcAddr)
 	}
 }
 
-func udpStartSession(local *net.UDPConn, srcAddr net.UDPAddr, key udpSessionKey, header []byte, host string, port int, outbound *config.Outbound, initialDatagrams [][]byte, connLock *sync.Mutex, connMap map[udpSessionKey]udpSession) {
+func udpStartSession(local *net.UDPConn, srcAddr netip.AddrPort, key udpSessionKey, header []byte, host string, port int, outbound *config.Outbound, initialDatagrams [][]byte, connLock *sync.Mutex, connMap map[udpSessionKey]udpSession) {
 	if len(initialDatagrams) == 0 {
 		return
 	}
@@ -126,16 +125,6 @@ func udpContinuePending(local *net.UDPConn, key udpSessionKey, pending *udpPendi
 		return
 	}
 	connLock.Unlock()
-
-	if !quic.IsInitialDatagram(payload) {
-		datagrams := pending.Datagrams()
-		datagrams = append(datagrams, bytes.Clone(payload))
-		connLock.Lock()
-		delete(pendingMap, key)
-		connLock.Unlock()
-		udpStartSession(local, pending.srcAddr, key, pending.header, pending.host, pending.port, pending.outbound, datagrams, connLock, connMap)
-		return
-	}
 
 	datagrams, waiting, err := pending.Accumulate(payload, now)
 	if err != nil {
@@ -211,7 +200,7 @@ func ServeUDP(address string) {
 	data := make([]byte, quic.UDPPacketSize+256)
 
 	for {
-		n, srcAddr, err := local.ReadFromUDP(data)
+		n, srcAddr, err := local.ReadFromUDPAddrPort(data)
 		if err != nil {
 			slog.Error("SocksU read failed", "err", err)
 			continue
@@ -237,7 +226,7 @@ func ServeUDP(address string) {
 			if hdrLen == 0 || data[2] != 0 || n <= hdrLen {
 				continue
 			}
-			header = bytes.Clone(data[:hdrLen])
+			header = data[:hdrLen:hdrLen]
 
 			switch data[3] {
 			case 0x01: // IPv4
@@ -259,19 +248,16 @@ func ServeUDP(address string) {
 		}
 
 		key := makeUDPSessionKey(srcAddr, host, port)
-		payload := bytes.Clone(data[hdrLen:n])
+		// Synchronous writes finish before the next read. Pending queues clone on insertion.
+		payload := data[hdrLen:n:n]
 
 		if port == 53 && len(header) != 0 {
 			select {
 			case dnsSem <- struct{}{}:
-				dnsAddr := &net.UDPAddr{
-					IP:   append(net.IP(nil), srcAddr.IP...),
-					Port: srcAddr.Port,
-					Zone: srcAddr.Zone,
-				}
+				packet := bytes.Clone(data[:n])
 				go func() {
 					defer func() { <-dnsSem }()
-					interceptDNSUDP(local, dnsAddr, header, payload)
+					interceptDNSUDP(local, srcAddr, packet[:hdrLen:hdrLen], packet[hdrLen:])
 				}()
 			default:
 				slog.Warn("Socks(DNS) busy", "src", srcAddr)
@@ -308,7 +294,7 @@ func ServeUDP(address string) {
 				continue
 			}
 			pending := &udpPending{
-				srcAddr:  *srcAddr,
+				srcAddr:  srcAddr,
 				header:   bytes.Clone(header),
 				host:     host,
 				port:     port,
@@ -320,6 +306,6 @@ func ServeUDP(address string) {
 			continue
 		}
 
-		udpStartSession(local, *srcAddr, key, header, host, port, outbound, [][]byte{payload}, &connLock, connMap)
+		udpStartSession(local, srcAddr, key, header, host, port, outbound, [][]byte{payload}, &connLock, connMap)
 	}
 }

@@ -1,13 +1,14 @@
 package resolver
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
@@ -112,21 +113,12 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 	records := dns.LoadCache(name)
 	if records == nil {
 		records = new(dns.Records)
-		dns.StoreCache(name, records)
-
-		offset := 0
-		for i := 0; i < config.SubdomainDepth; i++ {
-			off := strings.Index(name[offset:], ".")
-			if off == -1 {
-				break
-			}
-			offset += off
-			if top := dns.LoadCache(name[offset:]); top != nil {
-				*records = *top
-				break
-			}
-			offset++
+		if top := dns.LoadParentCache(name); top != nil {
+			dns.RecordMutex.RLock()
+			*records = *top
+			dns.RecordMutex.RUnlock()
 		}
+		dns.StoreCache(name, records)
 	}
 
 	switch qtype {
@@ -150,10 +142,7 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 		err      error
 	)
 
-	queryName := name
-	if records.CNAME != "" {
-		queryName = records.CNAME
-	}
+	queryName := cmp.Or(records.CNAME, name)
 
 	if upstream := outbound.DNS; upstream != nil && upstream.URL != nil && upstream.URL.Host != "" {
 		options = upstream.Options
@@ -179,6 +168,7 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 	dns.RecordMutex.Lock()
 	defer dns.RecordMutex.Unlock()
 
+	var addresses []net.IP
 	switch qtype {
 	case 1:
 		if records.IPv4Hint == nil && options.Hints&dns.HintFallback4 != 0 {
@@ -188,10 +178,7 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 		if records.IPv4Hint == nil {
 			records.IPv4Hint = &dns.RecordAddresses{Addresses: []net.IP{}}
 		}
-		slog.Debug("nslookup", "name", name, "qtype", qtype, "addrs", records.IPv4Hint.Addresses)
-		addresses := make([]net.IP, len(records.IPv4Hint.Addresses))
-		copy(addresses, records.IPv4Hint.Addresses)
-		return records.Index, addresses
+		addresses = records.IPv4Hint.Addresses
 	case 28:
 		if records.IPv6Hint == nil && options.Hints&dns.HintFallback6 != 0 {
 			records.IPv6Hint = &dns.RecordAddresses{Addresses: []net.IP{options.Fallback}}
@@ -199,13 +186,34 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 		if records.IPv6Hint == nil {
 			records.IPv6Hint = &dns.RecordAddresses{Addresses: []net.IP{}}
 		}
-		slog.Debug("nslookup", "name", name, "qtype", qtype, "addrs", records.IPv6Hint.Addresses)
-		addresses := make([]net.IP, len(records.IPv6Hint.Addresses))
-		copy(addresses, records.IPv6Hint.Addresses)
-		return records.Index, addresses
+		addresses = records.IPv6Hint.Addresses
+	default:
+		return records.Index, nil
 	}
+	slog.Debug("nslookup", "name", name, "qtype", qtype, "addrs", addresses)
+	if len(addresses) == 0 {
+		return records.Index, []net.IP{}
+	}
+	return records.Index, slices.Clone(addresses)
+}
 
-	return records.Index, nil
+// cachedAddress applies the same expiry rules to A and AAAA records.
+// Expired hints require a refresh even if the record has a virtual address.
+func cachedAddress(records *dns.Records, qtype int, now int64) bool {
+	dns.RecordMutex.Lock()
+	defer dns.RecordMutex.Unlock()
+	hint := &records.IPv4Hint
+	if qtype == 28 {
+		hint = &records.IPv6Hint
+	}
+	if *hint == nil {
+		return records.Index > 0
+	}
+	if ttl := (*hint).TTL; ttl != 0 && ttl <= now {
+		*hint = nil
+		return false
+	}
+	return true
 }
 
 // NSRequest handles a wire DNS query against config.DefaultProfile and DNS cache.
@@ -219,20 +227,25 @@ func NSRequest(request []byte, cache bool) (uint32, []byte) {
 	request = request[:end]
 
 	var (
-		outbound *config.Outbound
-		records  *dns.Records
+		outbound     *config.Outbound
+		routeChecked bool
+		records      *dns.Records
 	)
 	if cache {
 		records = dns.LoadCache(name)
 		if records == nil {
 			records = new(dns.Records)
-			dns.StoreCache(name, records)
-
 			var offset int
 			outbound, offset = config.DefaultProfile.GetOutbound(name)
-			if top := dns.LoadCache(name[offset:]); top != nil {
-				*records = *top
+			routeChecked = true // nil is also a valid rule result.
+			if offset > 0 {
+				if top := dns.LoadCache(name[offset:]); top != nil {
+					dns.RecordMutex.RLock()
+					*records = *top
+					dns.RecordMutex.RUnlock()
+				}
 			}
+			dns.StoreCache(name, records)
 		}
 	} else {
 		records = new(dns.Records)
@@ -242,22 +255,8 @@ func NSRequest(request []byte, cache bool) (uint32, []byte) {
 	isUnknownType := false
 
 	switch qtype {
-	case 1:
-		if records.IPv4Hint != nil {
-			if records.IPv4Hint.TTL == 0 || records.IPv4Hint.TTL > currentTime {
-				return records.Index, records.BuildResponse(request, qtype, 60)
-			}
-			records.IPv4Hint = nil
-		} else if records.Index > 0 {
-			return records.Index, records.BuildResponse(request, qtype, 60)
-		}
-	case 28:
-		if records.IPv6Hint != nil {
-			if records.IPv6Hint.TTL == 0 || records.IPv6Hint.TTL > currentTime {
-				return records.Index, records.BuildResponse(request, qtype, 60)
-			}
-			records.IPv6Hint = nil
-		} else if records.Index > 0 {
+	case 1, 28:
+		if cachedAddress(records, qtype, currentTime) {
 			return records.Index, records.BuildResponse(request, qtype, 60)
 		}
 	case 65:
@@ -268,7 +267,7 @@ func NSRequest(request []byte, cache bool) (uint32, []byte) {
 		isUnknownType = true
 	}
 
-	if outbound == nil {
+	if !routeChecked {
 		outbound, _ = config.DefaultProfile.GetOutbound(name)
 	}
 
@@ -307,10 +306,7 @@ func NSRequest(request []byte, cache bool) (uint32, []byte) {
 
 	if options.Hints&dns.HintRepack != 0 || queryType != uint16(qtype) || records.CNAME != "" {
 		id := binary.BigEndian.Uint16(request[:2])
-		queryName := name
-		if records.CNAME != "" {
-			queryName = records.CNAME
-		}
+		queryName := cmp.Or(records.CNAME, name)
 		queryReq = dns.PackRequestWithOptions(queryName, queryType, id, options)
 	}
 

@@ -10,12 +10,13 @@ import (
 
 	"github.com/chai2010/winsvc"
 	"golang.org/x/sys/windows/registry"
+	"golang.org/x/sys/windows/svc"
 
 	"github.com/macronut/phantomsocks/internal/packet"
 	"github.com/macronut/phantomsocks/internal/resolver"
 )
 
-const serviceName = "PhantomSocks"
+const serviceName = "phantomsocks"
 
 // SetProxy configures Windows system proxy, DNS settings, or WinDivert redirection.
 func SetProxy(dev, address string, enabled bool) error {
@@ -111,20 +112,20 @@ func SetKeepAlive(conn net.Conn) error {
 	return nil
 }
 
-// InstallService installs PhantomSocks as a Windows service.
-func InstallService() {
+// InstallService installs phantomsocks as a Windows service.
+func InstallService(args ...string) {
 	appPath, err := winsvc.GetAppPath()
 	log.Println("Installing", appPath)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := winsvc.InstallService(appPath, serviceName, ""); err != nil {
+	if err := installWindowsService(appPath, args...); err != nil {
 		log.Fatalf("installService(%s, %s): %v\n", serviceName, "", err)
 	}
 	log.Println(serviceName, "installed")
 }
 
-// RemoveService removes the PhantomSocks Windows service.
+// RemoveService removes the phantomsocks Windows service.
 func RemoveService() {
 	if err := winsvc.RemoveService(serviceName); err != nil {
 		log.Fatalln("removeService:", err)
@@ -132,7 +133,7 @@ func RemoveService() {
 	log.Println(serviceName, "removed")
 }
 
-// StartService starts the PhantomSocks Windows service.
+// StartService starts the phantomsocks Windows service.
 func StartService() {
 	if err := winsvc.StartService(serviceName); err != nil {
 		log.Fatalln("startService:", err)
@@ -140,7 +141,7 @@ func StartService() {
 	log.Println(serviceName, "started")
 }
 
-// StopService stops the PhantomSocks Windows service.
+// StopService stops the phantomsocks Windows service.
 func StopService() {
 	if err := winsvc.StopService(serviceName); err != nil {
 		log.Fatalln("stopService:", err)
@@ -148,9 +149,13 @@ func StopService() {
 	log.Println(serviceName, "stopped")
 }
 
-// RunAsService runs start as a Windows service when launched non-interactively.
+// RunAsService runs start when launched by the Windows Service Control Manager.
 func RunAsService(start func()) bool {
-	if !winsvc.IsAnInteractiveSession() {
+	isService, err := svc.IsWindowsService()
+	if err != nil {
+		log.Fatalf("svc.IsWindowsService: %v\n", err)
+	}
+	if isService {
 		log.Println("main:", "runService")
 
 		appPath, err := winsvc.GetAppPath()
@@ -167,7 +172,7 @@ func RunAsService(start func()) bool {
 			if out, err := cmd.CombinedOutput(); err != nil {
 				log.Println(string(out), err)
 			}
-			os.Exit(0)
+			// Return so winsvc can report SERVICE_STOPPED before the process exits.
 		}
 
 		if err := winsvc.RunAsService(serviceName, start, stop, false); err != nil {

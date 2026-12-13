@@ -41,6 +41,12 @@ jobs:
           - goos: linux
             goarch: arm64
             variant: rawsocket
+          - goos: darwin
+            goarch: amd64
+            variant: rawsocket
+          - goos: darwin
+            goarch: arm64
+            variant: rawsocket
           - goos: windows
             goarch: amd64
             variant: windivert

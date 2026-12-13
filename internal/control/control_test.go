@@ -43,7 +43,7 @@ func TestLookupHost(t *testing.T) {
 		t.Fatalf("expected ErrNoDefaultProfile, got %v", err)
 	}
 
-	config.DefaultProfile = &config.Profile{DomainMap: make(map[string]*config.Outbound)}
+	config.DefaultProfile = new(config.Profile)
 	if _, err := LookupHost("example.com"); !errors.Is(err, ErrNoOutbound) {
 		t.Fatalf("expected ErrNoOutbound, got %v", err)
 	}
@@ -77,7 +77,7 @@ func TestLoadProfile(t *testing.T) {
 		t.Fatalf("expected ErrNoDefaultProfile, got %v", err)
 	}
 
-	config.CreateOutbounds([]config.OutboundConfig{
+	config.ConfigureOutbounds([]config.OutboundConfig{
 		{Name: "default"},
 	})
 

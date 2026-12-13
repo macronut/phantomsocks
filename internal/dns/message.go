@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"bytes"
 	"encoding/binary"
 	"log/slog"
 	"net"
@@ -204,7 +205,8 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 	}
 }
 
-func (records *Records) packAnswersLocked(qtype int, minTTL uint32) (int, []byte) {
+// Reserve prefix bytes so BuildResponse can prepend the question without copying answers.
+func (records *Records) packAnswersLocked(qtype int, minTTL uint32, prefix int) (int, []byte) {
 	packA := func(rec *RecordAddresses) (int, []byte) {
 		var ttl uint32
 		if rec.TTL > 0 {
@@ -224,7 +226,11 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32) (int, []byte
 			}
 		}
 
-		answers := make([]byte, totalLen)
+		if count == 0 {
+			return 0, []byte{}
+		}
+		packet := make([]byte, prefix+totalLen)
+		answers := packet[prefix:]
 		length := 0
 		for i := 0; i < count; i++ {
 			ip := addresses[i]
@@ -249,7 +255,7 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32) (int, []byte
 			}
 		}
 
-		return count, answers
+		return count, packet
 	}
 
 	switch qtype {
@@ -264,7 +270,7 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32) (int, []byte
 		}
 		return packA(records.IPv6Hint)
 	case qtypeHTTPS:
-		var totalLen uint16 = 15
+		totalLen := 15
 
 		if records.ALPN&(ALPNHTTPS|ALPNHTTP3) != 0 {
 			totalLen += 4
@@ -280,31 +286,32 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32) (int, []byte
 		if records.IPv4Hint != nil {
 			v4Count = len(records.IPv4Hint.Addresses)
 			if v4Count > 0 {
-				totalLen += uint16(4 + v4Count*4)
+				totalLen += 4 + v4Count*4
 			}
 		}
 
 		echLen := len(records.ECH)
 		if echLen > 0 {
-			totalLen += uint16(4 + echLen)
+			totalLen += 4 + echLen
 		}
 
 		v6Count := 0
 		if records.IPv6Hint != nil {
 			v6Count = len(records.IPv6Hint.Addresses)
 			if v6Count > 0 {
-				totalLen += uint16(4 + v6Count*16)
+				totalLen += 4 + v6Count*16
 			}
 		}
 
-		if totalLen == 15 {
+		if totalLen == 15 || totalLen-12 > 65535 {
 			return 0, nil
 		}
 
-		answers := make([]byte, totalLen)
+		packet := make([]byte, prefix+totalLen)
+		answers := packet[prefix:]
 		copy(answers, []byte{0xC0, 0x0C, 0x00, 65, 0x00, 0x01})
 		binary.BigEndian.PutUint32(answers[6:], minTTL)
-		binary.BigEndian.PutUint16(answers[10:], totalLen-12)
+		binary.BigEndian.PutUint16(answers[10:], uint16(totalLen-12))
 		binary.BigEndian.PutUint16(answers[12:], 1)
 		answers[14] = 0
 		length := 15
@@ -360,7 +367,7 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32) (int, []byte
 			}
 		}
 
-		return 1, answers
+		return 1, packet
 	}
 
 	return 0, nil
@@ -371,7 +378,7 @@ func (records *Records) PackAnswers(qtype int, minTTL uint32) (int, []byte) {
 	RecordMutex.RLock()
 	defer RecordMutex.RUnlock()
 
-	return records.packAnswersLocked(qtype, minTTL)
+	return records.packAnswersLocked(qtype, minTTL, 0)
 }
 
 // BuildServfail builds a SERVFAIL response for request.
@@ -379,8 +386,7 @@ func BuildServfail(request []byte) []byte {
 	if len(request) < 12 {
 		return nil
 	}
-	response := make([]byte, len(request))
-	copy(response, request)
+	response := bytes.Clone(request)
 	response[2] = 0x81
 	response[3] = 0x82
 	return response
@@ -421,7 +427,17 @@ func (records *Records) BuildResponse(request []byte, qtype int, minTTL uint32) 
 	length := len(request)
 
 	if records.Index > 0 {
-		response := make([]byte, 512)
+		extra := 0
+		switch qtype {
+		case qtypeA:
+			extra = 16
+		case qtypeAAAA:
+			return BuildNodata(request, minTTL)
+		case qtypeHTTPS:
+			// Fixed fields, maximum ALPN list, IPv4 hint and optional ECH.
+			extra = 15 + 16 + 8 + 4 + len(records.ECH)
+		}
+		response := make([]byte, length+extra)
 		copy(response, request)
 		response[2] = 0x81
 		response[3] = 0x80
@@ -438,8 +454,6 @@ func (records *Records) BuildResponse(request []byte, qtype int, minTTL uint32) 
 			binary.BigEndian.PutUint16(response[length:], uint16(records.Index))
 			length += 2
 			binary.BigEndian.PutUint16(response[6:], 1)
-		case qtypeAAAA:
-			return BuildNodata(request, minTTL)
 		case qtypeHTTPS:
 			if records.ALPN&(ALPNHTTPS|ALPNHTTP2|ALPNHTTP3) == 0 {
 				return response[:length]
@@ -487,18 +501,14 @@ func (records *Records) BuildResponse(request []byte, qtype int, minTTL uint32) 
 		return response[:length]
 	}
 
-	count, answer := records.packAnswersLocked(qtype, minTTL)
+	count, response := records.packAnswersLocked(qtype, minTTL, length)
 	if count == 0 {
 		return BuildNodata(request, minTTL)
 	}
 
-	response := make([]byte, length+len(answer))
 	copy(response, request)
 	response[2] = 0x81
 	response[3] = 0x80
 	binary.BigEndian.PutUint16(response[6:], uint16(count))
-	copy(response[length:], answer)
-	length += len(answer)
-
-	return response[:length]
+	return response
 }

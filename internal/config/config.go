@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"math/bits"
 	"net"
 	"slices"
 	"sort"
@@ -269,9 +270,11 @@ type ipv6Range struct {
 
 // Profile maps domains and IP ranges to outbound configurations.
 type Profile struct {
-	DomainMap  map[string]*Outbound
-	IPv4Ranges []ipv4Range
-	IPv6Ranges []ipv6Range
+	domainMap                  map[string]*Outbound
+	minSuffixLen, maxSuffixLen int
+	suffixLengths              uint64
+	IPv4Ranges                 []ipv4Range
+	IPv6Ranges                 []ipv6Range
 }
 
 var (
@@ -281,8 +284,6 @@ var (
 	DefaultProfile *Profile
 	// DefaultOutbound is the fallback outbound named "default".
 	DefaultOutbound *Outbound
-	// SubdomainDepth controls how many parent domain labels are checked during rule and cache lookups.
-	SubdomainDepth = 2
 
 	dnsMap       map[string]*dns.Upstream
 	outboundsMap map[string]*Outbound
@@ -340,21 +341,75 @@ func GetDNSLie(index int) (string, *Outbound, bool) {
 	return lie.Name, outbound, true
 }
 
+func domainRuleLimit(name string) int {
+	if strings.HasPrefix(name, ".") {
+		return 64 // Includes the leading dot.
+	}
+	return 255
+}
+
+// setDomain keeps the suffix bounds in sync, including aliases and explicit nil rules.
+func (p *Profile) setDomain(name string, outbound *Outbound) {
+	if len(name) > domainRuleLimit(name) {
+		return
+	}
+	if p.domainMap == nil {
+		p.domainMap = make(map[string]*Outbound)
+	}
+	p.domainMap[name] = outbound
+	if strings.HasPrefix(name, ".") {
+		if p.minSuffixLen == 0 || len(name) < p.minSuffixLen {
+			p.minSuffixLen = len(name)
+		}
+		p.maxSuffixLen = max(p.maxSuffixLen, len(name))
+		p.suffixLengths |= uint64(1) << (len(name) - 1)
+	}
+}
+
+func (p *Profile) possibleSuffixLength(n int) bool {
+	return n > 0 && p.suffixLengths&(uint64(1)<<(n-1)) != 0
+}
+
 // GetOutbound resolves the matching outbound for name using exact or suffix subdomain lookup.
 func (p *Profile) GetOutbound(name string) (*Outbound, int) {
-	if cfg, ok := p.DomainMap[name]; ok {
+	if cfg, ok := p.domainMap[name]; ok {
 		return cfg, 0
 	}
+	if p.maxSuffixLen == 0 {
+		return DefaultOutbound, 0
+	}
 
-	offset := 0
-	for i := 0; i < SubdomainDepth; i++ {
-		off := strings.Index(name[offset:], ".")
+	// Visit only configured lengths, longest first. Dense masks are
+	// cheaper to search by label boundary in the loop below.
+	mask := p.suffixLengths & ((uint64(1) << len(name)) - 1)
+	if bits.OnesCount64(mask) <= 8 {
+		for mask != 0 {
+			n := bits.Len64(mask)
+			mask &^= uint64(1) << (n - 1)
+			pos := len(name) - n
+			if name[pos] == '.' {
+				if cfg, ok := p.domainMap[name[pos:]]; ok {
+					return cfg, pos
+				}
+			}
+		}
+		return DefaultOutbound, 0
+	}
+	offset := max(0, len(name)-p.maxSuffixLen)
+	for offset < len(name) {
+		off := strings.IndexByte(name[offset:], '.')
 		if off == -1 {
 			break
 		}
 		offset += off
-		if cfg, ok := p.DomainMap[name[offset:]]; ok {
-			return cfg, offset
+		remaining := len(name) - offset
+		if remaining < p.minSuffixLen {
+			break // All later suffixes are shorter.
+		}
+		if p.possibleSuffixLength(remaining) {
+			if cfg, ok := p.domainMap[name[offset:]]; ok {
+				return cfg, offset
+			}
 		}
 		offset++
 	}
@@ -399,8 +454,15 @@ func CloseOutbounds() {
 
 // CreateOutbounds initializes outbound routes and starts the connection monitor.
 func CreateOutbounds(outbounds []OutboundConfig) []string {
+	devices := ConfigureOutbounds(outbounds)
+	go packet.Current().StartMonitor(devices)
+	return devices
+}
+
+// ConfigureOutbounds builds the routes without launching a packet monitor.
+func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 	CloseOutbounds()
-	DefaultProfile = &Profile{DomainMap: make(map[string]*Outbound)}
+	DefaultProfile = new(Profile)
 	outboundsMap = make(map[string]*Outbound)
 
 	backend := packet.Current()
@@ -549,6 +611,5 @@ func CreateOutbounds(outbounds []OutboundConfig) []string {
 		slog.Warn("no default outbound")
 	}
 
-	go backend.StartMonitor(devices)
 	return devices
 }

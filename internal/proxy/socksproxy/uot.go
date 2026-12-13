@@ -19,24 +19,24 @@ type uotSessionKey struct {
 	port int
 }
 
+// Both slices borrow buf until the next read. Clone any data kept by a session.
 func readUoTFrame(conn net.Conn, buf []byte) (header, payload []byte, err error) {
+	if len(buf) < 3 {
+		return nil, nil, io.ErrUnexpectedEOF
+	}
 	if _, err = io.ReadFull(conn, buf[:3]); err != nil {
 		return nil, nil, err
 	}
 	msgLen := int(binary.BigEndian.Uint16(buf[0:2]))
 	hdrLen := int(buf[2])
-	if msgLen > quic.UDPPacketSize || hdrLen < 5 || hdrLen > len(buf) {
+	end := hdrLen + msgLen
+	if msgLen > quic.UDPPacketSize || hdrLen < 5 || end > len(buf) {
 		return nil, nil, io.ErrUnexpectedEOF
 	}
-	if _, err = io.ReadFull(conn, buf[3:hdrLen]); err != nil {
+	if _, err = io.ReadFull(conn, buf[3:end]); err != nil {
 		return nil, nil, err
 	}
-	header = bytes.Clone(buf[:hdrLen])
-	payload = make([]byte, msgLen)
-	if _, err = io.ReadFull(conn, payload); err != nil {
-		return nil, nil, err
-	}
-	return header, payload, nil
+	return buf[:hdrLen:hdrLen], buf[hdrLen:end:end], nil
 }
 
 func parseUoTTarget(header []byte) (host string, port int, outbound *config.Outbound) {
@@ -81,16 +81,15 @@ func parseUoTTarget(header []byte) (host string, port int, outbound *config.Outb
 	return host, port, outbound
 }
 
-func writeUoTFrame(conn net.Conn, header, payload []byte, mu *sync.Mutex) error {
+func writeUoTFrame(conn net.Conn, header, payload, scratch []byte) error {
 	hdrLen := len(header)
-	frame := make([]byte, hdrLen+len(payload))
+	if hdrLen < 5 || len(payload) > quic.UDPPacketSize || hdrLen+len(payload) > len(scratch) {
+		return io.ErrShortBuffer
+	}
+	frame := scratch[:hdrLen+len(payload)]
 	copy(frame, header)
 	binary.BigEndian.PutUint16(frame[:2], uint16(len(payload)))
 	copy(frame[hdrLen:], payload)
-	if mu != nil {
-		mu.Lock()
-		defer mu.Unlock()
-	}
 	_, err := conn.Write(frame)
 	return err
 }
@@ -102,7 +101,6 @@ type uotSession struct {
 
 type uotPending struct {
 	quic.Pending
-	header   []byte
 	dialHost string
 	port     int
 	outbound *config.Outbound
@@ -110,13 +108,15 @@ type uotPending struct {
 
 type uotConn struct {
 	client   net.Conn
+	writeMu  sync.Mutex
 	mu       sync.Mutex
 	sessions map[uotSessionKey]*uotSession
 	pending  map[uotSessionKey]*uotPending
 }
 
 func (state *uotConn) runSession(key uotSessionKey, session *uotSession) {
-	buf := make([]byte, quic.UDPPacketSize)
+	const prefix = 255 // maximum one-byte header length
+	buf := make([]byte, prefix+quic.UDPPacketSize)
 	defer func() {
 		state.mu.Lock()
 		if cur, ok := state.sessions[key]; ok && cur == session {
@@ -128,18 +128,21 @@ func (state *uotConn) runSession(key uotSessionKey, session *uotSession) {
 
 	session.Conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
 	for {
-		n, err := session.Conn.Read(buf)
+		n, err := session.Conn.Read(buf[prefix:])
 		if err != nil {
 			return
 		}
 		session.Conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
-		reply := session.RewriteServer(buf[:n])
+		reply := session.RewriteServer(buf[prefix : prefix+n])
 
 		state.mu.Lock()
-		header := bytes.Clone(session.header)
+		header := session.header // immutable snapshot
 		state.mu.Unlock()
 
-		if err := writeUoTFrame(state.client, header, reply, &state.mu); err != nil {
+		state.writeMu.Lock()
+		err = writeUoTFrame(state.client, header, reply, buf[prefix-len(header):])
+		state.writeMu.Unlock()
+		if err != nil {
 			return
 		}
 	}
@@ -212,15 +215,6 @@ func (state *uotConn) continuePending(key uotSessionKey, pending *uotPending, he
 	}
 	state.mu.Unlock()
 
-	if !quic.IsInitialDatagram(payload) {
-		datagrams := pending.Datagrams()
-		datagrams = append(datagrams, bytes.Clone(payload))
-		state.mu.Lock()
-		delete(state.pending, key)
-		state.mu.Unlock()
-		return state.startSession(key, header, pending.dialHost, pending.port, pending.outbound, datagrams, srcAddr)
-	}
-
 	datagrams, waiting, err := pending.Accumulate(payload, now)
 	if err != nil {
 		state.mu.Lock()
@@ -251,7 +245,10 @@ func (state *uotConn) handleFrame(header, payload []byte, srcAddr net.Addr) erro
 
 	state.mu.Lock()
 	if session, ok := state.sessions[key]; ok {
-		session.header = bytes.Clone(header)
+		// The first two bytes are replaced with the reply length on write.
+		if !bytes.Equal(session.header[2:], header[2:]) {
+			session.header = bytes.Clone(header)
+		}
 		state.mu.Unlock()
 		return session.WriteUpstream(payload)
 	}
@@ -271,7 +268,6 @@ func (state *uotConn) handleFrame(header, payload []byte, srcAddr net.Addr) erro
 			return nil
 		}
 		pending := &uotPending{
-			header:   bytes.Clone(header),
 			dialHost: host,
 			port:     port,
 			outbound: outbound,

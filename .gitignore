@@ -4,6 +4,8 @@
 *.exe
 *.test
 *.out
+crash.log
+crash.log.[1-3]
 dist/
 package/
 

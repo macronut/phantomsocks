@@ -20,7 +20,7 @@ var (
 	// ErrNotEnabled is returned when the binary was built without -tags tunnel.
 	ErrNotEnabled = errors.New("6in4/6to4 tunnel support requires building with -tags tunnel")
 	// ErrUnsupportedBackend is returned when the active packet backend cannot carry Protocol 41 (e.g. user build).
-	ErrUnsupportedBackend = errors.New("6in4/6to4 tunnel requires pcap, rawsocket (Linux), or windivert (Windows) backend")
+	ErrUnsupportedBackend = errors.New("6in4/6to4 tunnel requires pcap, rawsocket (Unix), or windivert (Windows) backend")
 	// ErrNotReady is returned when the tunnel interface does not currently have a usable IPv4 address.
 	ErrNotReady = errors.New("tunnel is not ready (waiting for interface IPv4 address)")
 )

@@ -8,6 +8,26 @@ import (
 	"time"
 )
 
+func TestSplitHostPort(t *testing.T) {
+	for _, tc := range []struct {
+		input, host string
+		port        int
+	}{
+		{"example.com", "example.com", 0},
+		{"example.com:", "example.com", 0},
+		{"example.com:443", "example.com", 443},
+		{"example.com:+80", "example.com:+80", 0},
+		{"example.com:99999999999999999999999", "example.com", 0},
+		{"[::1]", "::1", 0},
+		{"[::1]:8080", "::1", 8080},
+		{":80", "", 80},
+	} {
+		if host, port := SplitHostPort(tc.input); host != tc.host || port != tc.port {
+			t.Errorf("SplitHostPort(%q) = (%q, %d)", tc.input, host, port)
+		}
+	}
+}
+
 func TestRelayBidirectional(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, left := net.Pipe()

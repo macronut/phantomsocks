@@ -59,17 +59,17 @@ func SetKeepAlive(conn net.Conn) error {
 	})
 }
 
-// InstallService is a no-op on Linux.
-func InstallService() {}
+// InstallService registers the system service.
+func InstallService(args ...string) { serviceAction("linux", "install", args) }
 
-// RemoveService is a no-op on Linux.
-func RemoveService() {}
+// RemoveService stops and unregisters the system service.
+func RemoveService() { serviceAction("linux", "remove", nil) }
 
-// StartService is a no-op on Linux.
-func StartService() {}
+// StartService starts the system service.
+func StartService() { serviceAction("linux", "start", nil) }
 
-// StopService is a no-op on Linux.
-func StopService() {}
+// StopService stops the system service.
+func StopService() { serviceAction("linux", "stop", nil) }
 
 // RunAsService reports false on Linux.
 func RunAsService(start func()) bool {

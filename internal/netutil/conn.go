@@ -5,14 +5,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	mathrand "math/rand/v2"
 	"net"
 	"os"
 	"syscall"
 )
-
-// DomainBytes is the alphabet used when randomizing fake domain labels.
-const DomainBytes = "abcdefghijklmnopqrstuvwxyz0123456789-"
 
 // Relay copies data bidirectionally between left and right until either side finishes.
 func Relay(left, right net.Conn) error {
@@ -62,19 +58,13 @@ func FakePayload(header []byte, offset, length int, randomize bool) ([]byte, int
 	copy(fakePayload, header[:fakePayLen])
 
 	cut := offset + length/2
-	if randomize {
-		if _, err := rand.Read(fakePayload); err != nil {
-			slog.Error("generate fake payload failed", "err", err)
-		}
-	} else {
+	if !randomize {
 		minDot := offset + length
 		maxDot := offset
 		for i := offset; i < offset+length; i++ {
 			if fakePayload[i] == '.' {
 				minDot = min(minDot, i)
 				maxDot = max(maxDot, i)
-			} else {
-				fakePayload[i] = DomainBytes[mathrand.IntN(len(DomainBytes))]
 			}
 		}
 		if minDot == maxDot {
@@ -82,6 +72,13 @@ func FakePayload(header []byte, offset, length int, randomize bool) ([]byte, int
 		}
 
 		cut = (minDot + maxDot) / 2
+		if randomDomain(fakePayload[offset : offset+length]) {
+			return fakePayload, cut
+		}
+	}
+	// No valid same-length replacement: use opaque bytes instead of a fake hostname.
+	if _, err := rand.Read(fakePayload); err != nil {
+		slog.Error("generate fake payload failed", "err", err)
 	}
 
 	return fakePayload, cut

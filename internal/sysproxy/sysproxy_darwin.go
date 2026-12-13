@@ -98,17 +98,17 @@ func SetKeepAlive(conn net.Conn) error {
 	return nil
 }
 
-// InstallService is a no-op on macOS.
-func InstallService() {}
+// InstallService registers the system service.
+func InstallService(args ...string) { serviceAction("darwin", "install", args) }
 
-// RemoveService is a no-op on macOS.
-func RemoveService() {}
+// RemoveService stops and unregisters the system service.
+func RemoveService() { serviceAction("darwin", "remove", nil) }
 
-// StartService is a no-op on macOS.
-func StartService() {}
+// StartService starts the system service.
+func StartService() { serviceAction("darwin", "start", nil) }
 
-// StopService is a no-op on macOS.
-func StopService() {}
+// StopService stops the system service.
+func StopService() { serviceAction("darwin", "stop", nil) }
 
 // RunAsService reports false on macOS.
 func RunAsService(start func()) bool {

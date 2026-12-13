@@ -34,9 +34,7 @@ func extractCryptoStream(frames []byte) ([]byte, error) {
 			return nil, errors.New("invalid crypto frame range")
 		}
 		if int(streamEnd) > len(stream) {
-			extended := make([]byte, int(streamEnd))
-			copy(extended, stream)
-			stream = extended
+			stream = append(stream, make([]byte, int(streamEnd)-len(stream))...)
 		}
 		copy(stream[int(offset):], frames[pos:pos+int(length)])
 	}
@@ -236,12 +234,8 @@ func mergeInitialCryptoFrames(plaintext []byte, stream *[]byte, covered *[]bool)
 		}
 		streamEnd := int(offset + length)
 		if streamEnd > len(*stream) {
-			extended := make([]byte, streamEnd)
-			copy(extended, *stream)
-			*stream = extended
-			extendedCoverage := make([]bool, streamEnd)
-			copy(extendedCoverage, *covered)
-			*covered = extendedCoverage
+			*stream = append(*stream, make([]byte, streamEnd-len(*stream))...)
+			*covered = append(*covered, make([]bool, streamEnd-len(*covered))...)
 		}
 		for index, value := range plaintext[pos : pos+int(length)] {
 			target := int(offset) + index

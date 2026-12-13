@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"cmp"
 	"encoding/binary"
 	"net"
 	"strings"
@@ -21,8 +22,8 @@ func GetQName(buf []byte) (string, int, int) {
 	if length > 63 || end > bufLen || wireNameLength >= maxDNSNameLength {
 		return "", 0, 0
 	}
-	var qname strings.Builder
-	qname.Write(buf[off:end])
+	var scratch [maxDNSNameLength]byte
+	qname := append(scratch[:0], buf[off:end]...)
 	off = end
 
 	for {
@@ -46,8 +47,8 @@ func GetQName(buf []byte) (string, int, int) {
 		if end > bufLen || wireNameLength >= maxDNSNameLength {
 			return "", 0, 0
 		}
-		qname.WriteByte('.')
-		qname.Write(buf[off:end])
+		qname = append(qname, '.')
+		qname = append(qname, buf[off:end]...)
 		off = end
 	}
 	end = off + 4
@@ -56,7 +57,7 @@ func GetQName(buf []byte) (string, int, int) {
 	}
 
 	qtype := int(binary.BigEndian.Uint16(buf[off : off+2]))
-	return qname.String(), qtype, end
+	return string(qname), qtype, end
 }
 
 // GetName decodes a (possibly compressed) DNS domain name starting at offset.
@@ -144,11 +145,16 @@ func GetNameOffset(response []byte, offset int) int {
 
 // PackQName encodes a dotted domain name in DNS label wire format.
 func PackQName(name string) []byte {
-	length := strings.Count(name, "")
-	qname := make([]byte, length+1)
+	qname := make([]byte, len(name)+2)
+	putQName(qname, name)
+	return qname
+}
+
+// putQName writes into a zeroed buffer of len(name)+2 bytes.
+func putQName(qname []byte, name string) {
 	copy(qname[1:], name)
 	o, l := 0, 0
-	for i := 1; i < length; i++ {
+	for i := 1; i <= len(name); i++ {
 		if qname[i] == '.' {
 			qname[o] = byte(l)
 			l = 0
@@ -158,8 +164,6 @@ func PackQName(name string) []byte {
 		}
 	}
 	qname[o] = byte(l)
-
-	return qname
 }
 
 // EncodeECSRecord pre-encodes an EDNS0 Client Subnet OPT RR for ecs.
@@ -212,60 +216,36 @@ func PackRequest(name string, qtype, id uint16, ecs string, qtype2 uint16) []byt
 
 // PackRequestWithOptions builds a DNS wire query using precompiled ServerOptions hints and records.
 func PackRequestWithOptions(name string, qtype, id uint16, opts ServerOptions) []byte {
-	request := make([]byte, 512)
-
 	multiQuery := opts.Hints&HintMultiQuery != 0
 	hasECS := opts.Hints&HintECS != 0
+	nameOffset := 12
+	if multiQuery {
+		nameOffset += 6 // compression pointer, QTYPE and QCLASS
+	}
+	length := nameOffset + len(name) + 2
+	size := length + 4
+	if hasECS {
+		size += len(opts.ECSRecord)
+	}
+	request := make([]byte, size)
 
 	binary.BigEndian.PutUint16(request[:], id)      // ID
 	binary.BigEndian.PutUint16(request[2:], 0x0100) // Flags
 	if multiQuery {
-		binary.BigEndian.PutUint16(request[4:], 2) // QDCount
+		binary.BigEndian.PutUint16(request[4:], 2)       // QDCount
+		binary.BigEndian.PutUint16(request[12:], 0xC012) // pointer to Question 2
+		binary.BigEndian.PutUint16(request[14:], qtype)
+		binary.BigEndian.PutUint16(request[16:], 1)
+		qtype = cmp.Or(opts.QType2, qtype)
 	} else {
 		binary.BigEndian.PutUint16(request[4:], 1) // QDCount
 	}
-	binary.BigEndian.PutUint16(request[6:], 0) // ANCount
-	binary.BigEndian.PutUint16(request[8:], 0) // NSCount
+	putQName(request[nameOffset:length], name)
+	binary.BigEndian.PutUint16(request[length:], qtype)
+	binary.BigEndian.PutUint16(request[length+2:], 1)
 	if hasECS {
 		binary.BigEndian.PutUint16(request[10:], 1) // ARCount
-	} else {
-		binary.BigEndian.PutUint16(request[10:], 0) // ARCount
+		copy(request[length+4:], opts.ECSRecord)
 	}
-
-	qname := PackQName(name)
-	length := len(qname)
-
-	if !multiQuery {
-		copy(request[12:], qname)
-		length += 12
-		binary.BigEndian.PutUint16(request[length:], qtype)
-		length += 2
-		binary.BigEndian.PutUint16(request[length:], 0x01) // QClass
-		length += 2
-	} else {
-		secondQType := qtype
-		if opts.QType2 != 0 {
-			secondQType = opts.QType2
-		}
-		length = 2
-		binary.BigEndian.PutUint16(request[12:], 0xC012) // Forward compression pointer to offset 18 (Question 2 QNAME)
-		length += 12
-		binary.BigEndian.PutUint16(request[length:], qtype)
-		length += 2
-		binary.BigEndian.PutUint16(request[length:], 0x01) // QClass
-		length += 2
-		copy(request[length:], qname)
-		length += len(qname)
-		binary.BigEndian.PutUint16(request[length:], secondQType) // QType
-		length += 2
-		binary.BigEndian.PutUint16(request[length:], 0x01) // QClass
-		length += 2
-	}
-
-	if hasECS {
-		copy(request[length:], opts.ECSRecord)
-		length += len(opts.ECSRecord)
-	}
-
-	return request[:length]
+	return request
 }
