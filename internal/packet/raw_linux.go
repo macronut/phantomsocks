@@ -17,7 +17,7 @@ var rawHintMap = selectHints(
 	"move", "strip", "fronting", "tls1.3",
 	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
 	"tfo", "udp", "quic", "no-tcp", "delay",
-	"reverse", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "keep-alive", "zero",
+	"reverse", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 

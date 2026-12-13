@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -20,6 +21,49 @@ import (
 	"github.com/macronut/phantomsocks/internal/socks5"
 )
 
+func stripTLSConfig(outbound *config.Outbound, host, fronting string) *tls.Config {
+	insecure := outbound != nil && outbound.Hints.TLS&config.TLSHintInsecure != 0
+	if fronting == "" && !insecure {
+		// Domain fronting omits SNI while still verifying the peer certificate
+		// chain and hostname against the real target host.
+		var conf *tls.Config
+		conf = &tls.Config{
+			InsecureSkipVerify: true,
+			VerifyConnection: func(cs tls.ConnectionState) error {
+				if len(cs.PeerCertificates) == 0 {
+					return errors.New("tls: server sent no certificates")
+				}
+				opts := x509.VerifyOptions{
+					DNSName:       host,
+					Roots:         conf.RootCAs,
+					Intermediates: x509.NewCertPool(),
+				}
+				for _, cert := range cs.PeerCertificates[1:] {
+					opts.Intermediates.AddCert(cert)
+				}
+				_, err := cs.PeerCertificates[0].Verify(opts)
+				return err
+			},
+		}
+		return conf
+	}
+	return &tls.Config{
+		ServerName:         fronting,
+		InsecureSkipVerify: insecure,
+	}
+}
+
+func httpsProxyTLSConfig(outbound *config.Outbound) *tls.Config {
+	serverName := outbound.Address
+	if host, _, err := net.SplitHostPort(outbound.Address); err == nil {
+		serverName = host
+	}
+	return &tls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: outbound.Hints.TLS&config.TLSHintInsecure != 0,
+	}
+}
+
 // DialStrip opens a TLS connection to host:443 using optional fronting as SNI.
 func DialStrip(outbound *config.Outbound, host, fronting string) (*tls.Conn, error) {
 	addr, err := resolver.ResolveTCPAddr(outbound, host, 443)
@@ -27,12 +71,7 @@ func DialStrip(outbound *config.Outbound, host, fronting string) (*tls.Conn, err
 		return nil, err
 	}
 
-	conf := &tls.Config{
-		InsecureSkipVerify: true,
-	}
-	if fronting != "" {
-		conf.ServerName = fronting
-	}
+	conf := stripTLSConfig(outbound, host, fronting)
 
 	if isTunnelOutbound(outbound) {
 		if outbound.Tunnel == nil {
@@ -160,7 +199,7 @@ func handshakeHTTPS(outbound *config.Outbound, conn net.Conn, synPacket *packet.
 		}
 	}
 
-	conn = tls.Client(conn, &tls.Config{InsecureSkipVerify: true})
+	conn = tls.Client(conn, httpsProxyTLSConfig(outbound))
 	request := buildConnectRequest(outbound, host, port)
 	n, err := conn.Write(request)
 	if err != nil || n == 0 {

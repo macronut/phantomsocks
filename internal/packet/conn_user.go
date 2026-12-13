@@ -14,7 +14,7 @@ var userHintMap = selectHints(
 	"move", "strip", "fronting", "tls1.3",
 	"tfo", "oob", "ttl",
 	"udp", "quic", "no-tcp", "delay",
-	"tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "keep-alive",
+	"tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 

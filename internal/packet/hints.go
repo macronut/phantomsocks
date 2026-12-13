@@ -62,11 +62,12 @@ const (
 
 // TLS handshake and record-layer hint bitmasks.
 const (
-	TLSHintNone    uint32 = 0
-	TLSHintTLS13   uint32 = 1 << 0
-	TLSHintFrag    uint32 = 1 << 1
-	TLSHintSubFrag uint32 = 1 << 2
-	TLSHintDiffVer uint32 = 1 << 3
+	TLSHintNone     uint32 = 0
+	TLSHintTLS13    uint32 = 1 << 0
+	TLSHintFrag     uint32 = 1 << 1
+	TLSHintSubFrag  uint32 = 1 << 2
+	TLSHintDiffVer  uint32 = 1 << 3
+	TLSHintInsecure uint32 = 1 << 4
 
 	TLSHintRecordFrag = TLSHintFrag | TLSHintSubFrag | TLSHintDiffVer
 )
@@ -129,6 +130,7 @@ var allHints = map[string]Hints{
 	"tls-frag":    {TLS: TLSHintFrag},
 	"tls-subfrag": {TLS: TLSHintSubFrag},
 	"tls-diffver": {TLS: TLSHintFrag | TLSHintDiffVer},
+	"insecure":    {TLS: TLSHintInsecure},
 
 	"ttl": {TCP: TCPHintTTL},
 	"df":  {TCP: TCPHintDF},
@@ -179,7 +181,7 @@ var tunnelHintMap = selectHints(
 	"move", "strip", "fronting", "tls1.3",
 	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
 	"tfo", "udp", "quic", "no-tcp", "delay",
-	"reverse", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "keep-alive", "synx2", "zero",
+	"reverse", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 

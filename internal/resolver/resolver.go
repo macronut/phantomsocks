@@ -2,36 +2,195 @@ package resolver
 
 import (
 	"cmp"
+	"context"
 	"encoding/binary"
 	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/dns"
-	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/packet"
+	"github.com/macronut/phantomsocks/internal/quic"
+	"github.com/macronut/phantomsocks/internal/tlsutil"
 )
 
-// TCPDialer dials an outbound TCP connection for DNS-over-TCP queries.
+// TCPDialer dials an outbound TCP connection for DNS-over-TCP, DoT, or DoH queries.
 // It is registered by internal/proxy at package initialization.
 var TCPDialer func(outbound *config.Outbound, host string, port int, payload []byte, offset, length int) (net.Conn, error)
 
-func dialDNSTCP(address string, payload []byte) (net.Conn, error) {
-	raddr, err := net.ResolveTCPAddr("tcp", address)
+// UDPDialer dials an outbound UDP connection (e.g. SOCKS5 UDP relay) for DNS-over-UDP queries.
+// It is registered by internal/proxy at package initialization.
+var UDPDialer func(outbound *config.Outbound, host string, port int) (net.Conn, error)
+
+func isTunnelOutbound(ob *config.Outbound) bool {
+	return ob != nil && (ob.Protocol == config.Protocol6in4 || ob.Protocol == config.Protocol6to4)
+}
+
+func isProxyOutbound(ob *config.Outbound) bool {
+	return ob != nil && ob.Protocol != config.ProtocolDirect && !isTunnelOutbound(ob)
+}
+
+func tunnelAddrPort(ip net.IP, port int) (netip.AddrPort, bool) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	addr = addr.Unmap()
+	if !addr.Is6() {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(addr, uint16(port)), true
+}
+
+func formatIPWithZone(ip net.IP, zone string) string {
+	if zone != "" {
+		return ip.String() + "%" + zone
+	}
+	return ip.String()
+}
+
+func resolveDNSIP(ctx context.Context, host string, preferIPv6 bool) (net.IP, string, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip, "", nil
+	}
+	if rec := dns.LoadCache(host); rec != nil {
+		if preferIPv6 {
+			if rec.IPv6Hint != nil && len(rec.IPv6Hint.Addresses) > 0 {
+				return rec.IPv6Hint.Addresses[0], "", nil
+			}
+			if rec.IPv4Hint != nil && len(rec.IPv4Hint.Addresses) > 0 {
+				return rec.IPv4Hint.Addresses[0], "", nil
+			}
+		} else {
+			if rec.IPv4Hint != nil && len(rec.IPv4Hint.Addresses) > 0 {
+				return rec.IPv4Hint.Addresses[0], "", nil
+			}
+			if rec.IPv6Hint != nil && len(rec.IPv6Hint.Addresses) > 0 {
+				return rec.IPv6Hint.Addresses[0], "", nil
+			}
+		}
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(ips) == 0 {
+		return nil, "", &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+	if preferIPv6 {
+		for _, ipa := range ips {
+			if ipa.IP.To4() == nil {
+				return ipa.IP, ipa.Zone, nil
+			}
+		}
+	}
+	return ips[0].IP, ips[0].Zone, nil
+}
+
+func resolveDNSEndpoint(ctx context.Context, address, serverName, defaultPort string) (*config.Outbound, net.IP, string, int, error) {
+	host, portStr, err := net.SplitHostPort(address)
+	if err != nil {
+		if defaultPort == "" {
+			return nil, nil, "", 0, err
+		}
+		host = address
+		if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+			host = host[1 : len(host)-1]
+		}
+		portStr = defaultPort
+	}
+	port, err := net.LookupPort("tcp", portStr)
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
+
+	outbound := matchDNSOutbound(address, serverName, nil)
+	preferIPv6 := isTunnelOutbound(outbound) ||
+		(outbound != nil && outbound.Hints.IP&config.IPHintIPv6 != 0 && outbound.Hints.IP&config.IPHintIPv4 == 0)
+
+	ip, zone, err := resolveDNSIP(ctx, host, preferIPv6)
+	if err != nil {
+		return nil, nil, "", 0, err
+	}
+	outbound = matchDNSOutbound(address, serverName, ip)
+	return outbound, ip, zone, port, nil
+}
+
+type connectedPacketConn struct {
+	net.Conn
+	peer net.Addr
+}
+
+func (c *connectedPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		return 0, nil, err
+	}
+	return n, c.peer, nil
+}
+
+func (c *connectedPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	return c.Conn.Write(p)
+}
+
+func dialDNSUDP(ctx context.Context, address string) (net.Conn, error) {
+	outbound, ip, zone, port, err := resolveDNSEndpoint(ctx, address, "", "53")
 	if err != nil {
 		return nil, err
 	}
-	outbound := config.DefaultProfile.GetOutboundByIP(raddr.IP)
-	if outbound != nil && TCPDialer != nil {
-		host, port := netutil.SplitHostPort(address)
-		return TCPDialer(outbound, host, port, payload, 2, len(payload)-2)
+	if isTunnelOutbound(outbound) {
+		if ap, ok := tunnelAddrPort(ip, port); ok {
+			if outbound.Tunnel == nil {
+				return nil, errors.New("tunnel outbound not initialized")
+			}
+			return outbound.Tunnel.DialUDP(ap)
+		}
 	}
-	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
+	if outbound != nil && outbound.Protocol == config.ProtocolSOCKS5 && UDPDialer != nil {
+		return UDPDialer(outbound, ip.String(), port)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	return dialer.DialContext(ctx, "udp", net.JoinHostPort(formatIPWithZone(ip, zone), strconv.Itoa(port)))
+}
+
+func dialDNSTCP(address string, payload []byte) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	outbound, ip, zone, port, err := resolveDNSEndpoint(ctx, address, "", "53")
+	if err != nil {
+		return nil, err
+	}
+	if isTunnelOutbound(outbound) {
+		if ap, ok := tunnelAddrPort(ip, port); ok {
+			if outbound.Tunnel == nil {
+				return nil, errors.New("tunnel outbound not initialized")
+			}
+			if TCPDialer != nil {
+				return TCPDialer(outbound, ip.String(), port, payload, 2, len(payload)-2)
+			}
+			conn, err := outbound.Tunnel.DialTCP(ctx, ap)
+			if err != nil {
+				return nil, err
+			}
+			if _, err = conn.Write(payload); err != nil {
+				conn.Close()
+				return nil, err
+			}
+			return conn, nil
+		}
+	}
+	if !isTunnelOutbound(outbound) && outbound != nil && TCPDialer != nil {
+		return TCPDialer(outbound, ip.String(), port, payload, 2, len(payload)-2)
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(formatIPWithZone(ip, zone), strconv.Itoa(port)), 5*time.Second)
 	if err == nil {
 		_, err = conn.Write(payload)
 	}
@@ -39,6 +198,34 @@ func dialDNSTCP(address string, payload []byte) (net.Conn, error) {
 }
 
 func dialDNSTFO(addr *net.TCPAddr, payload []byte) (net.Conn, error) {
+	outbound := matchDNSOutbound(addr.String(), "", addr.IP)
+	if isTunnelOutbound(outbound) {
+		if ap, ok := tunnelAddrPort(addr.IP, addr.Port); ok {
+			if outbound.Tunnel == nil {
+				return nil, errors.New("tunnel outbound not initialized")
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cfg := outbound.DialConfig()
+			cfg.TCPHint |= config.TCPHintTFO
+			conn, tfoSent, _, err := outbound.Tunnel.DialTCPFastOpen(ctx, ap, cfg, payload)
+			if err != nil {
+				return nil, err
+			}
+			if len(payload) > 0 && tfoSent <= 0 {
+				conn.Close()
+				return nil, packet.ErrFastOpenFailed
+			}
+			if tfoSent < len(payload) {
+				if _, err := conn.Write(payload[tfoSent:]); err != nil {
+					conn.Close()
+					return nil, err
+				}
+			}
+			return conn, nil
+		}
+	}
+
 	backend := packet.Current()
 	if backend.SupportsTFOInjection() {
 		cfg := packet.DialConfig{
@@ -78,6 +265,341 @@ func dialDNSTFO(addr *net.TCPAddr, payload []byte) (net.Conn, error) {
 		return nil, err
 	}
 	return conn, nil
+}
+
+func shouldUseStreamDesync(ob *config.Outbound) bool {
+	if ob == nil || TCPDialer == nil {
+		return false
+	}
+	return ob.Hints.TCP&(config.TCPHintModify|config.TCPHintDF|config.TCPHintSYNX2) != 0 ||
+		ob.Hints.TLS&config.TLSHintRecordFrag != 0
+}
+
+type deferredDesyncConn struct {
+	outbound *config.Outbound
+	host     string
+	port     int
+	remote   net.Addr
+
+	dialMu        sync.Mutex
+	mu            sync.Mutex
+	conn          net.Conn
+	closed        bool
+	dialed        chan struct{}
+	dialedOnce    sync.Once
+	readDeadline  time.Time
+	writeDeadline time.Time
+}
+
+func newDeferredDesyncConn(outbound *config.Outbound, host string, port int) *deferredDesyncConn {
+	return &deferredDesyncConn{
+		outbound: outbound,
+		host:     host,
+		port:     port,
+		remote:   &net.TCPAddr{IP: net.ParseIP(host), Port: port},
+		dialed:   make(chan struct{}),
+	}
+}
+
+func (c *deferredDesyncConn) markDialed() {
+	c.dialedOnce.Do(func() { close(c.dialed) })
+}
+
+func (c *deferredDesyncConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if conn := c.conn; conn != nil {
+		c.mu.Unlock()
+		return conn.Write(b)
+	}
+	c.mu.Unlock()
+
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	if conn := c.conn; conn != nil {
+		c.mu.Unlock()
+		return conn.Write(b)
+	}
+	c.mu.Unlock()
+
+	payload := b
+	offset, length, _ := tlsutil.GetSNI(b)
+	if c.outbound.Hints.TLS&config.TLSHintRecordFrag != 0 {
+		payload, offset = tlsutil.FragmentClientHello(payload, offset, length, tlsutil.FragmentOptions{
+			SplitSNI:     c.outbound.Hints.TLS&config.TLSHintFrag != 0,
+			SubHeader:    c.outbound.Hints.TLS&config.TLSHintSubFrag != 0,
+			DiffVersions: c.outbound.Hints.TLS&config.TLSHintDiffVer != 0,
+		})
+	}
+
+	conn, err := TCPDialer(c.outbound, c.host, c.port, payload, offset, length)
+	if err != nil {
+		return 0, err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		conn.Close()
+		return 0, net.ErrClosed
+	}
+	if !c.readDeadline.IsZero() {
+		_ = conn.SetReadDeadline(c.readDeadline)
+	}
+	if !c.writeDeadline.IsZero() {
+		_ = conn.SetWriteDeadline(c.writeDeadline)
+	}
+	c.conn = conn
+	c.markDialed()
+	c.mu.Unlock()
+	return len(b), nil
+}
+
+func (c *deferredDesyncConn) Read(b []byte) (int, error) {
+	c.mu.Lock()
+	if conn := c.conn; conn != nil {
+		c.mu.Unlock()
+		return conn.Read(b)
+	}
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	c.mu.Unlock()
+
+	<-c.dialed
+
+	c.mu.Lock()
+	conn := c.conn
+	c.mu.Unlock()
+	if conn == nil {
+		return 0, net.ErrClosed
+	}
+	return conn.Read(b)
+}
+
+func (c *deferredDesyncConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	conn := c.conn
+	c.markDialed()
+	c.mu.Unlock()
+	if conn != nil {
+		return conn.Close()
+	}
+	return nil
+}
+
+func (c *deferredDesyncConn) LocalAddr() net.Addr {
+	c.mu.Lock()
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		return conn.LocalAddr()
+	}
+	return &net.TCPAddr{}
+}
+
+func (c *deferredDesyncConn) RemoteAddr() net.Addr {
+	c.mu.Lock()
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		return conn.RemoteAddr()
+	}
+	return c.remote
+}
+
+func (c *deferredDesyncConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.readDeadline = t
+	c.writeDeadline = t
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		return conn.SetDeadline(t)
+	}
+	return nil
+}
+
+func (c *deferredDesyncConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.readDeadline = t
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		return conn.SetReadDeadline(t)
+	}
+	return nil
+}
+
+func (c *deferredDesyncConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	conn := c.conn
+	c.mu.Unlock()
+	if conn != nil {
+		return conn.SetWriteDeadline(t)
+	}
+	return nil
+}
+
+func dialDNSStream(ctx context.Context, address, serverName string) (net.Conn, error) {
+	outbound, ip, zone, port, err := resolveDNSEndpoint(ctx, address, serverName, "")
+	if err != nil {
+		return nil, err
+	}
+	if isTunnelOutbound(outbound) {
+		if ap, ok := tunnelAddrPort(ip, port); ok {
+			if outbound.Tunnel == nil {
+				return nil, errors.New("tunnel outbound not initialized")
+			}
+			if shouldUseStreamDesync(outbound) {
+				return newDeferredDesyncConn(outbound, ip.String(), port), nil
+			}
+			return outbound.Tunnel.DialTCP(ctx, ap)
+		}
+	}
+	if !isTunnelOutbound(outbound) && shouldUseStreamDesync(outbound) {
+		return newDeferredDesyncConn(outbound, ip.String(), port), nil
+	}
+	if isProxyOutbound(outbound) && TCPDialer != nil {
+		return TCPDialer(outbound, ip.String(), port, nil, 0, 0)
+	}
+	dialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return dialer.DialContext(ctx, "tcp", net.JoinHostPort(formatIPWithZone(ip, zone), strconv.Itoa(port)))
+}
+
+func matchDNSOutbound(address, serverName string, resolvedIP net.IP) *config.Outbound {
+	profile := config.DefaultProfile
+	if profile == nil {
+		return config.DefaultOutbound
+	}
+
+	matchIP := func(ip net.IP) *config.Outbound {
+		if ip == nil {
+			return nil
+		}
+		if ob, _ := profile.GetOutbound(ip.String()); ob != nil && ob != config.DefaultOutbound {
+			return ob
+		}
+		return profile.GetOutboundByIP(ip)
+	}
+
+	host := address
+	if h, _, err := net.SplitHostPort(address); err == nil {
+		host = h
+	} else if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+
+	if ip := net.ParseIP(host); ip != nil {
+		ob := matchIP(ip)
+		if ob != nil && ob != config.DefaultOutbound {
+			return ob
+		}
+		if serverName != "" && net.ParseIP(serverName) == nil {
+			if domainOb, _ := profile.GetOutbound(serverName); domainOb != nil && domainOb != config.DefaultOutbound {
+				return domainOb
+			}
+		}
+		return ob
+	}
+
+	ob, _ := profile.GetOutbound(host)
+	if ob != nil && ob != config.DefaultOutbound {
+		return ob
+	}
+	if resolvedIP != nil {
+		if ipOb := matchIP(resolvedIP); ipOb != nil {
+			return ipOb
+		}
+	}
+	return ob
+}
+
+func dialDNSQUIC(ctx context.Context, address, serverName, defaultPort string) (net.PacketConn, *net.UDPAddr, error) {
+	outbound, ip, zone, port, err := resolveDNSEndpoint(ctx, address, serverName, defaultPort)
+	if err != nil {
+		return nil, nil, err
+	}
+	remoteAddr := &net.UDPAddr{IP: ip, Port: port, Zone: zone}
+
+	var pconn net.PacketConn
+	if isTunnelOutbound(outbound) {
+		if ap, ok := tunnelAddrPort(ip, port); ok {
+			if outbound.Tunnel == nil {
+				return nil, nil, errors.New("tunnel outbound not initialized")
+			}
+			conn, err := outbound.Tunnel.DialUDP(ap)
+			if err != nil {
+				return nil, nil, err
+			}
+			pconn = &connectedPacketConn{Conn: conn, peer: remoteAddr}
+		}
+	}
+	if pconn == nil {
+		network := "udp6"
+		if ip.To4() != nil {
+			network = "udp4"
+		}
+		pconn, err = net.ListenPacket(network, ":0")
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if outbound != nil && outbound.Hints.QUIC&config.QUICHintModify != 0 {
+		pconn = quic.WrapPacketConn(pconn, outbound.QUICWriteOptions(), outbound.Hints.QUIC&config.QUICHintFrag != 0)
+	}
+	return pconn, remoteAddr, nil
+}
+
+func preferDNSHTTP3(address, serverName string) bool {
+	if ob := matchDNSOutbound(address, serverName, nil); ob != nil && ob.Hints.HTTP&config.HTTPHintHTTP3 != 0 {
+		return true
+	}
+	host := address
+	if h, _, err := net.SplitHostPort(address); err == nil {
+		host = h
+	} else if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	if net.ParseIP(host) == nil {
+		if rec := dns.LoadCache(host); rec != nil {
+			for _, list := range []*dns.RecordAddresses{rec.IPv4Hint, rec.IPv6Hint} {
+				if list == nil {
+					continue
+				}
+				for _, ip := range list.Addresses {
+					if ob := matchDNSOutbound(ip.String(), serverName, nil); ob != nil && ob.Hints.HTTP&config.HTTPHintHTTP3 != 0 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+var dnsDialers = &dns.Dialers{
+	DialUDP:        dialDNSUDP,
+	DialTCP:        dialDNSTCP,
+	DialTFO:        dialDNSTFO,
+	DialStream:     dialDNSStream,
+	OpenPacketConn: dialDNSQUIC,
+	PreferHTTP3:    preferDNSHTTP3,
 }
 
 // NSLookup resolves name using outbound's DNS settings and returns its FakeIP index and IPs.
@@ -147,7 +669,7 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 	if upstream := outbound.DNS; upstream != nil && upstream.URL != nil && upstream.URL.Host != "" {
 		options = upstream.Options
 		request := dns.PackRequestWithOptions(queryName, qtype, 0, options)
-		response, err = upstream.Lookup(request, dialDNSTCP, dialDNSTFO)
+		response, err = upstream.Lookup(request, dnsDialers)
 		if errors.Is(err, dns.ErrUnknownProtocol) {
 			records.Index = config.AddDNSLie(name, outbound)
 			records.ALPN = outbound.Hints.HTTP & config.HTTPHintALPN
@@ -310,7 +832,7 @@ func NSRequest(request []byte, cache bool) (uint32, []byte) {
 		queryReq = dns.PackRequestWithOptions(queryName, queryType, id, options)
 	}
 
-	response, err := upstream.Lookup(queryReq, dialDNSTCP, dialDNSTFO)
+	response, err := upstream.Lookup(queryReq, dnsDialers)
 	if err != nil {
 		if errors.Is(err, dns.ErrUnknownProtocol) {
 			slog.Error("unknown dns protocol", "scheme", upstream.URL.Scheme)

@@ -29,7 +29,7 @@ func TestCreateDNSAndSharedReference(t *testing.T) {
 		{
 			Name:      "multi",
 			Address:   "udp://8.8.4.4:53",
-			Hint:      "ipv4,multi-query,keep-alive",
+			Hint:      "ipv4,multi-query,keep-alive,insecure",
 			ECS:       "1.2.3.4",
 			BadSubnet: "127.0.0.0/8",
 			Fallback:  "9.9.9.9",
@@ -52,7 +52,7 @@ func TestCreateDNSAndSharedReference(t *testing.T) {
 	}
 
 	multi := GetDNS("multi")
-	wantHints := dns.HintIPv4 | dns.HintMultiQuery | dns.HintKeepAlive | dns.HintECS | dns.HintBadSubnet | dns.HintFallback4 | dns.HintDelay
+	wantHints := dns.HintIPv4 | dns.HintMultiQuery | dns.HintKeepAlive | dns.HintInsecure | dns.HintECS | dns.HintBadSubnet | dns.HintFallback4 | dns.HintDelay
 	if multi == nil || multi.Options.Hints != wantHints {
 		t.Fatalf("unexpected multi DNS hints: got %#x want %#x", multi.Options.Hints, wantHints)
 	}
@@ -97,7 +97,7 @@ func TestQUICWriteOptionsHints(t *testing.T) {
 		{Name: "bogus", Hint: "quic-bogus"},
 		{Name: "ack", Hint: "quic-ack"},
 		{Name: "both", Hint: "quic-frag,quic-bogus,quic-ack,quic-ttl", TTL: 3, MaxTTL: 64},
-		{Name: "tls", Hint: "tls-frag,tls-subfrag,tls-diffver"},
+		{Name: "tls", Hint: "tls-frag,tls-subfrag,tls-diffver,insecure"},
 	})
 
 	bogus := GetOutboundByName("bogus")
@@ -125,8 +125,8 @@ func TestQUICWriteOptionsHints(t *testing.T) {
 	}
 
 	tlsOb := GetOutboundByName("tls")
-	if tlsOb.Hints.TLS != TLSHintRecordFrag {
-		t.Fatalf("unexpected TLS hints: got %#x want %#x", tlsOb.Hints.TLS, TLSHintRecordFrag)
+	if tlsOb.Hints.TLS != (TLSHintRecordFrag | TLSHintInsecure) {
+		t.Fatalf("unexpected TLS hints: got %#x want %#x", tlsOb.Hints.TLS, TLSHintRecordFrag|TLSHintInsecure)
 	}
 }
 

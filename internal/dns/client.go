@@ -2,6 +2,7 @@ package dns
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"fmt"
@@ -18,6 +19,57 @@ type TCPDialFunc func(address string, payload []byte) (net.Conn, error)
 
 // TFODialFunc dials a TCP Fast Open DNS upstream with the length-prefixed payload.
 type TFODialFunc func(addr *net.TCPAddr, payload []byte) (net.Conn, error)
+
+// UDPDialFunc dials a UDP connection to a DNS upstream address.
+type UDPDialFunc func(ctx context.Context, address string) (net.Conn, error)
+
+// StreamDialFunc dials a raw TCP stream to address (with optional TLS serverName) for DoT or DoH.
+type StreamDialFunc func(ctx context.Context, address, serverName string) (net.Conn, error)
+
+// Dialers supplies optional outbound-aware dialers for all DNS upstream transports.
+type Dialers struct {
+	DialUDP        UDPDialFunc
+	DialTCP        TCPDialFunc
+	DialTFO        TFODialFunc
+	DialStream     StreamDialFunc
+	OpenPacketConn QUICPacketConnFunc
+	PreferHTTP3    func(address, serverName string) bool
+}
+
+func (d *Dialers) udpDialer() UDPDialFunc {
+	if d == nil {
+		return nil
+	}
+	return d.DialUDP
+}
+
+func (d *Dialers) tcpDialer() TCPDialFunc {
+	if d == nil {
+		return nil
+	}
+	return d.DialTCP
+}
+
+func (d *Dialers) tfoDialer() TFODialFunc {
+	if d == nil {
+		return nil
+	}
+	return d.DialTFO
+}
+
+func (d *Dialers) streamDialer() StreamDialFunc {
+	if d == nil {
+		return nil
+	}
+	return d.DialStream
+}
+
+func (d *Dialers) packetConnFunc() QUICPacketConnFunc {
+	if d == nil {
+		return nil
+	}
+	return d.OpenPacketConn
+}
 
 // LookupTCP sends a DNS request over TCP, using dialFn when provided.
 func LookupTCP(request []byte, address string, dialFn TCPDialFunc) ([]byte, error) {
@@ -150,11 +202,21 @@ func LookupTCPDNS64(request []byte, address string, offset int, prefix []byte, d
 
 // LookupUDP sends a DNS request over UDP, optionally ignoring replies faster than delay ms.
 func LookupUDP(request []byte, address string, delay int) ([]byte, error) {
-	return lookupUDP(request, address, delay > 0, time.Duration(delay)*time.Millisecond)
+	return lookupUDP(request, address, delay > 0, time.Duration(delay)*time.Millisecond, nil)
 }
 
-func lookupUDP(request []byte, address string, useDelay bool, deadline time.Duration) ([]byte, error) {
-	conn, err := net.Dial("udp", address)
+func lookupUDP(request []byte, address string, useDelay bool, deadline time.Duration, dialUDP UDPDialFunc) ([]byte, error) {
+	var (
+		conn net.Conn
+		err  error
+	)
+	if dialUDP != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), dnsDialTimeout)
+		conn, err = dialUDP(ctx, address)
+		cancel()
+	} else {
+		conn, err = net.Dial("udp", address)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -200,38 +262,20 @@ func lookupUDP(request []byte, address string, useDelay bool, deadline time.Dura
 
 // LookupTLS sends a DNS request over DNS-over-TLS.
 func LookupTLS(request []byte, address string) ([]byte, error) {
-	conf := &tls.Config{
-		InsecureSkipVerify: true,
+	serverName := address
+	if host, _, err := net.SplitHostPort(address); err == nil {
+		serverName = host
 	}
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", address, conf)
+	conf := &tls.Config{
+		ServerName: serverName,
+	}
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: dnsDialTimeout}, "tcp", address, conf)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 
-	data := make([]byte, 1024)
-	binary.BigEndian.PutUint16(data[:2], uint16(len(request)))
-	copy(data[2:], request)
-
-	if _, err = conn.Write(data[:len(request)+2]); err != nil {
-		return nil, err
-	}
-
-	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	n, err := conn.Read(data)
-	if err != nil || n < 2 {
-		return nil, err
-	}
-	length := int(binary.BigEndian.Uint16(data[:2]) + 2)
-	recvLen := n
-	for recvLen < length && n > 0 {
-		n, err = conn.Read(data[recvLen:])
-		if err != nil {
-			return nil, err
-		}
-		recvLen += n
-	}
-	return data[2:recvLen], nil
+	return exchangeFramedDNS(conn, request)
 }
 
 // LookupHTTPS sends a DNS request over DNS-over-HTTPS.
@@ -239,16 +283,18 @@ func LookupHTTPS(request []byte, u *url.URL, serverName string) ([]byte, error) 
 	if serverName == "" {
 		serverName = u.Hostname()
 	}
+	return lookupHTTPS(request, u, &tls.Config{
+		ServerName: serverName,
+	})
+}
 
-	tlsConfig := &tls.Config{
-		InsecureSkipVerify: true,
-		ServerName:         serverName,
-	}
+func lookupHTTPS(request []byte, u *url.URL, tlsConfig *tls.Config) ([]byte, error) {
 	client := &http.Client{
-		Timeout: 5 * time.Second,
+		Timeout: dnsDialTimeout,
 		Transport: &http.Transport{
 			TLSClientConfig:   tlsConfig,
 			ForceAttemptHTTP2: true,
+			DisableKeepAlives: true,
 		},
 	}
 

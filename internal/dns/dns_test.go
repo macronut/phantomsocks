@@ -239,20 +239,46 @@ func TestGetNameSafetyAndCompression(t *testing.T) {
 
 func TestDoHServerNameUsesHostname(t *testing.T) {
 	for _, tc := range []struct {
-		addr string
-		want string
+		addr         string
+		wantName     string
+		wantInsecure bool
+		wantALPN     string
+		wantDoQAddr  string
 	}{
-		{"https://dns.example.com/dns-query", "dns.example.com"},
-		{"https://dns.example.com:8443/dns-query", "dns.example.com"},
-		{"https://1.1.1.1/dns-query?domain=cloudflare-dns.com", "cloudflare-dns.com"},
+		{"https://dns.example.com/dns-query", "dns.example.com", false, "", ""},
+		{"https://dns.example.com:8443/dns-query", "dns.example.com", false, "", ""},
+		{"https://1.1.1.1/dns-query?domain=cloudflare-dns.com", "cloudflare-dns.com", false, "", ""},
+		{"https://1.1.1.1/dns-query?hint=insecure", "1.1.1.1", true, "", ""},
+		{"tls://dns.example.com:853", "dns.example.com", false, "", ""},
+		{"tls://1.1.1.1:853?domain=cloudflare-dns.com&hint=insecure", "cloudflare-dns.com", true, "", ""},
+		{"quic://dns.example.com", "dns.example.com", false, doqALPN, "dns.example.com:853"},
+		{"quic://[2001:db8::53]", "2001:db8::53", false, doqALPN, "[2001:db8::53]:853"},
+		{"quic://1.1.1.1:8853?domain=cloudflare-dns.com&hint=insecure", "cloudflare-dns.com", true, doqALPN, "1.1.1.1:8853"},
 	} {
 		up, err := NewUpstream("test", "", tc.addr)
 		if err != nil {
 			t.Fatalf("NewUpstream(%q): %v", tc.addr, err)
 		}
-		tr := up.httpClient.Transport.(*http.Transport)
-		if tr.TLSClientConfig.ServerName != tc.want {
-			t.Fatalf("NewUpstream(%q) ServerName = %q, want %q", tc.addr, tr.TLSClientConfig.ServerName, tc.want)
+		tlsConf := up.tlsConfig()
+		if tlsConf.ServerName != tc.wantName {
+			t.Fatalf("NewUpstream(%q) ServerName = %q, want %q", tc.addr, tlsConf.ServerName, tc.wantName)
+		}
+		if tlsConf.InsecureSkipVerify != tc.wantInsecure {
+			t.Fatalf("NewUpstream(%q) InsecureSkipVerify = %v, want %v", tc.addr, tlsConf.InsecureSkipVerify, tc.wantInsecure)
+		}
+		if tc.wantALPN != "" {
+			if len(tlsConf.NextProtos) != 1 || tlsConf.NextProtos[0] != tc.wantALPN {
+				t.Fatalf("NewUpstream(%q) NextProtos = %v, want [%s]", tc.addr, tlsConf.NextProtos, tc.wantALPN)
+			}
+		}
+		if tc.wantDoQAddr != "" && up.doqAddress() != tc.wantDoQAddr {
+			t.Fatalf("NewUpstream(%q) doqAddress() = %q, want %q", tc.addr, up.doqAddress(), tc.wantDoQAddr)
+		}
+		if up.httpClient != nil {
+			tr := up.httpClient.Transport.(*http.Transport)
+			if tr.TLSClientConfig != tlsConf {
+				t.Fatalf("NewUpstream(%q) transport TLSClientConfig mismatch", tc.addr)
+			}
 		}
 	}
 }

@@ -19,8 +19,10 @@ const (
 	HintPD         uint32 = 1 << 5 // prepend pre-parsed 12-byte IPv6 prefix to IPv4 answers
 	HintFallback4  uint32 = 1 << 6 // Fallback holds an IPv4 address
 	HintFallback6  uint32 = 1 << 7 // Fallback holds an IPv6 address
-	HintDelay      uint32 = 1 << 8 // ignore UDP replies arriving earlier than DelayDur
-	HintKeepAlive  uint32 = 1 << 9 // reuse connections for DoH and DoT upstreams
+	HintDelay      uint32 = 1 << 8  // ignore UDP replies arriving earlier than DelayDur
+	HintKeepAlive  uint32 = 1 << 9  // reuse connections for DoH, DoT, and DoQ upstreams
+	HintInsecure   uint32 = 1 << 10 // skip TLS certificate verification for DoH, DoT, and DoQ
+	HintHTTP3      uint32 = 1 << 11 // prefer HTTP/3 for DoH upstreams when supported
 
 	HintRepack = HintECS | HintMultiQuery
 	HintFilter = HintBadSubnet | HintPD
@@ -33,6 +35,8 @@ var dnsHintMap = map[string]uint32{
 	"multi-query": HintMultiQuery,
 	"keep-alive":  HintKeepAlive,
 	"keepalive":   HintKeepAlive,
+	"insecure":    HintInsecure,
+	"h3":          HintHTTP3,
 }
 
 // ServerOptions holds per-upstream DNS query parameters and precompiled fast-path state.
