@@ -26,15 +26,21 @@ var (
 )
 
 // Settings holds tunnel-specific configuration nested under an outbound's "tunnel" object.
-// TunnelID, Username, UpdateKey/Password, and Interval configure automatic Hurricane Electric
-// Tunnelbroker IPv4 endpoint updates (6in4 only).
+// IP4Addr/IP6Addr configure static/requested tunnel addresses; URI, PrivateKey, and PublicKey
+// configure optional CONNECT-IP request URI override, mTLS client key, and pinned server public
+// key; TunnelID, Username, UpdateKey/Password, and Interval configure automatic Hurricane
+// Electric Tunnelbroker IPv4 endpoint updates (6in4 only).
 type Settings struct {
-	IP6Addr   string `json:"ip6addr,omitempty"`
-	TunnelID  string `json:"tunnel_id,omitempty"`
-	Username  string `json:"username,omitempty"`
-	UpdateKey string `json:"update_key,omitempty"`
-	Password  string `json:"password,omitempty"`
-	Interval  int    `json:"interval,omitempty"`
+	IP4Addr    string `json:"ip4addr,omitempty"`
+	IP6Addr    string `json:"ip6addr,omitempty"`
+	URI        string `json:"uri,omitempty"`
+	PrivateKey string `json:"private_key,omitempty"`
+	PublicKey  string `json:"public_key,omitempty"`
+	TunnelID   string `json:"tunnel_id,omitempty"`
+	Username   string `json:"username,omitempty"`
+	UpdateKey  string `json:"update_key,omitempty"`
+	Password   string `json:"password,omitempty"`
+	Interval   int    `json:"interval,omitempty"`
 }
 
 // Config describes a 6in4 or 6to4 outbound tunnel.

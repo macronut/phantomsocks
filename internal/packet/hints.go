@@ -190,6 +190,22 @@ func TunnelHints() map[string]Hints {
 	return tunnelHintMap
 }
 
+var connectIPHintMap = selectHints(
+	"none",
+	"https", "h2", "h3",
+	"ipv4", "ipv6", "fakeip",
+	"move", "strip", "fronting", "tls1.3",
+	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
+	"tfo", "udp", "quic", "no-tcp", "delay",
+	"reverse", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "zero",
+	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
+)
+
+// ConnectIPHints returns the hint map supported by RFC 9484 CONNECT-IP outbounds.
+func ConnectIPHints() map[string]Hints {
+	return connectIPHintMap
+}
+
 // DialConfig carries the per-outbound TCP parameters needed when dialing with connection tracking.
 type DialConfig struct {
 	Timeout uint16

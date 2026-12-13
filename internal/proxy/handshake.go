@@ -11,7 +11,9 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
@@ -55,7 +57,12 @@ func stripTLSConfig(outbound *config.Outbound, host, fronting string) *tls.Confi
 
 func httpsProxyTLSConfig(outbound *config.Outbound) *tls.Config {
 	serverName := outbound.Address
-	if host, _, err := net.SplitHostPort(outbound.Address); err == nil {
+	if strings.Contains(serverName, "://") {
+		sanitized := strings.ReplaceAll(strings.ReplaceAll(serverName, "{target_host}", "target-host"), "{target_port}", "443")
+		if u, err := url.Parse(sanitized); err == nil && u.Hostname() != "" {
+			serverName = u.Hostname()
+		}
+	} else if host, _, err := net.SplitHostPort(serverName); err == nil {
 		serverName = host
 	}
 	return &tls.Config{
@@ -66,19 +73,43 @@ func httpsProxyTLSConfig(outbound *config.Outbound) *tls.Config {
 
 // DialStrip opens a TLS connection to host:443 using optional fronting as SNI.
 func DialStrip(outbound *config.Outbound, host, fronting string) (*tls.Conn, error) {
+	conf := stripTLSConfig(outbound, host, fronting)
+
+	if outbound.IsHTTP3Proxy() || outbound.IsHTTP2Proxy() {
+		var (
+			rawConn net.Conn
+			err     error
+		)
+		if outbound.IsHTTP3Proxy() {
+			rawConn, _, err = dialHTTP3ProxyTCP(outbound, host, 443, nil)
+		} else {
+			rawConn, _, err = dialHTTP2ProxyTCP(outbound, host, 443, nil)
+		}
+		if err != nil {
+			return nil, err
+		}
+		tlsConn := tls.Client(rawConn, conf)
+		if err := tlsConn.Handshake(); err != nil {
+			_ = rawConn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
+
 	addr, err := resolver.ResolveTCPAddr(outbound, host, 443)
 	if err != nil {
 		return nil, err
 	}
-
-	conf := stripTLSConfig(outbound, host, fronting)
 
 	if isTunnelOutbound(outbound) {
 		if outbound.Tunnel == nil {
 			return nil, errors.New("tunnel outbound not initialized")
 		}
 		ap := netutil.TCPAddrPort(addr)
-		if !ap.IsValid() || !ap.Addr().Is6() {
+		if !ap.IsValid() || !tunnelAcceptsAddr(outbound, ap.Addr()) {
+			if outbound.Protocol == config.ProtocolConnectIP {
+				return nil, errors.New("connect-ip tunnel has no matching destination address")
+			}
 			return nil, errors.New("tunnel requires an IPv6 destination")
 		}
 		ctx := context.Background()
@@ -122,11 +153,15 @@ func Handshake(outbound *config.Outbound, conn net.Conn, synPacket *packet.Conne
 	)
 
 	switch outbound.Protocol {
-	case config.ProtocolDirect, config.ProtocolRedirect, config.ProtocolNAT64, config.Protocol6in4, config.Protocol6to4:
+	case config.ProtocolDirect, config.ProtocolRedirect, config.ProtocolNAT64, config.Protocol6in4, config.Protocol6to4, config.ProtocolConnectIP:
 	case config.ProtocolHTTP:
-		proxySeq, err = handshakeHTTP(outbound, conn, synPacket, host, port, tcpHint)
-	case config.ProtocolHTTPS:
-		conn, err = handshakeHTTPS(outbound, conn, synPacket, host, port, tcpHint)
+		if outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy() {
+			// Multiplexed HTTP/2 and HTTP/3 CONNECT are handled directly by DialTCP.
+		} else if outbound.IsHTTPSProxy() {
+			conn, err = handshakeHTTPS(outbound, conn, synPacket, host, port, tcpHint)
+		} else {
+			proxySeq, err = handshakeHTTP(outbound, conn, synPacket, host, port, tcpHint)
+		}
 	case config.ProtocolSOCKS4:
 		proxySeq, err = handshakeSOCKS4(outbound, conn, synPacket, host, port, tcpHint)
 	case config.ProtocolSOCKS5:
@@ -312,8 +347,22 @@ func DialUDP(outbound *config.Outbound, host string, port int) (net.Conn, error)
 	return DialUDPWithDeadline(outbound, host, port, time.Time{})
 }
 
-// DialUDPWithDeadline opens a direct or SOCKS5-relayed UDP connection with an optional setup deadline.
+// DialUDPWithDeadline opens a direct, tunnel, HTTP CONNECT-UDP (RFC 9298), or SOCKS5-relayed UDP connection with an optional setup deadline.
 func DialUDPWithDeadline(outbound *config.Outbound, host string, port int, deadline time.Time) (net.Conn, error) {
+	if outbound.Protocol == config.ProtocolHTTP {
+		if !outbound.SupportsConnectUDP() {
+			return nil, errors.New("HTTP CONNECT-UDP requires udp hint")
+		}
+		switch {
+		case outbound.IsHTTP3Proxy():
+			return dialHTTP3ProxyUDP(outbound, host, port, deadline)
+		case outbound.IsHTTP2Proxy():
+			return dialHTTP2ProxyUDP(outbound, host, port, deadline)
+		default:
+			return dialHTTP1ProxyUDP(outbound, host, port, deadline)
+		}
+	}
+
 	raddrs, err := resolver.GetRemoteAddresses(outbound, host, port)
 	if err != nil {
 		return nil, err
@@ -334,17 +383,28 @@ func DialUDPWithDeadline(outbound *config.Outbound, host string, port int, deadl
 			laddr = &net.UDPAddr{IP: localTCP.IP}
 		}
 		return net.DialUDP("udp", laddr, &net.UDPAddr{IP: raddr.IP, Port: raddr.Port})
-	case config.Protocol6in4, config.Protocol6to4:
+	case config.Protocol6in4, config.Protocol6to4, config.ProtocolConnectIP:
 		if outbound.Tunnel == nil {
 			return nil, errors.New("tunnel outbound not initialized")
 		}
+		var lastErr error
 		start := rand.IntN(len(raddrs))
 		for i := range len(raddrs) {
 			ap := netutil.TCPAddrPort(raddrs[(i+start)%len(raddrs)])
-			if !ap.IsValid() || !ap.Addr().Is6() {
+			if !ap.IsValid() || !tunnelAcceptsAddr(outbound, ap.Addr()) {
 				continue
 			}
-			return outbound.Tunnel.DialUDP(ap)
+			conn, err := outbound.Tunnel.DialUDP(ap)
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		if outbound.Protocol == config.ProtocolConnectIP {
+			return nil, errors.New("connect-ip tunnel has no matching destination address")
 		}
 		return nil, errors.New("tunnel requires an IPv6 destination")
 	case config.ProtocolSOCKS5:

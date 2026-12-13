@@ -331,3 +331,62 @@ func TestDialTCPTunnelFastOpen(t *testing.T) {
 		}
 	})
 }
+
+func TestConnectIPAndHTTP3Outbounds(t *testing.T) {
+	ep := &mockTunnelEndpoint{}
+	ob := &config.Outbound{
+		Protocol: config.ProtocolConnectIP,
+		Tunnel:   ep,
+		Hints: config.Hints{
+			IP: config.IPHintIPv4 | config.IPHintIPv6,
+		},
+		Timeout: 5000,
+	}
+
+	// IPv4 TCP
+	c4, sender4, err := DialTCP(ob, "198.51.100.10", 443, nil, 0, 0)
+	if err != nil {
+		t.Fatalf("DialTCP IPv4 through connect-ip failed: %v", err)
+	}
+	_ = c4.Close()
+	if sender4 != nil {
+		t.Fatalf("expected nil sender for connect-ip, got %v", sender4)
+	}
+
+	// IPv6 TCP
+	c6, _, err := DialTCP(ob, "2001:db8:2::10", 443, nil, 0, 0)
+	if err != nil {
+		t.Fatalf("DialTCP IPv6 through connect-ip failed: %v", err)
+	}
+	_ = c6.Close()
+
+	// IPv4 & IPv6 UDP
+	u4, err := DialUDP(ob, "198.51.100.10", 53)
+	if err != nil {
+		t.Fatalf("DialUDP IPv4 through connect-ip failed: %v", err)
+	}
+	_ = u4.Close()
+	u6, err := DialUDP(ob, "2001:db8:2::10", 53)
+	if err != nil {
+		t.Fatalf("DialUDP IPv6 through connect-ip failed: %v", err)
+	}
+	_ = u6.Close()
+
+	if len(ep.dialedTCP) != 2 || ep.dialedTCP[0] != netip.MustParseAddrPort("198.51.100.10:443") || ep.dialedTCP[1] != netip.MustParseAddrPort("[2001:db8:2::10]:443") {
+		t.Fatalf("unexpected connect-ip TCP dials: %v", ep.dialedTCP)
+	}
+	if len(ep.dialedUDP) != 2 || ep.dialedUDP[0] != netip.MustParseAddrPort("198.51.100.10:53") || ep.dialedUDP[1] != netip.MustParseAddrPort("[2001:db8:2::10]:53") {
+		t.Fatalf("unexpected connect-ip UDP dials: %v", ep.dialedUDP)
+	}
+
+	// Respect IPv4-only hint filtering on connect-ip outbound.
+	obV4Only := &config.Outbound{
+		Protocol: config.ProtocolConnectIP,
+		Tunnel:   ep,
+		Hints:    config.Hints{IP: config.IPHintIPv4},
+		Timeout:  5000,
+	}
+	if _, _, err := DialTCP(obV4Only, "2001:db8:2::10", 443, nil, 0, 0); err == nil {
+		t.Fatal("expected IPv4-only connect-ip outbound to reject IPv6 destination")
+	}
+}

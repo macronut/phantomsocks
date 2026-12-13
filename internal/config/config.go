@@ -10,8 +10,10 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/dns"
+	"github.com/macronut/phantomsocks/internal/masque"
 	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/packet"
 	"github.com/macronut/phantomsocks/internal/quic"
@@ -67,15 +69,15 @@ type OutboundConfig struct {
 }
 
 const (
-	ProtocolDirect   = 0x0
-	ProtocolRedirect = 0x1
-	ProtocolNAT64    = 0x2
-	ProtocolHTTP     = 0x3
-	ProtocolHTTPS    = 0x4
-	ProtocolSOCKS4   = 0x5
-	ProtocolSOCKS5   = 0x6
-	Protocol6in4     = 0x7
-	Protocol6to4     = 0x8
+	ProtocolDirect    = 0x0 // direct outbound
+	ProtocolRedirect  = 0x1 // redirect destination
+	ProtocolNAT64     = 0x2 // RFC 6052 / RFC 6146
+	ProtocolHTTP      = 0x3 // RFC 9110 §9.3.6 / RFC 9113 §8.5 / RFC 9114 §4.4 / RFC 9298
+	ProtocolSOCKS4    = 0x4 // SOCKS4 / SOCKS4a
+	ProtocolSOCKS5    = 0x5 // RFC 1928 / RFC 1929
+	Protocol6in4      = 0x6 // RFC 4213
+	Protocol6to4      = 0x7 // RFC 3056
+	ProtocolConnectIP = 0x8 // RFC 9484
 )
 
 // Hints groups outbound behavior flags by protocol layer.
@@ -192,8 +194,6 @@ func protocolName(protocol byte) string {
 		return "nat64"
 	case ProtocolHTTP:
 		return "http"
-	case ProtocolHTTPS:
-		return "https"
 	case ProtocolSOCKS4:
 		return "socks4"
 	case ProtocolSOCKS5:
@@ -202,6 +202,8 @@ func protocolName(protocol byte) string {
 		return "6in4"
 	case Protocol6to4:
 		return "6to4"
+	case ProtocolConnectIP:
+		return "connect-ip"
 	default:
 		return fmt.Sprintf("unknown(%d)", protocol)
 	}
@@ -235,6 +237,49 @@ func (outbound *Outbound) DialConfig() packet.DialConfig {
 		MTU:     outbound.MTU,
 		TCPHint: outbound.Hints.TCP,
 	}
+}
+
+// IsHTTPSProxy reports whether outbound is a ProtocolHTTP proxy over TLS HTTP/1.1 (hint "https").
+func (outbound *Outbound) IsHTTPSProxy() bool {
+	return outbound != nil &&
+		outbound.Protocol == ProtocolHTTP &&
+		outbound.Hints.HTTP&HTTPHintHTTPS != 0 &&
+		outbound.Hints.HTTP&(HTTPHintHTTP2|HTTPHintHTTP3) == 0
+}
+
+// IsHTTP2Proxy reports whether outbound is a ProtocolHTTP proxy over HTTP/2 (hint "h2").
+func (outbound *Outbound) IsHTTP2Proxy() bool {
+	return outbound != nil &&
+		outbound.Protocol == ProtocolHTTP &&
+		outbound.Hints.HTTP&HTTPHintHTTP2 != 0 &&
+		outbound.Hints.HTTP&HTTPHintHTTP3 == 0
+}
+
+// IsHTTP3Proxy reports whether outbound is a ProtocolHTTP proxy over HTTP/3 (hint "h3").
+func (outbound *Outbound) IsHTTP3Proxy() bool {
+	return outbound != nil &&
+		outbound.Protocol == ProtocolHTTP &&
+		outbound.Hints.HTTP&HTTPHintHTTP3 != 0
+}
+
+// SupportsConnectUDP reports whether outbound enables RFC 9298 CONNECT-UDP (ProtocolHTTP with udp hint).
+func (outbound *Outbound) SupportsConnectUDP() bool {
+	return outbound != nil &&
+		outbound.Protocol == ProtocolHTTP &&
+		outbound.Hints.UDP&UDPHintUDP != 0
+}
+
+// ConnectIPUsesHTTP2 reports whether a connect-ip outbound uses HTTP/2 transport.
+// When built with -tags quicgo, HTTP/3 is preferred unless hint explicitly selects h2;
+// when built without -tags quicgo, HTTP/2 is the default unless hint exclusively requests h3.
+func (outbound *Outbound) ConnectIPUsesHTTP2() bool {
+	if outbound == nil || outbound.Protocol != ProtocolConnectIP {
+		return false
+	}
+	if masque.ConnectIPHTTP3Supported() {
+		return outbound.Hints.HTTP&HTTPHintHTTP2 != 0 && outbound.Hints.HTTP&HTTPHintHTTP3 == 0
+	}
+	return outbound.Hints.HTTP&HTTPHintHTTP3 == 0 || outbound.Hints.HTTP&HTTPHintHTTP2 != 0
 }
 
 // QUICWriteOptions builds quic.WriteOptions corresponding to outbound's QUIC hints and TTL settings.
@@ -283,9 +328,17 @@ var (
 	// DefaultOutbound is the fallback outbound named "default".
 	DefaultOutbound *Outbound
 
-	dnsMap       map[string]*dns.Upstream
-	outboundsMap map[string]*Outbound
+	dnsMap        map[string]*dns.Upstream
+	outboundsMap  map[string]*Outbound
+	outboundClose []func()
 )
+
+// RegisterOutboundCloser registers a cleanup callback invoked by CloseOutbounds.
+func RegisterOutboundCloser(fn func()) {
+	if fn != nil {
+		outboundClose = append(outboundClose, fn)
+	}
+}
 
 // CreateDNS initializes named upstream DNS instances that outbounds can reference by name.
 func CreateDNS(configs []DNSConfig) {
@@ -441,12 +494,15 @@ func (p *Profile) GetOutboundByIP(ip net.IP) *Outbound {
 	return DefaultOutbound
 }
 
-// CloseOutbounds shuts down any active tunnel outbounds.
+// CloseOutbounds shuts down any active tunnel or proxy outbounds.
 func CloseOutbounds() {
 	for _, ob := range outboundsMap {
 		if ob != nil && ob.Tunnel != nil {
 			_ = ob.Tunnel.Close()
 		}
+	}
+	for _, fn := range outboundClose {
+		fn()
 	}
 }
 
@@ -466,13 +522,18 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 	backend := packet.Current()
 	backendHints := backend.Hints()
 	tunnelHints := packet.TunnelHints()
+	connectIPHints := packet.ConnectIPHints()
 
 	var devices []string
 	for _, cfg := range outbounds {
-		isTunnel := cfg.Protocol == "6in4" || cfg.Protocol == "6to4"
+		isProto41Tunnel := cfg.Protocol == "6in4" || cfg.Protocol == "6to4"
+		isConnectIP := cfg.Protocol == "connect-ip"
+		isTunnel := isProto41Tunnel || isConnectIP
 		hintMap := backendHints
-		if isTunnel {
+		if isProto41Tunnel {
 			hintMap = tunnelHints
+		} else if isConnectIP {
+			hintMap = connectIPHints
 		}
 		var hints Hints
 		for h := range strings.SplitSeq(cfg.Hint, ",") {
@@ -533,10 +594,19 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 			outbound.Protocol = ProtocolRedirect
 		case "nat64":
 			outbound.Protocol = ProtocolNAT64
-		case "http", "https":
+		case "http", "https", "http2", "h2", "http3", "h3":
 			outbound.Protocol = ProtocolHTTP
-			if cfg.Protocol == "https" {
-				outbound.Protocol = ProtocolHTTPS
+			switch cfg.Protocol {
+			case "https":
+				if outbound.Hints.HTTP&(HTTPHintHTTPS|HTTPHintHTTP2|HTTPHintHTTP3) == 0 {
+					outbound.Hints.HTTP |= HTTPHintHTTPS
+				}
+			case "http2", "h2":
+				if outbound.Hints.HTTP&(HTTPHintHTTP2|HTTPHintHTTP3) == 0 {
+					outbound.Hints.HTTP |= HTTPHintHTTP2
+				}
+			case "http3", "h3":
+				outbound.Hints.HTTP |= HTTPHintHTTP3
 			}
 			if cfg.Username != "" || cfg.Password != "" {
 				outbound.Authorization = "Basic " + base64.StdEncoding.EncodeToString(
@@ -574,11 +644,73 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 			} else {
 				outbound.Tunnel = ep
 			}
+		case "connect-ip":
+			outbound.Protocol = ProtocolConnectIP
+			if cfg.Username != "" || cfg.Password != "" {
+				outbound.Authorization = "Basic " + base64.StdEncoding.EncodeToString(
+					fmt.Appendf(nil, "%s:%s", cfg.Username, cfg.Password),
+				)
+			}
+			useHTTP2 := outbound.ConnectIPUsesHTTP2()
+			if useHTTP2 && hints.TCP&TCPHintFake != 0 && outbound.Device == "" {
+				outbound.Device = backend.DefaultDevice()
+			}
+			reqIPv4 := hints.IP&IPHintIPv4 != 0
+			reqIPv6 := hints.IP&IPHintIPv6 != 0
+			if !reqIPv4 && !reqIPv6 {
+				has4 := cfg.Tunnel != nil && strings.TrimSpace(cfg.Tunnel.IP4Addr) != ""
+				has6 := cfg.Tunnel != nil && strings.TrimSpace(cfg.Tunnel.IP6Addr) != ""
+				switch {
+				case has4 && !has6:
+					reqIPv4 = true
+				case has6 && !has4:
+					reqIPv6 = true
+				default:
+					reqIPv4 = true
+					reqIPv6 = true
+				}
+			}
+			var timeout time.Duration
+			if cfg.Timeout > 0 {
+				timeout = time.Millisecond * time.Duration(cfg.Timeout)
+			}
+			ep, err := masque.NewConnectIP(masque.ConnectIPConfig{
+				Name:          cfg.Name,
+				Address:       cfg.Address,
+				Device:        outbound.Device,
+				MTU:           cfg.MTU,
+				Authorization: outbound.Authorization,
+				Insecure:      hints.TLS&TLSHintInsecure != 0,
+				HTTP2:         hints.HTTP&HTTPHintHTTP2 != 0,
+				HTTP3:         hints.HTTP&HTTPHintHTTP3 != 0,
+				IPv4:          reqIPv4,
+				IPv6:          reqIPv6,
+				KeepAlive:     hints.TCP&TCPHintKeepAlive != 0,
+				Timeout:       timeout,
+				QUICOptions:   outbound.QUICWriteOptions(),
+				QUICFragment:  hints.QUIC&QUICHintFrag != 0,
+				OuterTCP: masque.OuterTCPConfig{
+					Device:  outbound.Device,
+					MTU:     outbound.MTU,
+					TTL:     outbound.TTL,
+					MaxTTL:  outbound.MaxTTL,
+					Timeout: outbound.Timeout,
+					TCPHint: outbound.Hints.TCP,
+					TLSHint: outbound.Hints.TLS,
+				},
+				Settings: cfg.Tunnel,
+			})
+			if err != nil {
+				slog.Error("init connect-ip outbound failed", "outbound", cfg.Name, "err", err)
+			} else {
+				outbound.Tunnel = ep
+			}
 		}
 
 		outboundsMap[cfg.Name] = outbound
 
-		if !isTunnel && hints.TCP&TCPHintFake != 0 {
+		usesHostTCPFake := !isTunnel || outbound.ConnectIPUsesHTTP2()
+		if usesHostTCPFake && hints.TCP&TCPHintFake != 0 {
 			if outbound.Device == "" {
 				outbound.Device = backend.DefaultDevice()
 			}
@@ -587,9 +719,25 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 			}
 		}
 
-		if isTunnel {
+		if isProto41Tunnel {
 			if hints.IP&(IPHintIPv4|IPHintIPv6) == 0 {
 				outbound.Hints.IP |= IPHintIPv6
+			}
+			continue
+		}
+
+		if isConnectIP {
+			if hints.IP&(IPHintIPv4|IPHintIPv6) == 0 {
+				has4 := cfg.Tunnel != nil && strings.TrimSpace(cfg.Tunnel.IP4Addr) != ""
+				has6 := cfg.Tunnel != nil && strings.TrimSpace(cfg.Tunnel.IP6Addr) != ""
+				switch {
+				case has4 && !has6:
+					outbound.Hints.IP |= IPHintIPv4
+				case has6 && !has4:
+					outbound.Hints.IP |= IPHintIPv6
+				default:
+					outbound.Hints.IP |= IPHintIPv4 | IPHintIPv6
+				}
 			}
 			continue
 		}

@@ -9,7 +9,7 @@ import (
 	"github.com/macronut/phantomsocks/internal/netutil"
 )
 
-type desyncPacketConn struct {
+type rewritingPacketConn struct {
 	base     net.PacketConn
 	opts     WriteOptions
 	rewriter *InitialRewriter
@@ -28,7 +28,7 @@ func WrapPacketConn(pconn net.PacketConn, opts WriteOptions, fragment bool) net.
 	if fragment {
 		rewriter = &InitialRewriter{}
 	}
-	return &desyncPacketConn{
+	return &rewritingPacketConn{
 		base:     pconn,
 		opts:     opts,
 		rewriter: rewriter,
@@ -74,7 +74,7 @@ func WriteInitialDatagramsTo(pconn net.PacketConn, addr net.Addr, datagrams [][]
 	return writeDatagramSliceTo(pconn, addr, realDatagrams, opts.Reverse)
 }
 
-func (c *desyncPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+func (c *rewritingPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, addr, err := c.base.ReadFrom(b)
 	if err != nil || c.rewriter == nil || n == 0 || b[0]&0x80 == 0 {
 		return n, addr, err
@@ -89,7 +89,7 @@ func (c *desyncPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	return n, addr, nil
 }
 
-func (c *desyncPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+func (c *rewritingPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if len(p) == 0 || p[0]&0x80 == 0 {
 		return c.base.WriteTo(p, addr)
 	}
@@ -104,8 +104,8 @@ func (c *desyncPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return len(p), nil
 }
 
-func (c *desyncPacketConn) Close() error                       { return c.base.Close() }
-func (c *desyncPacketConn) LocalAddr() net.Addr                { return c.base.LocalAddr() }
-func (c *desyncPacketConn) SetDeadline(t time.Time) error      { return c.base.SetDeadline(t) }
-func (c *desyncPacketConn) SetReadDeadline(t time.Time) error  { return c.base.SetReadDeadline(t) }
-func (c *desyncPacketConn) SetWriteDeadline(t time.Time) error { return c.base.SetWriteDeadline(t) }
+func (c *rewritingPacketConn) Close() error                       { return c.base.Close() }
+func (c *rewritingPacketConn) LocalAddr() net.Addr                { return c.base.LocalAddr() }
+func (c *rewritingPacketConn) SetDeadline(t time.Time) error      { return c.base.SetDeadline(t) }
+func (c *rewritingPacketConn) SetReadDeadline(t time.Time) error  { return c.base.SetReadDeadline(t) }
+func (c *rewritingPacketConn) SetWriteDeadline(t time.Time) error { return c.base.SetWriteDeadline(t) }

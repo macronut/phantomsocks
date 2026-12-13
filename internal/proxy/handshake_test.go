@@ -374,8 +374,9 @@ func TestHTTPSProxyHandshakeCertVerification(t *testing.T) {
 
 	t.Run("default rejects untrusted cert and sends SNI", func(t *testing.T) {
 		outbound := &config.Outbound{
-			Protocol: config.ProtocolHTTPS,
+			Protocol: config.ProtocolHTTP,
 			Address:  "proxy.example.com:8443",
+			Hints:    config.Hints{HTTP: config.HTTPHintHTTPS},
 		}
 		sni, err := runHandshake(outbound)
 		var unknownAuth x509.UnknownAuthorityError
@@ -389,9 +390,9 @@ func TestHTTPSProxyHandshakeCertVerification(t *testing.T) {
 
 	t.Run("insecure hint accepts self-signed cert", func(t *testing.T) {
 		outbound := &config.Outbound{
-			Protocol: config.ProtocolHTTPS,
+			Protocol: config.ProtocolHTTP,
 			Address:  "proxy.example.com:8443",
-			Hints:    config.Hints{TLS: config.TLSHintInsecure},
+			Hints:    config.Hints{HTTP: config.HTTPHintHTTPS, TLS: config.TLSHintInsecure},
 		}
 		sni, err := runHandshake(outbound)
 		if err != nil {
