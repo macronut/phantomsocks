@@ -20,7 +20,7 @@ import (
 func TestProxyConnect(t *testing.T) {
 	// Keep routing local and restore package configuration after the test.
 	profile, outbound := config.DefaultProfile, config.DefaultOutbound
-	config.DefaultProfile = &config.Profile{DomainMap: make(map[string]*config.Outbound)}
+	config.DefaultProfile = new(config.Profile)
 	config.DefaultOutbound = nil
 	defer func() { config.DefaultProfile, config.DefaultOutbound = profile, outbound }()
 

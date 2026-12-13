@@ -127,7 +127,7 @@ func (p *Pending) OverLimit() bool {
 
 // Datagrams returns buffered datagrams sorted by packet number.
 func (p *Pending) Datagrams() [][]byte {
-	packets := append([]pendingPacket(nil), p.packets...)
+	packets := slices.Clone(p.packets)
 	slices.SortStableFunc(packets, func(a, b pendingPacket) int {
 		return cmp.Compare(a.pn, b.pn)
 	})
@@ -150,8 +150,12 @@ func (p *Pending) ClientHelloReady() bool {
 	return clientHelloComplete(stream)
 }
 
-// Accumulate buffers data and returns ordered datagrams once the ClientHello is complete.
+// Accumulate buffers Initial packets until the ClientHello is complete.
+// A non-Initial packet flushes the queue followed by a copy of the borrowed payload.
 func (p *Pending) Accumulate(data []byte, now time.Time) (datagrams [][]byte, waiting bool, err error) {
+	if !IsInitialDatagram(data) {
+		return append(p.Datagrams(), bytes.Clone(data)), false, nil
+	}
 	if _, err = p.Add(data, now); err != nil {
 		return nil, false, err
 	}

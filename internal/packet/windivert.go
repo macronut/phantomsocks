@@ -3,6 +3,8 @@
 package packet
 
 import (
+	"bytes"
+	"context"
 	"log/slog"
 	"net"
 	"sync"
@@ -12,6 +14,13 @@ import (
 	"github.com/google/gopacket/layers"
 	"github.com/macronut/godivert"
 )
+
+const winDivertTFOCookieTTL = 30 * time.Minute
+
+type winDivertTFOCookie struct {
+	cookie  []byte
+	expires time.Time
+}
 
 var winDivertHintMap = selectHints(
 	"none",
@@ -25,13 +34,38 @@ var winDivertHintMap = selectHints(
 )
 
 var (
-	connWait4        [65536]uint32
-	connWait6        [65536]uint32
-	connTFOInjected4 [65536]bool
-	connTFOInjected6 [65536]bool
+	tfoCookies       sync.Map // map[string]winDivertTFOCookie
+	winDivertStartMu sync.Once
 	winDivertLock    sync.Mutex
 	winDivert        *godivert.WinDivertHandle
 )
+
+func loadWinDivertTFOCookie(dstIP string) ([]byte, bool) {
+	v, ok := tfoCookies.Load(dstIP)
+	if !ok {
+		return nil, false
+	}
+	entry := v.(winDivertTFOCookie)
+	if len(entry.cookie) == 0 || time.Now().After(entry.expires) {
+		tfoCookies.Delete(dstIP)
+		return nil, false
+	}
+	return entry.cookie, true
+}
+
+func storeWinDivertTFOCookie(dstIP string, cookie []byte) {
+	if len(cookie) == 0 {
+		return
+	}
+	tfoCookies.Store(dstIP, winDivertTFOCookie{
+		cookie:  bytes.Clone(cookie),
+		expires: time.Now().Add(winDivertTFOCookieTTL),
+	})
+}
+
+func deleteWinDivertTFOCookie(dstIP string) {
+	tfoCookies.Delete(dstIP)
+}
 
 type winDivertBackend struct {
 	baseBackend
@@ -45,13 +79,71 @@ func (winDivertBackend) SupportsInjection() bool    { return true }
 func (winDivertBackend) SupportsTFOInjection() bool { return true }
 
 func (b winDivertBackend) StartMonitor(devices []string) bool {
-	for i := 0; i < 65536; i++ {
-		connInfo4[i] = make(chan *ConnectionInfo, 1)
-		connInfo6[i] = make(chan *ConnectionInfo, 1)
-	}
-
-	go b.monitorWinDivert(0)
+	winDivertStartMu.Do(func() {
+		go b.monitorWinDivert(0)
+	})
 	return true
+}
+
+func sendWinDivertRaw(raw []byte, count int) error {
+	var divertAddr godivert.WinDivertAddress
+	divertPacket := godivert.Packet{
+		Raw:       raw,
+		PacketLen: uint(len(raw)),
+		Addr:      &divertAddr,
+	}
+	divertPacket.ParseHeaders()
+
+	for range count {
+		if _, err := winDivert.Send(&divertPacket); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sendWinDivertTFORST(pkt parsedTCPSYN) {
+	ipLayer := pkt.buildClientConnInfo(0, 128, 64, nil, nil).IP
+	tcpLayer := &layers.TCP{
+		SrcPort:    layers.TCPPort(pkt.dstPort),
+		DstPort:    layers.TCPPort(pkt.srcPort),
+		Seq:        pkt.ack,
+		DataOffset: 5,
+		RST:        true,
+	}
+	opts := gopacket.SerializeOptions{
+		FixLengths:       true,
+		ComputeChecksums: true,
+	}
+	raw := serializePacketLayers(nil, ipLayer, tcpLayer, nil, 0, 0, opts)
+	if err := sendWinDivertRaw(raw, 1); err != nil {
+		slog.Debug("winDivert TFO RST send failed", "err", err)
+	}
+}
+
+func (b winDivertBackend) sendTFOSYN(connInfo *ConnectionInfo, payload, cookie []byte, count int) error {
+	tcpLayer := connInfo.TCP
+	if len(cookie) == 0 {
+		payload = nil
+	}
+	if len(payload) > 0 {
+		tcpLayer.Seq -= uint32(len(payload))
+	}
+	tcpLayer.ECE = false
+	tcpLayer.CWR = false
+
+	tcpOpts := make([]layers.TCPOption, len(connInfo.TCP.Options), len(connInfo.TCP.Options)+1)
+	copy(tcpOpts, connInfo.TCP.Options)
+	tcpOpts = append(tcpOpts, layers.TCPOption{
+		OptionType:   34,
+		OptionLength: uint8(len(cookie) + 2),
+		OptionData:   cookie,
+	})
+	tcpLayer.Options = tcpOpts
+
+	payload, opts := applyTCPHints(&tcpLayer, payload, TCPHintTFO)
+	raw := serializePacketLayers(nil, connInfo.IP, &tcpLayer, payload, TCPHintTFO, 0, opts)
+	return sendWinDivertRaw(raw, count)
 }
 
 func (b winDivertBackend) monitorWinDivert(layer uint8) {
@@ -67,6 +159,9 @@ func (b winDivertBackend) monitorWinDivert(layer uint8) {
 	}
 	defer winDivert.Close()
 
+	handshakes.addMonitor()
+	defer handshakes.removeMonitor()
+
 	for {
 		divertPacket, err := winDivert.Recv()
 		if err != nil {
@@ -74,310 +169,172 @@ func (b winDivertBackend) monitorWinDivert(layer uint8) {
 			continue
 		}
 
-		ipv6 := divertPacket.Raw[0]>>4 == 6
-		var packet gopacket.Packet
-		if ipv6 {
-			packet = gopacket.NewPacket(divertPacket.Raw, layers.LayerTypeIPv6, gopacket.Default)
-		} else {
-			packet = gopacket.NewPacket(divertPacket.Raw, layers.LayerTypeIPv4, gopacket.Default)
-		}
-
-		ip := packet.NetworkLayer()
-		tcp := packet.TransportLayer().(*layers.TCP)
-		synack := tcp.SYN && tcp.ACK
-
-		switch ip := ip.(type) {
-		case *layers.IPv4:
-			var (
-				srcPort layers.TCPPort
-				hint    uint32
-			)
-			if synack {
-				hint = connWait4[tcp.DstPort]
-				if hint == 0 {
-					winDivert.Send(divertPacket)
-					continue
-				}
-				srcPort = tcp.DstPort
-			} else {
-				srcPort = tcp.SrcPort
-				if pending := takePendingTFO(false, uint16(srcPort), ip.DstIP, uint16(tcp.DstPort)); pending != nil {
-					connInfo := &ConnectionInfo{IP: ip, TCP: *tcp}
-					count := 1
-					if pending.hint&TCPHintSYNX2 != 0 {
-						count = 2
-					}
-					_, hasCookie := tfoCookies.Load(ip.DstIP.String())
-					ip.TOS = 0
-					b.ModifyAndSendPacket(connInfo, pending.payload, TCPHintTFO, 0, count)
-					connWait4[srcPort] = pending.hint
-					connTFOInjected4[srcPort] = hasCookie && len(pending.payload) > 0
-					continue
-				}
-				addr := net.TCPAddr{IP: ip.DstIP, Port: int(tcp.DstPort)}
-				if result, ok := connSyn.Load(addr.String()); ok {
-					hint = result.(synInfo).Hint
-				}
-			}
-
-			if hint == 0 {
-				winDivert.Send(divertPacket)
-				continue
-			}
-
-			if synack {
-				srcIP := ip.DstIP
-				ip.DstIP = ip.SrcIP
-				ip.SrcIP = srcIP
-				ip.TTL = 128
-
-				tcp.DstPort = tcp.SrcPort
-				tcp.SrcPort = srcPort
-				ack := tcp.Seq + 1
-				tcp.Seq = tcp.Ack - 1
-				tcp.Ack = ack
-			}
-
-			ch := connInfo4[srcPort]
-			connInfo := &ConnectionInfo{IP: ip, TCP: *tcp}
-
-			if hint&(TCPHintTFO|TCPHintSYNX2) != 0 {
-				if synack {
-					if hint&TCPHintTFO != 0 {
-						for _, op := range tcp.Options {
-							if op.OptionType == 34 && len(op.OptionData) > 0 {
-								cookie := make([]byte, len(op.OptionData))
-								copy(cookie, op.OptionData)
-								tfoCookies.Store(ip.DstIP.String(), cookie)
-							}
-						}
-						connInfo.tfoInjected = connTFOInjected4[srcPort]
-					}
-					connWait4[srcPort] = 0
-					connTFOInjected4[srcPort] = false
-					winDivert.Send(divertPacket)
-				} else if hint&TCPHintSYNX2 != 0 {
-					winDivert.Send(divertPacket)
-					sendPacket(packet)
-				} else {
-					winDivert.Send(divertPacket)
-				}
-			} else {
-				winDivert.Send(divertPacket)
-			}
-
-			go func() {
-				select {
-				case ch <- connInfo:
-				case <-time.After(2 * time.Second):
-				}
-			}()
-		case *layers.IPv6:
-			var (
-				srcPort layers.TCPPort
-				hint    uint32
-			)
-			if synack {
-				hint = connWait6[tcp.DstPort]
-				if hint == 0 {
-					winDivert.Send(divertPacket)
-					continue
-				}
-				srcPort = tcp.DstPort
-			} else {
-				srcPort = tcp.SrcPort
-				if pending := takePendingTFO(true, uint16(srcPort), ip.DstIP, uint16(tcp.DstPort)); pending != nil {
-					connInfo := &ConnectionInfo{IP: ip, TCP: *tcp}
-					count := 1
-					if pending.hint&TCPHintSYNX2 != 0 {
-						count = 2
-					}
-					_, hasCookie := tfoCookies.Load(ip.DstIP.String())
-					ip.TrafficClass = 0
-					b.ModifyAndSendPacket(connInfo, pending.payload, TCPHintTFO, 0, count)
-					connWait6[srcPort] = pending.hint
-					connTFOInjected6[srcPort] = hasCookie && len(pending.payload) > 0
-					continue
-				}
-				addr := net.TCPAddr{IP: ip.DstIP, Port: int(tcp.DstPort)}
-				if result, ok := connSyn.Load(addr.String()); ok {
-					hint = result.(synInfo).Hint
-				}
-			}
-
-			if hint == 0 {
-				winDivert.Send(divertPacket)
-				continue
-			}
-
-			if synack {
-				srcIP := ip.DstIP
-				ip.DstIP = ip.SrcIP
-				ip.SrcIP = srcIP
-				ip.HopLimit = 64
-
-				tcp.DstPort = tcp.SrcPort
-				tcp.SrcPort = srcPort
-				ack := tcp.Seq + 1
-				tcp.Seq = tcp.Ack - 1
-				tcp.Ack = ack
-			}
-
-			ch := connInfo6[srcPort]
-			connInfo := &ConnectionInfo{IP: ip, TCP: *tcp}
-
-			if hint&(TCPHintTFO|TCPHintSYNX2) != 0 {
-				if synack {
-					if hint&TCPHintTFO != 0 {
-						for _, op := range tcp.Options {
-							if op.OptionType == 34 && len(op.OptionData) > 0 {
-								cookie := make([]byte, len(op.OptionData))
-								copy(cookie, op.OptionData)
-								tfoCookies.Store(ip.DstIP.String(), cookie)
-							}
-						}
-						connInfo.tfoInjected = connTFOInjected6[srcPort]
-					}
-					connWait6[srcPort] = 0
-					connTFOInjected6[srcPort] = false
-					winDivert.Send(divertPacket)
-				} else if hint&TCPHintSYNX2 != 0 {
-					winDivert.Send(divertPacket)
-					sendPacket(packet)
-				} else {
-					winDivert.Send(divertPacket)
-				}
-			} else {
-				winDivert.Send(divertPacket)
-			}
-
-			go func() {
-				select {
-				case ch <- connInfo:
-				case <-time.After(2 * time.Second):
-				}
-			}()
-		default:
+		// Zero-allocation fast path: skip unrelated system SYN/SYN-ACK traffic immediately.
+		pkt, ok := parseCapturedIPTCP(divertPacket.Raw)
+		if !ok {
 			winDivert.Send(divertPacket)
+			continue
 		}
+		w := handshakes.lookup(pkt.handshakeKey())
+		if w == nil {
+			winDivert.Send(divertPacket)
+			continue
+		}
+
+		if !pkt.synAck {
+			hint, doSYNX2, tfoPayload, isTFO := w.recordSYN(pkt.seq, pkt.window)
+			if isTFO {
+				var gopkt gopacket.Packet
+				if pkt.isIPv6 {
+					gopkt = gopacket.NewPacket(divertPacket.Raw, layers.LayerTypeIPv6, gopacket.Default)
+				} else {
+					gopkt = gopacket.NewPacket(divertPacket.Raw, layers.LayerTypeIPv4, gopacket.Default)
+				}
+				ipLayer := gopkt.NetworkLayer()
+				tcpLayer, ok := gopkt.TransportLayer().(*layers.TCP)
+				if !ok || ipLayer == nil {
+					winDivert.Send(divertPacket)
+					continue
+				}
+				switch ip := ipLayer.(type) {
+				case *layers.IPv4:
+					ip.TOS = 0
+				case *layers.IPv6:
+					ip.TrafficClass = 0
+				}
+
+				cookie, hasCookie := loadWinDivertTFOCookie(pkt.dstIP.String())
+				var sendPayload []byte
+				if hasCookie && len(tfoPayload) > 0 {
+					sendPayload = tfoPayload
+				}
+				w.recordTFOSent(uint32(len(sendPayload)))
+
+				count := 1
+				if hint&TCPHintSYNX2 != 0 {
+					count = 2
+				}
+				connInfo := &ConnectionInfo{IP: ipLayer, TCP: *tcpLayer}
+				if err := b.sendTFOSYN(connInfo, sendPayload, cookie, count); err != nil {
+					slog.Debug("winDivert TFO SYN send failed", "err", err)
+				}
+				continue
+			}
+
+			winDivert.Send(divertPacket)
+			if doSYNX2 {
+				winDivert.Send(divertPacket)
+			}
+			continue
+		}
+
+		cookie, hasCookie := parseTCPTFOCookie(pkt.tcpOpts)
+		hint, clientWin, accepted, rejected, abort := w.evaluateSYNACK(pkt.ack, hasCookie)
+
+		if hint&TCPHintTFO != 0 {
+			if hasCookie {
+				storeWinDivertTFOCookie(pkt.srcIP.String(), cookie)
+			} else if rejected {
+				deleteWinDivertTFOCookie(pkt.srcIP.String())
+			}
+		}
+
+		if rejected {
+			// Server rejected TFO payload (e.g. rotated/expired cookie).
+			// Update cookie state and reset the peer before aborting ConnectEx so the retry sees the fresh cookie.
+			sendWinDivertTFORST(pkt)
+			if abort != nil {
+				abort()
+			}
+			continue
+		}
+
+		winDivert.Send(divertPacket)
+
+		connInfo := pkt.buildClientConnInfo(clientWin, 128, 64, nil, nil)
+		connInfo.tfoInjected = accepted
+		w.deliver(connInfo)
 	}
 }
 
-func sendPacket(packet gopacket.Packet) error {
-	payload := packet.LinkLayer().LayerPayload()
-
-	var divertAddr godivert.WinDivertAddress
-	divertPacket := godivert.Packet{
-		Raw:       payload,
-		PacketLen: uint(len(payload)),
-		Addr:      &divertAddr,
-	}
-	divertPacket.ParseHeaders()
-
-	_, err := winDivert.Send(&divertPacket)
-	return err
-}
-
-func (winDivertBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []byte, hint uint32, ttl uint8, count int) error {
-	ipLayer := connInfo.IP
-
-	var tcpLayer *layers.TCP
+func (b winDivertBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []byte, hint uint32, ttl uint8, count int) error {
 	if hint&TCPHintTFO != 0 {
-		tcpLayer = &connInfo.TCP
-		var cookie []byte
-		switch ip := ipLayer.(type) {
+		var dstIP string
+		switch ip := connInfo.IP.(type) {
 		case *layers.IPv4:
-			if result, ok := tfoCookies.Load(ip.DstIP.String()); ok {
-				cookie = result.([]byte)
-			} else {
-				payload = nil
-			}
+			dstIP = ip.DstIP.String()
 		case *layers.IPv6:
-			result, ok := tfoCookies.Load(ip.DstIP.String())
-			slog.Debug("TFO cookies", "dst", ip.DstIP.String(), "cookies", result)
-			if ok {
-				cookie = result.([]byte)
-			} else {
-				payload = nil
-			}
+			dstIP = ip.DstIP.String()
 		}
-
-		if len(payload) > 0 {
-			tcpLayer.Seq -= uint32(len(payload))
-		}
-		tcpLayer.ECE = false
-		tcpLayer.CWR = false
-		tcpLayer.Options = append(connInfo.TCP.Options, layers.TCPOption{
-			OptionType:   34,
-			OptionLength: uint8(len(cookie) + 2),
-			OptionData:   cookie,
-		})
-	} else {
-		tcpLayer = buildModifiedTCP(connInfo, hint, false)
+		cookie, _ := loadWinDivertTFOCookie(dstIP)
+		return b.sendTFOSYN(connInfo, payload, cookie, count)
 	}
 
+	tcpLayer := buildModifiedTCP(connInfo, hint, len(connInfo.TCP.Options) > 0)
 	payload, options := applyTCPHints(tcpLayer, payload, hint)
-	raw := serializePacketLayers(nil, ipLayer, tcpLayer, payload, hint, ttl, options)
-
-	var divertAddr godivert.WinDivertAddress
-	divertPacket := godivert.Packet{
-		Raw:       raw,
-		PacketLen: uint(len(raw)),
-		Addr:      &divertAddr,
-	}
-	divertPacket.ParseHeaders()
-
-	for i := 0; i < count; i++ {
-		if _, err := winDivert.Send(&divertPacket); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	raw := serializePacketLayers(nil, connInfo.IP, tcpLayer, payload, hint, ttl, options)
+	return sendWinDivertRaw(raw, count)
 }
 
-func (winDivertBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, *ConnectionInfo, error) {
-	var (
-		conn net.Conn
-		err  error
-	)
-	if cfg.TCPHint&TCPHintTFO != 0 {
-		conn, err = dialWinDivertTFO(laddr, raddr, cfg, payload)
+func (winDivertBackend) dialForcedTFO(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, *ConnectionInfo, error) {
+	if !handshakes.hasActiveMonitors() {
+		return nil, nil, ErrFastOpenFailed
+	}
+
+	dstIP := raddr.IP.String()
+	// Cold cache: prime once with a cookie-request SYN before attempting payload injection.
+	if _, ok := loadWinDivertTFOCookie(dstIP); !ok {
+		conn, _, waiter, err := dialTrackedHandshakeWithWaiter(context.Background(), laddr, raddr, cfg, nil, nil, nil)
 		if err != nil {
 			return nil, nil, err
 		}
-	} else {
-		addr := raddr.String()
-		timeout := time.Millisecond * time.Duration(cfg.Timeout)
-		AddConn(addr, cfg.TCPHint)
+		conn.Close()
+		if waiter == nil {
+			return nil, nil, ErrFastOpenFailed
+		}
+		_, _, cookieReceived := waiter.tfoOutcome()
+		if !cookieReceived {
+			return nil, nil, ErrFastOpenFailed
+		}
+	}
 
-		conn, err = DialWithOption(
-			laddr, raddr,
-			int(cfg.MaxTTL), int(cfg.MTU),
-			false, cfg.TCPHint&TCPHintKeepAlive != 0,
-			timeout,
-		)
+	// Warm cache: inject payload into SYN; if the server rotated its cookie and rejected
+	// the payload, evaluateSYNACK aborts ConnectEx immediately and we retry once with the fresh cookie.
+	for attempt := range 2 {
+		ctx, cancel := context.WithCancel(context.Background())
+		conn, info, waiter, err := dialTrackedHandshakeWithWaiter(ctx, laddr, raddr, cfg, payload, nil, func(w *handshakeWaiter) {
+			w.setAbort(cancel)
+		})
+		cancel()
+
+		if err == nil && info != nil && info.TFOInjected() {
+			return conn, info, nil
+		}
+		if conn != nil {
+			conn.Close()
+		}
+
+		if waiter != nil {
+			_, rejected, cookieReceived := waiter.tfoOutcome()
+			if rejected {
+				if attempt == 0 && cookieReceived {
+					continue
+				}
+				return nil, nil, ErrFastOpenFailed
+			}
+		}
 		if err != nil {
-			DelConn(addr)
 			return nil, nil, err
 		}
-		defer DelConn(addr)
+		return nil, nil, ErrFastOpenFailed
 	}
 
-	local := conn.LocalAddr().(*net.TCPAddr)
-	if raddr.IP.To4() != nil {
-		select {
-		case connInfo := <-connInfo4[local.Port]:
-			return conn, connInfo, nil
-		case <-time.After(time.Second):
-		}
-	} else {
-		select {
-		case connInfo := <-connInfo6[local.Port]:
-			return conn, connInfo, nil
-		case <-time.After(time.Second):
-		}
-	}
+	return nil, nil, ErrFastOpenFailed
+}
 
-	return conn, nil, nil
+func (b winDivertBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, *ConnectionInfo, error) {
+	if cfg.TCPHint&TCPHintTFO != 0 && len(payload) > 0 {
+		return b.dialForcedTFO(laddr, raddr, cfg, payload)
+	}
+	return dialTrackedHandshake(laddr, raddr, cfg, nil, nil)
 }

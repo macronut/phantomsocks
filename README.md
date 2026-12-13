@@ -9,14 +9,47 @@ Usage of ./phantomsocks:
   -maxprocs int
     	MaxProcesses
   -install
-    	Install service (Windows)
+    	Install service
   -remove
-    	Remove service (Windows)
+    	Remove service
   -start
-    	Start service (Windows)
+    	Start service
   -stop
-    	Stop service (Windows)
+    	Stop service
 ```
+
+## System service
+
+Requires administrator / root privileges. Linux auto-detects the active service manager.
+
+| Platform / Manager | Service definition | Logs |
+| --- | --- | --- |
+| Windows (SCM) | Service `phantomsocks` | — |
+| Linux (systemd) | `/etc/systemd/system/phantomsocks.service` | `journalctl -u phantomsocks.service` |
+| Linux (procd) | `/etc/init.d/phantomsocks` | syslog (`logread`) |
+| Linux (OpenRC) | `/etc/init.d/phantomsocks` (requires `supervise-daemon`) | `/var/log/phantomsocks.log` |
+| Linux (runit) | `/etc/sv/phantomsocks/run` (linked into a persistent scan dir) | inherited from `runsvdir` |
+| macOS (launchd) | `/Library/LaunchDaemons/com.macronut.phantomsocks.plist` | `/var/log/phantomsocks.log` |
+
+```sh
+sudo /absolute/path/phantomsocks -install -c config.json -log info
+sudo /absolute/path/phantomsocks -start
+sudo /absolute/path/phantomsocks -stop
+sudo /absolute/path/phantomsocks -remove
+```
+
+- `-install` registers the service at boot without starting it, recording the executable path, working directory (executable directory on Windows, current directory on Linux/macOS), and runtime flags (`-c`, `-log`, `-maxprocs`, `-passive`). Run `-remove` before reinstalling with new options.
+- Unexpected exits restart after 5 s (Windows SCM and OpenRC cap at 5 restarts/hour; macOS restarts on non-zero exit).
+
+## Domain matching
+
+- Exact rules (`example.com`, max 255 bytes) match only that host; leading-dot rules (`.example.com`, max 64 bytes) match subdomains at any depth.
+- Exact matches take priority, followed by the longest matching suffix. Add both bare and leading-dot rules to cover a domain and its subdomains.
+
+## Crash reports
+
+Unhandled panics and fatal Go runtime errors append full goroutine stacks to `crash.log` in the working directory (`0600` on Unix), independent of `-log`. On startup, previous crash logs are capped at 5 MiB and rotated to `crash.log.1`–`crash.log.3` (clean starts without crashes overwrite in place).
+
 ## Configure
 ### config.json:
 ```
@@ -237,7 +270,7 @@ sudo apt-get install -y libpcap-dev
 go build -tags pcap -ldflags '-extldflags "-static"' ./cmd/phantomsocks
 ```
 ### raw socket version
-raw socket is Linux only
+Unix-like systems only (Linux, macOS, BSD, Solaris/illumos)
 ```
 go build -tags rawsocket ./cmd/phantomsocks
 ```

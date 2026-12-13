@@ -14,6 +14,16 @@ import (
 	"github.com/macronut/phantomsocks/internal/socks5"
 )
 
+func TestPendingFlushNonInitial(t *testing.T) {
+	p := Pending{packets: []pendingPacket{{pn: 2, data: []byte{2}}, {pn: 1, data: []byte{1}}}}
+	payload := []byte{3}
+	got, waiting, err := p.Accumulate(payload, time.Now())
+	payload[0] = 4
+	if err != nil || waiting || len(got) != 3 || !bytes.Equal(bytes.Join(got, nil), []byte{1, 2, 3}) {
+		t.Fatalf("flush = %v, waiting %v, err %v", got, waiting, err)
+	}
+}
+
 func TestQUICVarint(t *testing.T) {
 	for _, tt := range []struct {
 		value uint64

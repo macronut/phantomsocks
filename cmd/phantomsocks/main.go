@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -139,7 +140,7 @@ func pacServer(listenAddr, profile, proxyAddr string) {
 		panic(err)
 	}
 	pac := config.GetPAC(proxyAddr, profile)
-	response := []byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length:%d\r\n\r\n%s", len(pac), pac))
+	response := fmt.Appendf(nil, "HTTP/1.1 200 OK\r\nContent-Length:%d\r\n\r\n%s", len(pac), pac)
 	slog.Info("listening", "protocol", "pac", "addr", listenAddr)
 	for {
 		client, err := l.Accept()
@@ -162,6 +163,9 @@ func pacServer(listenAddr, profile, proxyAddr string) {
 }
 
 func startService() {
+	if err := enableCrashLog(); err != nil {
+		fmt.Fprintln(os.Stderr, "enable crash.log:", err)
+	}
 	configureLogging(logLevel)
 
 	conf, err := os.Open(configFile)
@@ -177,17 +181,7 @@ func startService() {
 		panic(err)
 	}
 
-	var proxyConfig struct {
-		VirtualAddrPrefix int    `json:"vaddrprefix,omitempty"`
-		SystemProxy       string `json:"proxy,omitempty"`
-		HostsFile         string `json:"hosts,omitempty"`
-
-		Clients   []string                `json:"clients,omitempty"`
-		Profiles  []string                `json:"profiles,omitempty"`
-		DNS       []config.DNSConfig      `json:"dns,omitempty"`
-		Inbounds  []config.InboundConfig  `json:"inbounds,omitempty"`
-		Outbounds []config.OutboundConfig `json:"outbounds,omitempty"`
-	}
+	var proxyConfig config.ServiceConfig
 
 	if err := json.Unmarshal(data, &proxyConfig); err != nil {
 		slog.Error("parse config failed", "file", configFile, "err", err)
@@ -203,18 +197,8 @@ func startService() {
 	devices := config.CreateOutbounds(proxyConfig.Outbounds)
 	defer config.CloseOutbounds()
 
-	for _, filename := range proxyConfig.Profiles {
-		if err := config.LoadProfile(filename); err != nil {
-			slog.Error("load profile failed", "file", filename, "err", err)
-			return
-		}
-	}
-
-	if proxyConfig.HostsFile != "" {
-		if err := config.LoadHosts(proxyConfig.HostsFile); err != nil {
-			slog.Error("load hosts failed", "file", proxyConfig.HostsFile, "err", err)
-			return
-		}
+	if err := proxyConfig.LoadRules(); err != nil {
+		return
 	}
 
 	if len(proxyConfig.Clients) > 0 {
@@ -281,13 +265,7 @@ func startService() {
 		}
 	}
 
-	if proxyConfig.SystemProxy != "" {
-		for _, dev := range devices {
-			if err := sysproxy.SetProxy(dev, proxyConfig.SystemProxy, true); err != nil {
-				slog.Error("set system proxy failed", "device", dev, "err", err)
-			}
-		}
-	}
+	sysproxy.SetProxyForDevices(devices, proxyConfig.SystemProxy, true)
 
 	if proxyConfig.VirtualAddrPrefix != 0 {
 		dns.VirtualAddrPrefix = byte(proxyConfig.VirtualAddrPrefix)
@@ -298,13 +276,7 @@ func startService() {
 	s := <-c
 	slog.Info("received signal, shutting down", "signal", s)
 
-	if proxyConfig.SystemProxy != "" {
-		for _, dev := range devices {
-			if err := sysproxy.SetProxy(dev, proxyConfig.SystemProxy, false); err != nil {
-				slog.Error("clear system proxy failed", "device", dev, "err", err)
-			}
-		}
-	}
+	sysproxy.SetProxyForDevices(devices, proxyConfig.SystemProxy, false)
 }
 
 func main() {
@@ -315,34 +287,33 @@ func main() {
 		flagServiceStop    bool
 	)
 
-	if len(os.Args) > 1 {
-		flag.StringVar(&configFile, "c", "config.json", "Config file")
-		flag.StringVar(&logLevel, "log", "error", "Log level (error, warn, info, debug, off)")
-		flag.IntVar(&maxProcs, "maxprocs", 0, "Max processes")
-		flag.BoolVar(&passiveMode, "passive", false, "Passive mode")
-		flag.BoolVar(&flagServiceInstall, "install", false, "Install service")
-		flag.BoolVar(&flagServiceRemove, "remove", false, "Remove service")
-		flag.BoolVar(&flagServiceStart, "start", false, "Start service")
-		flag.BoolVar(&flagServiceStop, "stop", false, "Stop service")
-		flag.Parse()
+	flag.StringVar(&configFile, "c", "config.json", "Config file")
+	flag.StringVar(&logLevel, "log", "error", "Log level (error, warn, info, debug, off)")
+	flag.IntVar(&maxProcs, "maxprocs", 0, "Max processes")
+	flag.BoolVar(&passiveMode, "passive", false, "Passive mode")
+	flag.BoolVar(&flagServiceInstall, "install", false, "Install service")
+	flag.BoolVar(&flagServiceRemove, "remove", false, "Remove service")
+	flag.BoolVar(&flagServiceStart, "start", false, "Start service")
+	flag.BoolVar(&flagServiceStop, "stop", false, "Stop service")
+	flag.Parse()
 
-		if flagServiceInstall {
-			sysproxy.InstallService()
-			return
-		}
-		if flagServiceRemove {
-			sysproxy.RemoveService()
-			return
-		}
-		if flagServiceStart {
-			sysproxy.StartService()
-			return
-		}
-		if flagServiceStop {
-			sysproxy.StopService()
-			return
-		}
-	} else if sysproxy.RunAsService(startService) {
+	if flagServiceInstall {
+		sysproxy.InstallService("-c", configFile, "-log", logLevel, "-maxprocs", strconv.Itoa(maxProcs), "-passive="+strconv.FormatBool(passiveMode))
+		return
+	}
+	if flagServiceRemove {
+		sysproxy.RemoveService()
+		return
+	}
+	if flagServiceStart {
+		sysproxy.StartService()
+		return
+	}
+	if flagServiceStop {
+		sysproxy.StopService()
+		return
+	}
+	if sysproxy.RunAsService(startService) {
 		return
 	}
 

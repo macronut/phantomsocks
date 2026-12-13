@@ -1,4 +1,4 @@
-//go:build tunnel && !pcap && !(linux && rawsocket) && !(windows && windivert)
+//go:build tunnel && !pcap && !((linux || darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && rawsocket) && !(windows && windivert)
 
 package tunnel
 

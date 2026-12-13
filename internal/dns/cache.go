@@ -2,9 +2,8 @@ package dns
 
 import (
 	"encoding/binary"
-	"maps"
 	"net"
-	"slices"
+	"strings"
 	"sync"
 )
 
@@ -58,6 +57,23 @@ func LoadCache(qname string) *Records {
 	return nil
 }
 
+// LoadParentCache finds the longest leading-dot suffix under a single read lock.
+func LoadParentCache(name string) *Records {
+	CacheMutex.RLock()
+	defer CacheMutex.RUnlock()
+	for len(name) > 0 {
+		i := strings.IndexByte(name, '.')
+		if i < 0 {
+			break
+		}
+		if rec := Cache[name[i:]]; rec != nil {
+			return rec
+		}
+		name = name[i+1:]
+	}
+	return nil
+}
+
 // StoreCache stores records for qname in Cache.
 func StoreCache(qname string, records *Records) {
 	CacheMutex.Lock()
@@ -98,7 +114,10 @@ func FlushCache(qname string) bool {
 // It returns the number of cache entries that had dynamic hints cleared.
 func FlushAllCache() int {
 	CacheMutex.RLock()
-	entries := slices.Collect(maps.Values(Cache))
+	entries := make([]*Records, 0, len(Cache))
+	for _, records := range Cache {
+		entries = append(entries, records)
+	}
 	CacheMutex.RUnlock()
 
 	RecordMutex.Lock()

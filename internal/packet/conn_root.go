@@ -3,10 +3,15 @@
 package packet
 
 import (
-	"sync"
+	"encoding/binary"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
+)
+
+const (
+	defaultTCPWindow    = 32767
+	staleTimestampDelta = 3600000
 )
 
 // ConnectionInfo captures the link, IP, and TCP header state of a tracked connection.
@@ -15,6 +20,7 @@ type ConnectionInfo struct {
 	IP          gopacket.NetworkLayer
 	TCP         layers.TCP
 	tfoInjected bool
+	sendLink    func([]byte) error
 }
 
 // TFOInjected reports whether the backend injected TFO payload data into the initial SYN packet.
@@ -37,39 +43,14 @@ func (info *ConnectionInfo) AddTCPSeq(delta uint32) {
 	info.TCP.Seq += delta
 }
 
-type synInfo struct {
-	Number uint32
-	Hint   uint32
-}
-
-var (
-	connSyn   sync.Map
-	connInfo4 [65536]chan *ConnectionInfo
-	connInfo6 [65536]chan *ConnectionInfo
-)
-
-// AddConn registers a pending outbound TCP SYN target with its hint bitmask.
-func AddConn(synAddr string, hint uint32) {
-	result, ok := connSyn.LoadOrStore(synAddr, synInfo{Number: 1, Hint: hint})
-	if ok {
-		info := result.(synInfo)
-		info.Number++
-		info.Hint = hint
-		connSyn.Store(synAddr, info)
-	}
-}
-
-// DelConn decrements or removes a pending outbound TCP SYN target registration.
-func DelConn(synAddr string) {
-	result, ok := connSyn.Load(synAddr)
-	if ok {
-		info := result.(synInfo)
-		if info.Number > 1 {
-			info.Number--
-			connSyn.Store(synAddr, info)
-		} else {
-			connSyn.Delete(synAddr)
-		}
+func makeStaleTimestampOption(tsVal, tsEcr uint32) layers.TCPOption {
+	var optData [8]byte
+	binary.BigEndian.PutUint32(optData[:4], tsVal-staleTimestampDelta)
+	binary.BigEndian.PutUint32(optData[4:], tsEcr)
+	return layers.TCPOption{
+		OptionType:   layers.TCPOptionKindTimestamps,
+		OptionLength: 8,
+		OptionData:   optData[:],
 	}
 }
 

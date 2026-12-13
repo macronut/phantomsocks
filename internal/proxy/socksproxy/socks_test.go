@@ -3,6 +3,7 @@ package socksproxy
 import (
 	"bytes"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -33,6 +34,50 @@ func fragmentedConn(data []byte) fragmentedTestConn {
 	return fragmentedTestConn{&testConn{Reader: bytes.NewReader(data)}}
 }
 
+func BenchmarkReadUoT(b *testing.B) {
+	frame := make([]byte, 1210)
+	frame[0], frame[1], frame[2] = 4, 176, 10
+	conn := &testConn{Reader: bytes.NewReader(frame)}
+	buf := make([]byte, len(frame))
+	for b.Loop() {
+		conn.Reset(frame)
+		if _, _, err := readUoTFrame(conn, buf); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestUDPMappedSessionKey(t *testing.T) {
+	v4 := netip.MustParseAddrPort("192.0.2.1:1234")
+	mapped := netip.MustParseAddrPort("[::ffff:192.0.2.1]:1234")
+	if makeUDPSessionKey(v4, "example.com", 443) != makeUDPSessionKey(mapped, "example.com", 443) {
+		t.Fatal("mapped address created a distinct session")
+	}
+}
+
+func TestUoTBufferReuse(t *testing.T) {
+	frame := []byte{0, 3, 10, 1, 192, 0, 2, 1, 1, 187, 'a', 'b', 'c'}
+	buf := make([]byte, len(frame))
+	for _, size := range []int{0, 2, len(frame) - 1} {
+		if _, _, err := readUoTFrame(fragmentedConn(frame), buf[:size]); err == nil {
+			t.Fatalf("accepted buffer size %d", size)
+		}
+	}
+	header, payload, err := readUoTFrame(fragmentedConn(frame), buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := bytes.Clone(header)
+	saved[1] = 99
+	out := fragmentedConn(nil)
+	if err := writeUoTFrame(out, saved, payload, buf); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.written.Bytes(), frame) || saved[1] != 99 {
+		t.Fatal("in-place framing changed payload or stored header")
+	}
+}
+
 func TestUoTFrames(t *testing.T) {
 	frame := []byte{0, 3, 10, 1, 192, 0, 2, 1, 1, 187, 'a', 'b', 'c'}
 	conn := fragmentedConn(frame)
@@ -44,7 +89,7 @@ func TestUoTFrames(t *testing.T) {
 		t.Fatalf("bad frame: %x %q", header, payload)
 	}
 	output := fragmentedConn(nil)
-	if err := writeUoTFrame(output, header, payload, nil); err != nil {
+	if err := writeUoTFrame(output, header, payload, make([]byte, len(frame))); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(output.written.Bytes(), frame) {

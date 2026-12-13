@@ -347,8 +347,7 @@ func (t *Stack) send(ctx context.Context) error {
 		view.Release()
 		pkt.DecRef()
 		if err != nil {
-			var delivery *DeliveryError
-			if errors.As(err, &delivery) {
+			if _, ok := errors.AsType[*DeliveryError](err); ok {
 				slog.Warn("tunnel packet delivery failed", "err", err)
 				continue
 			}

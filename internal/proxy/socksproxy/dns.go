@@ -1,16 +1,19 @@
 package socksproxy
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
+	"slices"
 
 	"github.com/macronut/phantomsocks/internal/dns"
 	"github.com/macronut/phantomsocks/internal/resolver"
 )
 
-func interceptDNSUDP(local *net.UDPConn, srcAddr *net.UDPAddr, header, request []byte) {
+func interceptDNSUDP(local *net.UDPConn, srcAddr netip.AddrPort, header, request []byte) {
 	if len(header) == 0 {
 		return
 	}
@@ -20,10 +23,8 @@ func interceptDNSUDP(local *net.UDPConn, srcAddr *net.UDPAddr, header, request [
 		return
 	}
 
-	packet := make([]byte, len(header)+len(response))
-	copy(packet, header)
-	copy(packet[len(header):], response)
-	if _, err := local.WriteToUDP(packet, srcAddr); err != nil {
+	packet := slices.Concat(header, response)
+	if _, err := local.WriteToUDPAddrPort(packet, srcAddr); err != nil {
 		slog.Error("Socks(DNS) write failed", "err", err)
 	}
 }
@@ -38,7 +39,7 @@ func processDNSRequest(request []byte) ([]byte, bool) {
 		return nil, false
 	}
 
-	dnsRequest := append([]byte(nil), request...)
+	dnsRequest := bytes.Clone(request)
 	_, response := resolver.NSRequest(dnsRequest, true)
 	if len(response) == 0 {
 		response = dns.BuildServfail(dnsRequest)

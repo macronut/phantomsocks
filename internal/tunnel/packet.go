@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -33,10 +34,7 @@ func cloneIPv6TCPHeader(pkt *stack.PacketBuffer, tcpHdr header.TCP) ([]byte, int
 	if len(ip) < header.IPv6MinimumSize {
 		return nil, 0
 	}
-	buf := make([]byte, len(ip)+len(tcpHdr))
-	copy(buf, ip)
-	copy(buf[len(ip):], tcpHdr)
-	return buf, len(ip)
+	return slices.Concat([]byte(ip), []byte(tcpHdr)), len(ip)
 }
 
 func encodeTimestampOption(tsVal, tsEcr uint32) []byte {

@@ -143,8 +143,7 @@ func openProtocol41Link(local, peer netip.Addr, device string) (PacketLink, erro
 		routes:      make(map[netip.Addr]pcapRouteCache),
 		notified:    make(chan struct{}, 1),
 	}
-	l.worker.Add(1)
-	go l.receiveLoop()
+	l.worker.Go(l.receiveLoop)
 	return l, nil
 }
 
@@ -164,7 +163,6 @@ func (l *pcapLink) closedError() error {
 }
 
 func (l *pcapLink) receiveLoop() {
-	defer l.worker.Done()
 	for {
 		select {
 		case <-l.done:

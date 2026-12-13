@@ -1,72 +1,16 @@
-//go:build windows && windivert
+//go:build windows && (pcap || windivert)
 
 package packet
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
-	"sync"
 	"syscall"
 
 	"golang.org/x/sys/windows"
 )
-
-type winDivertPendingTFO struct {
-	dstIP   net.IP
-	dstPort uint16
-	hint    uint32
-	payload []byte
-}
-
-var (
-	tfoCookies   sync.Map
-	tfoPendingMu sync.Mutex
-	tfoPending4  [65536]*winDivertPendingTFO
-	tfoPending6  [65536]*winDivertPendingTFO
-)
-
-func registerPendingTFO(ipv6 bool, srcPort uint16, entry *winDivertPendingTFO) {
-	tfoPendingMu.Lock()
-	if ipv6 {
-		tfoPending6[srcPort] = entry
-	} else {
-		tfoPending4[srcPort] = entry
-	}
-	tfoPendingMu.Unlock()
-}
-
-func takePendingTFO(ipv6 bool, srcPort uint16, dstIP net.IP, dstPort uint16) *winDivertPendingTFO {
-	tfoPendingMu.Lock()
-	defer tfoPendingMu.Unlock()
-
-	var slot **winDivertPendingTFO
-	if ipv6 {
-		slot = &tfoPending6[srcPort]
-	} else {
-		slot = &tfoPending4[srcPort]
-	}
-	entry := *slot
-	if entry == nil || entry.dstPort != dstPort || !entry.dstIP.Equal(dstIP) {
-		return nil
-	}
-	*slot = nil
-	return entry
-}
-
-func clearPendingTFO(ipv6 bool, srcPort uint16, entry *winDivertPendingTFO) {
-	tfoPendingMu.Lock()
-	if ipv6 {
-		if tfoPending6[srcPort] == entry {
-			tfoPending6[srcPort] = nil
-		}
-	} else {
-		if tfoPending4[srcPort] == entry {
-			tfoPending4[srcPort] = nil
-		}
-	}
-	tfoPendingMu.Unlock()
-}
 
 func encodeWindowsSockaddr(addr *net.TCPAddr, ipv6 bool) (windows.Sockaddr, error) {
 	if !ipv6 {
@@ -116,11 +60,16 @@ func wrapWindowsDialError(laddr, raddr *net.TCPAddr, op string, err error) error
 	}
 }
 
-// dialWinDivertTFO opens a Windows TCP connection for WinDivert TFO injection:
-// it binds to an OS-chosen ephemeral port first, reads the assigned srcPort via getsockname,
-// registers the TFO payload keyed by (srcPort, dstIP, dstPort) before calling ConnectEx,
-// and hands the connected socket to Go's netpoller via net.FileConn.
-func dialWinDivertTFO(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, error) {
+func cancelWindowsConnectEx(h windows.Handle, ov *windows.Overlapped) {
+	_ = windows.CancelIoEx(h, ov)
+	var done uint32
+	_ = windows.GetOverlappedResult(h, ov, &done, true)
+}
+
+// dialTCPPreBind opens a Windows TCP connection via WSASocket + Bind + Getsockname + ConnectEx,
+// invoking onBound(localPort) before ConnectEx transmits the initial SYN packet.
+// Cancelling ctx aborts a pending ConnectEx immediately via CancelIoEx.
+func dialTCPPreBind(ctx context.Context, laddr, raddr *net.TCPAddr, cfg DialConfig, onBound func(localPort uint16)) (net.Conn, error) {
 	if raddr == nil || raddr.IP == nil {
 		return nil, fmt.Errorf("nil remote TCP address")
 	}
@@ -158,6 +107,13 @@ func dialWinDivertTFO(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte)
 	}()
 
 	_ = windows.SetsockoptInt(h, windows.IPPROTO_TCP, windows.TCP_NODELAY, 1)
+	if cfg.MaxTTL > 0 {
+		if ipv6 {
+			_ = windows.SetsockoptInt(h, windows.IPPROTO_IPV6, windows.IPV6_UNICAST_HOPS, int(cfg.MaxTTL))
+		} else {
+			_ = windows.SetsockoptInt(h, windows.IPPROTO_IP, windows.IP_TTL, int(cfg.MaxTTL))
+		}
+	}
 	if cfg.TCPHint&TCPHintKeepAlive != 0 {
 		_ = windows.SetsockoptInt(h, windows.SOL_SOCKET, windows.SO_KEEPALIVE, 1)
 	}
@@ -180,20 +136,39 @@ func dialWinDivertTFO(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte)
 		return nil, fmt.Errorf("unexpected bound sockaddr type %T", boundSA)
 	}
 
-	entry := &winDivertPendingTFO{
-		dstIP:   raddr.IP,
-		dstPort: uint16(raddr.Port),
-		hint:    cfg.TCPHint,
-		payload: payload,
+	if onBound != nil {
+		onBound(srcPort)
 	}
-	registerPendingTFO(ipv6, srcPort, entry)
-	defer clearPendingTFO(ipv6, srcPort, entry)
 
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return nil, wrapWindowsDialError(laddr, raddr, "CreateEvent", err)
 	}
 	defer windows.CloseHandle(ev)
+
+	var abortEv windows.Handle
+	if ctx != nil && ctx.Done() != nil {
+		abortEv, err = windows.CreateEvent(nil, 1, 0, nil)
+		if err != nil {
+			return nil, wrapWindowsDialError(laddr, raddr, "CreateEvent", err)
+		}
+
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		defer func() {
+			close(stopCh)
+			<-doneCh
+			_ = windows.CloseHandle(abortEv)
+		}()
+		go func() {
+			defer close(doneCh)
+			select {
+			case <-ctx.Done():
+				_ = windows.SetEvent(abortEv)
+			case <-stopCh:
+			}
+		}()
+	}
 
 	ov := &windows.Overlapped{HEvent: ev}
 	var sent uint32
@@ -203,17 +178,31 @@ func dialWinDivertTFO(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte)
 		if cfg.Timeout > 0 {
 			waitMs = uint32(cfg.Timeout)
 		}
-		waitRes, waitErr := windows.WaitForSingleObject(ev, waitMs)
+		var (
+			waitRes uint32
+			waitErr error
+		)
+		if abortEv != 0 {
+			waitRes, waitErr = windows.WaitForMultipleObjects([]windows.Handle{ev, abortEv}, false, waitMs)
+		} else {
+			waitRes, waitErr = windows.WaitForSingleObject(ev, waitMs)
+		}
 		if waitErr != nil {
-			_ = windows.CancelIoEx(h, ov)
-			var done uint32
-			_ = windows.GetOverlappedResult(h, ov, &done, true)
-			return nil, wrapWindowsDialError(laddr, raddr, "WaitForSingleObject", waitErr)
+			cancelWindowsConnectEx(h, ov)
+			return nil, wrapWindowsDialError(laddr, raddr, "WaitForMultipleObjects", waitErr)
+		}
+		if abortEv != 0 && waitRes == uint32(windows.WAIT_OBJECT_0)+1 {
+			cancelWindowsConnectEx(h, ov)
+			return nil, &net.OpError{
+				Op:     "dial",
+				Net:    "tcp",
+				Source: laddr,
+				Addr:   raddr,
+				Err:    ctx.Err(),
+			}
 		}
 		if waitRes == uint32(windows.WAIT_TIMEOUT) {
-			_ = windows.CancelIoEx(h, ov)
-			var done uint32
-			_ = windows.GetOverlappedResult(h, ov, &done, true)
+			cancelWindowsConnectEx(h, ov)
 			return nil, &net.OpError{
 				Op:     "dial",
 				Net:    "tcp",
@@ -223,9 +212,7 @@ func dialWinDivertTFO(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte)
 			}
 		}
 		if waitRes != windows.WAIT_OBJECT_0 {
-			_ = windows.CancelIoEx(h, ov)
-			var done uint32
-			_ = windows.GetOverlappedResult(h, ov, &done, true)
+			cancelWindowsConnectEx(h, ov)
 			return nil, fmt.Errorf("unexpected ConnectEx wait result %d", waitRes)
 		}
 		var done uint32
@@ -240,9 +227,9 @@ func dialWinDivertTFO(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte)
 		return nil, wrapWindowsDialError(laddr, raddr, "setsockopt", err)
 	}
 
-	f := os.NewFile(uintptr(h), "tcp-tfo")
+	f := os.NewFile(uintptr(h), "tcp-prebind")
 	if f == nil {
-		return nil, fmt.Errorf("failed to wrap TFO socket handle %v", h)
+		return nil, fmt.Errorf("failed to wrap socket handle %v", h)
 	}
 	closeSocket = false
 	conn, err := net.FileConn(f)
