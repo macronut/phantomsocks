@@ -2,7 +2,9 @@ package dns
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +15,12 @@ import (
 	"testing/synctest"
 	"time"
 )
+
+func testCertPool(cert *x509.Certificate) *x509.CertPool {
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return pool
+}
 
 type countingListener struct {
 	net.Listener
@@ -105,6 +113,7 @@ func TestDoTKeepAliveReuseAndReconnect(t *testing.T) {
 	// Borrow a generated self-signed certificate from httptest.
 	certSrv := httptest.NewTLSServer(http.NotFoundHandler())
 	tlsConf := certSrv.TLS.Clone()
+	roots := testCertPool(certSrv.Certificate())
 	certSrv.Close()
 
 	addr, accepts, closeServerConns := startTestDoTServer(t, tlsConf, 0)
@@ -119,10 +128,11 @@ func TestDoTKeepAliveReuseAndReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	upKeepAlive.tlsConf.RootCAs = roots
 	defer upKeepAlive.Close()
 
 	for i := range 3 {
-		resp, err := upKeepAlive.Lookup(req, nil, nil)
+		resp, err := upKeepAlive.Lookup(req, nil)
 		if err != nil {
 			t.Fatalf("keep-alive query %d failed: %v", i, err)
 		}
@@ -136,7 +146,7 @@ func TestDoTKeepAliveReuseAndReconnect(t *testing.T) {
 
 	// Simulate server closing the idle connection; client should transparently redial.
 	closeServerConns()
-	resp, err := upKeepAlive.Lookup(req, nil, nil)
+	resp, err := upKeepAlive.Lookup(req, nil)
 	if err != nil {
 		t.Fatalf("reconnect query failed: %v", err)
 	}
@@ -155,11 +165,12 @@ func TestDoTKeepAliveReuseAndReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	upNoKA.tlsConf.RootCAs = roots
 	defer upNoKA.Close()
 
 	before := accepts.Load()
 	for i := range 2 {
-		if _, err := upNoKA.Lookup(req, nil, nil); err != nil {
+		if _, err := upNoKA.Lookup(req, nil); err != nil {
 			t.Fatalf("non-keep-alive query %d failed: %v", i, err)
 		}
 	}
@@ -183,6 +194,7 @@ func TestDoHKeepAliveReuse(t *testing.T) {
 	srv.EnableHTTP2 = true
 	srv.StartTLS()
 	defer srv.Close()
+	roots := testCertPool(srv.Certificate())
 
 	req := PackRequest("example.com", 1, 0x3333, "", 0)
 
@@ -195,10 +207,11 @@ func TestDoHKeepAliveReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	upKeepAlive.tlsConf.RootCAs = roots
 	defer upKeepAlive.Close()
 
 	for i := range 3 {
-		resp, err := upKeepAlive.Lookup(req, nil, nil)
+		resp, err := upKeepAlive.Lookup(req, nil)
 		if err != nil {
 			t.Fatalf("DoH keepalive query %d failed: %v", i, err)
 		}
@@ -218,16 +231,147 @@ func TestDoHKeepAliveReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	upNoKA.tlsConf.RootCAs = roots
 	defer upNoKA.Close()
 
 	before := cntLn.accepts.Load()
 	for i := range 2 {
-		if _, err := upNoKA.Lookup(req, nil, nil); err != nil {
+		if _, err := upNoKA.Lookup(req, nil); err != nil {
 			t.Fatalf("DoH non-keepalive query %d failed: %v", i, err)
 		}
 	}
 	if got := cntLn.accepts.Load() - before; got != 2 {
 		t.Fatalf("expected 2 new DoH connections without keepalive, got %d", got)
+	}
+
+	// Without -tags quicgo, h3 preference must transparently fall back to HTTP/2 over TCP.
+	if !doh3Supported {
+		upH3Fallback, err := NewUpstreamWithParams(UpstreamParams{
+			Name:    "doh-h3-fallback",
+			Address: srv.URL + "/dns-query",
+			Hint:    "h3",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		upH3Fallback.tlsConf.RootCAs = roots
+		defer upH3Fallback.Close()
+
+		resp, err := upH3Fallback.Lookup(req, &Dialers{
+			PreferHTTP3: func(address, serverName string) bool { return true },
+		})
+		if err != nil {
+			t.Fatalf("DoH h3 fallback to H2 failed: %v", err)
+		}
+		if len(resp) != len(req) || binary.BigEndian.Uint16(resp[:2]) != 0x3333 {
+			t.Fatalf("unexpected DoH fallback response: %x", resp)
+		}
+	}
+}
+
+func TestDoTAndDoHCertVerification(t *testing.T) {
+	dohSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Write(BuildServfail(body))
+	}))
+	defer dohSrv.Close()
+
+	roots := testCertPool(dohSrv.Certificate())
+	dotAddr, _, _ := startTestDoTServer(t, dohSrv.TLS.Clone(), 0)
+	req := PackRequest("example.com", 1, 0x4444, "", 0)
+
+	// Default DoT and DoH must reject untrusted self-signed certificates.
+	for _, tc := range []struct {
+		name   string
+		params UpstreamParams
+	}{
+		{"dot-default", UpstreamParams{Address: "tls://" + dotAddr}},
+		{"dot-keepalive-default", UpstreamParams{Address: "tls://" + dotAddr, Hint: "keep-alive"}},
+		{"doh-default", UpstreamParams{Address: dohSrv.URL + "/dns-query"}},
+		{"doh-keepalive-default", UpstreamParams{Address: dohSrv.URL + "/dns-query", Hint: "keep-alive"}},
+	} {
+		t.Run(tc.name+"-rejects-untrusted", func(t *testing.T) {
+			up, err := NewUpstreamWithParams(tc.params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer up.Close()
+
+			_, err = up.Lookup(req, nil)
+			var unknownAuth x509.UnknownAuthorityError
+			if !errors.As(err, &unknownAuth) {
+				t.Fatalf("expected x509.UnknownAuthorityError, got %v", err)
+			}
+		})
+	}
+
+	// Explicit insecure hint skips certificate verification.
+	for _, tc := range []struct {
+		name   string
+		params UpstreamParams
+	}{
+		{"dot-insecure", UpstreamParams{Address: "tls://" + dotAddr, Hint: "insecure", Domain: "wrong.example"}},
+		{"dot-keepalive-insecure", UpstreamParams{Address: "tls://" + dotAddr, Hint: "keep-alive,insecure", Domain: "wrong.example"}},
+		{"doh-insecure", UpstreamParams{Address: dohSrv.URL + "/dns-query", Hint: "insecure", Domain: "wrong.example"}},
+		{"doh-keepalive-insecure", UpstreamParams{Address: dohSrv.URL + "/dns-query", Hint: "keep-alive,insecure", Domain: "wrong.example"}},
+	} {
+		t.Run(tc.name+"-accepts", func(t *testing.T) {
+			up, err := NewUpstreamWithParams(tc.params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer up.Close()
+
+			resp, err := up.Lookup(req, nil)
+			if err != nil {
+				t.Fatalf("expected insecure query to succeed, got %v", err)
+			}
+			if len(resp) != len(req) || binary.BigEndian.Uint16(resp[:2]) != 0x4444 {
+				t.Fatalf("unexpected DNS response: %x", resp)
+			}
+		})
+	}
+
+	// Trusted CA verifies Domain/ServerName against certificate SANs.
+	for _, tc := range []struct {
+		name    string
+		address string
+		domain  string
+		wantErr bool
+	}{
+		{"dot-matching-domain", "tls://" + dotAddr, "example.com", false},
+		{"dot-mismatched-domain", "tls://" + dotAddr, "wrong.example", true},
+		{"doh-matching-domain", dohSrv.URL + "/dns-query", "example.com", false},
+		{"doh-mismatched-domain", dohSrv.URL + "/dns-query", "wrong.example", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up, err := NewUpstreamWithParams(UpstreamParams{
+				Address: tc.address,
+				Domain:  tc.domain,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			up.tlsConf.RootCAs = roots
+			defer up.Close()
+
+			_, err = up.Lookup(req, nil)
+			if tc.wantErr {
+				var hostErr x509.HostnameError
+				if !errors.As(err, &hostErr) {
+					t.Fatalf("expected x509.HostnameError, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected verified query to succeed, got %v", err)
+			}
+		})
 	}
 }
 

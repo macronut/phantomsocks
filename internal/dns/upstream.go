@@ -2,6 +2,7 @@ package dns
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
@@ -14,6 +15,20 @@ import (
 	"sync"
 	"time"
 )
+
+type streamDialerContextKey struct{}
+
+func withStreamDialer(ctx context.Context, fn StreamDialFunc) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, streamDialerContextKey{}, fn)
+}
+
+func streamDialerFromContext(ctx context.Context) StreamDialFunc {
+	fn, _ := ctx.Value(streamDialerContextKey{}).(StreamDialFunc)
+	return fn
+}
 
 // ErrUnknownProtocol is returned when an upstream uses an unsupported DNS URL scheme.
 var ErrUnknownProtocol = errors.New("unknown dns protocol")
@@ -54,9 +69,16 @@ type Upstream struct {
 	URL        *url.URL
 	Options    ServerOptions
 	httpClient *http.Client
+	tlsConf    *tls.Config
 
 	tlsMu   sync.Mutex
 	tlsPool []pooledTLSConn
+
+	quicMu     sync.Mutex
+	quicDialMu sync.Mutex
+	quicConn   doqConn
+
+	h3 doh3Client
 }
 
 // NewUpstream parses rawAddress (prepending fallbackScheme when rawAddress omits a scheme)
@@ -116,23 +138,27 @@ func NewUpstreamWithParams(params UpstreamParams) (*Upstream, error) {
 		Options: opts,
 	}
 
+	if u.Scheme == "tls" || u.Scheme == "https" || u.Scheme == "quic" {
+		upstream.tlsConf = upstream.buildTLSConfig()
+	}
+
 	if u.Scheme == "https" && u.Host != "" {
-		serverName := opts.Domain
-		if serverName == "" {
-			serverName = u.Hostname()
+		baseDialer := &net.Dialer{
+			Timeout:   dnsDialTimeout,
+			KeepAlive: dnsKeepAliveProbe,
 		}
+		serverName := upstream.tlsConf.ServerName
 		transport := &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: true,
-				ServerName:         serverName,
-			},
+			TLSClientConfig:   upstream.tlsConf,
 			ForceAttemptHTTP2: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if fn := streamDialerFromContext(ctx); fn != nil {
+					return fn(ctx, addr, serverName)
+				}
+				return baseDialer.DialContext(ctx, network, addr)
+			},
 		}
 		if opts.Hints&HintKeepAlive != 0 {
-			transport.DialContext = (&net.Dialer{
-				Timeout:   dnsDialTimeout,
-				KeepAlive: dnsKeepAliveProbe,
-			}).DialContext
 			transport.MaxIdleConns = dohMaxIdleConns
 			transport.MaxIdleConnsPerHost = dohMaxIdleConns
 			transport.IdleConnTimeout = dohIdleTimeout
@@ -146,6 +172,28 @@ func NewUpstreamWithParams(params UpstreamParams) (*Upstream, error) {
 	}
 
 	return upstream, nil
+}
+
+func (u *Upstream) buildTLSConfig() *tls.Config {
+	serverName := u.Options.Domain
+	if serverName == "" && u.URL != nil {
+		serverName = u.URL.Hostname()
+	}
+	conf := &tls.Config{
+		ServerName:         serverName,
+		InsecureSkipVerify: u.Options.Hints&HintInsecure != 0,
+	}
+	if u.URL != nil && u.URL.Scheme == "quic" {
+		conf.NextProtos = []string{doqALPN}
+	}
+	return conf
+}
+
+func (u *Upstream) tlsConfig() *tls.Config {
+	if u.tlsConf != nil {
+		return u.tlsConf
+	}
+	return u.buildTLSConfig()
 }
 
 // String returns a redacted display address (or name when URL/address is empty) safe for logging.
@@ -180,39 +228,70 @@ func (u *Upstream) Close() {
 	for _, entry := range pool {
 		entry.conn.Close()
 	}
+	u.quicMu.Lock()
+	qconn := u.quicConn
+	u.quicConn = nil
+	u.quicMu.Unlock()
+	if qconn != nil {
+		_ = qconn.close()
+	}
+	u.h3.close()
 }
 
 // Lookup sends request to u using its configured transport protocol and options.
-func (u *Upstream) Lookup(request []byte, tcpDial TCPDialFunc, tfoDial TFODialFunc) ([]byte, error) {
+func (u *Upstream) Lookup(request []byte, dialers *Dialers) ([]byte, error) {
 	switch u.URL.Scheme {
 	case "udp":
-		return lookupUDP(request, u.URL.Host, u.Options.Hints&HintDelay != 0, u.Options.DelayDur)
+		return lookupUDP(request, u.URL.Host, u.Options.Hints&HintDelay != 0, u.Options.DelayDur, dialers.udpDialer())
 	case "tcp":
-		return LookupTCP(request, u.URL.Host, tcpDial)
+		return LookupTCP(request, u.URL.Host, dialers.tcpDialer())
 	case "tls":
 		if u.Options.Hints&HintKeepAlive != 0 {
-			return u.lookupTLSKeepAlive(request)
+			return u.lookupTLSKeepAlive(request, dialers)
 		}
-		return LookupTLS(request, u.URL.Host)
+		return u.lookupTLSOnce(request, dialers)
 	case "https":
-		return u.lookupHTTPS(request)
+		return u.lookupHTTPS(request, dialers)
+	case "quic":
+		return u.lookupQUIC(request, dialers.packetConnFunc())
 	case "tfo":
-		return LookupTFO(request, u.URL.Host, tfoDial)
+		return LookupTFO(request, u.URL.Host, dialers.tfoDialer())
 	default:
 		return nil, fmt.Errorf("%w: %s", ErrUnknownProtocol, u.URL.Scheme)
 	}
 }
 
-func (u *Upstream) dialTLS() (net.Conn, error) {
-	conf := &tls.Config{
-		InsecureSkipVerify: true,
-		ServerName:         u.Options.Domain,
+func (u *Upstream) dialTLS(dialers *Dialers) (net.Conn, error) {
+	addr := withDefaultPort(u.URL.Host, "853")
+	tlsConf := u.tlsConfig()
+	if fn := dialers.streamDialer(); fn != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), dnsDialTimeout)
+		defer cancel()
+		rawConn, err := fn(ctx, addr, tlsConf.ServerName)
+		if err != nil {
+			return nil, err
+		}
+		tlsConn := tls.Client(rawConn, tlsConf.Clone())
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			rawConn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
 	}
 	dialer := &net.Dialer{
 		Timeout:   dnsDialTimeout,
 		KeepAlive: dnsKeepAliveProbe,
 	}
-	return tls.DialWithDialer(dialer, "tcp", u.URL.Host, conf)
+	return tls.DialWithDialer(dialer, "tcp", addr, tlsConf)
+}
+
+func (u *Upstream) lookupTLSOnce(request []byte, dialers *Dialers) ([]byte, error) {
+	conn, err := u.dialTLS(dialers)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return exchangeFramedDNS(conn, request)
 }
 
 func (u *Upstream) getPooledTLSConn() net.Conn {
@@ -271,7 +350,7 @@ func exchangeFramedDNS(conn net.Conn, request []byte) ([]byte, error) {
 	return response, nil
 }
 
-func (u *Upstream) lookupTLSKeepAlive(request []byte) ([]byte, error) {
+func (u *Upstream) lookupTLSKeepAlive(request []byte, dialers *Dialers) ([]byte, error) {
 	if conn := u.getPooledTLSConn(); conn != nil {
 		response, err := exchangeFramedDNS(conn, request)
 		if err == nil {
@@ -281,7 +360,7 @@ func (u *Upstream) lookupTLSKeepAlive(request []byte) ([]byte, error) {
 		conn.Close()
 	}
 
-	conn, err := u.dialTLS()
+	conn, err := u.dialTLS(dialers)
 	if err != nil {
 		return nil, err
 	}
@@ -294,19 +373,49 @@ func (u *Upstream) lookupTLSKeepAlive(request []byte) ([]byte, error) {
 	return response, nil
 }
 
-func (u *Upstream) lookupHTTPS(request []byte) ([]byte, error) {
-	if u.httpClient == nil {
-		return LookupHTTPS(request, u.URL, u.Options.Domain)
-	}
+func (u *Upstream) dohAddress() string {
+	return withDefaultPort(u.URL.Host, "443")
+}
 
-	endpoint := fmt.Sprintf("https://%s%s", u.URL.Host, u.URL.Path)
+func (u *Upstream) shouldUseHTTP3(dialers *Dialers) bool {
+	if !doh3Supported {
+		return false
+	}
+	if u.Options.Hints&HintHTTP3 != 0 {
+		return true
+	}
+	if dialers != nil && dialers.PreferHTTP3 != nil {
+		return dialers.PreferHTTP3(u.dohAddress(), u.tlsConfig().ServerName)
+	}
+	return false
+}
+
+func newDoHRequest(u *url.URL, request []byte) (*http.Request, error) {
+	endpoint := fmt.Sprintf("https://%s%s", u.Host, u.Path)
 	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(request))
 	if err != nil {
 		return nil, err
 	}
-
 	req.Header.Add("Accept", "application/dns-message")
 	req.Header.Add("Content-Type", "application/dns-message")
+	return req, nil
+}
+
+func (u *Upstream) lookupHTTPS(request []byte, dialers *Dialers) ([]byte, error) {
+	if u.shouldUseHTTP3(dialers) {
+		return u.lookupHTTPS3(request, dialers)
+	}
+	if u.httpClient == nil {
+		return lookupHTTPS(request, u.URL, u.tlsConfig())
+	}
+
+	req, err := newDoHRequest(u.URL, request)
+	if err != nil {
+		return nil, err
+	}
+	if fn := dialers.streamDialer(); fn != nil {
+		req = req.WithContext(withStreamDialer(req.Context(), fn))
+	}
 
 	resp, err := u.httpClient.Do(req)
 	if err != nil {

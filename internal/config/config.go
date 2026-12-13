@@ -141,11 +141,12 @@ const (
 
 // TLS handshake and record-layer hint bitmasks.
 const (
-	TLSHintNone    = packet.TLSHintNone
-	TLSHintTLS13   = packet.TLSHintTLS13
-	TLSHintFrag    = packet.TLSHintFrag
-	TLSHintSubFrag = packet.TLSHintSubFrag
-	TLSHintDiffVer = packet.TLSHintDiffVer
+	TLSHintNone     = packet.TLSHintNone
+	TLSHintTLS13    = packet.TLSHintTLS13
+	TLSHintFrag     = packet.TLSHintFrag
+	TLSHintSubFrag  = packet.TLSHintSubFrag
+	TLSHintDiffVer  = packet.TLSHintDiffVer
+	TLSHintInsecure = packet.TLSHintInsecure
 
 	TLSHintRecordFrag = packet.TLSHintRecordFrag
 )

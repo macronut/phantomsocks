@@ -24,6 +24,7 @@ func init() {
 		conn, _, err := DialTCP(outbound, host, port, payload, offset, length)
 		return conn, err
 	}
+	resolver.UDPDialer = DialUDP
 }
 
 func shouldUseInjection(backend packet.Backend, tcpHint uint32) bool {

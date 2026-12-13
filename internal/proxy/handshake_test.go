@@ -2,9 +2,18 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
 	"io"
+	"math/big"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -230,6 +239,253 @@ func TestSOCKS5HandshakeAuthorization(t *testing.T) {
 		conn := &testConn{Reader: bytes.NewReader([]byte{5, 2, 1, 1})}
 		if _, err := Handshake(outbound, conn, nil, "example.com", 443); err == nil {
 			t.Fatal("expected error for rejected socks5 credentials")
+		}
+	})
+}
+
+func newTestSelfSignedCert(t *testing.T, dnsNames ...string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: dnsNames[0]},
+		DNSNames:              dnsNames,
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(parsed)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: parsed}, pool
+}
+
+type memPipeEnd struct {
+	mu     *sync.Mutex
+	cond   *sync.Cond
+	rBuf   *bytes.Buffer
+	wBuf   *bytes.Buffer
+	closed *bool
+}
+
+func newBufferedPipe() (net.Conn, net.Conn) {
+	mu := &sync.Mutex{}
+	cond := sync.NewCond(mu)
+	aToB := &bytes.Buffer{}
+	bToA := &bytes.Buffer{}
+	closed := false
+	a := &memPipeEnd{mu: mu, cond: cond, rBuf: bToA, wBuf: aToB, closed: &closed}
+	b := &memPipeEnd{mu: mu, cond: cond, rBuf: aToB, wBuf: bToA, closed: &closed}
+	return a, b
+}
+
+func (p *memPipeEnd) Read(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.rBuf.Len() == 0 && !*p.closed {
+		p.cond.Wait()
+	}
+	if p.rBuf.Len() == 0 {
+		return 0, io.EOF
+	}
+	return p.rBuf.Read(b)
+}
+
+func (p *memPipeEnd) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if *p.closed {
+		return 0, io.ErrClosedPipe
+	}
+	n, err := p.wBuf.Write(b)
+	p.cond.Broadcast()
+	return n, err
+}
+
+func (p *memPipeEnd) Close() error {
+	p.mu.Lock()
+	*p.closed = true
+	p.cond.Broadcast()
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *memPipeEnd) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (p *memPipeEnd) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (p *memPipeEnd) SetDeadline(time.Time) error      { return nil }
+func (p *memPipeEnd) SetReadDeadline(time.Time) error  { return nil }
+func (p *memPipeEnd) SetWriteDeadline(time.Time) error { return nil }
+
+func TestHTTPSProxyHandshakeCertVerification(t *testing.T) {
+	cert, _ := newTestSelfSignedCert(t, "proxy.example.com")
+
+	runHandshake := func(outbound *config.Outbound) (sni string, err error) {
+		clientRaw, serverRaw := newBufferedPipe()
+		defer clientRaw.Close()
+		defer serverRaw.Close()
+
+		sniCh := make(chan string, 1)
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			srv := tls.Server(serverRaw, &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+					sniCh <- chi.ServerName
+					return nil, nil
+				},
+			})
+			defer srv.Close()
+			if err := srv.Handshake(); err != nil {
+				return
+			}
+			var buf [256]byte
+			if _, err := srv.Read(buf[:]); err == nil {
+				_, _ = srv.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+			}
+		}()
+
+		conn, err := Handshake(outbound, clientRaw, nil, "target.example.com", 443)
+		if conn != nil {
+			conn.Close()
+		}
+		serverRaw.Close()
+		<-srvDone
+		select {
+		case sni = <-sniCh:
+		default:
+		}
+		return sni, err
+	}
+
+	t.Run("default rejects untrusted cert and sends SNI", func(t *testing.T) {
+		outbound := &config.Outbound{
+			Protocol: config.ProtocolHTTPS,
+			Address:  "proxy.example.com:8443",
+		}
+		sni, err := runHandshake(outbound)
+		var unknownAuth x509.UnknownAuthorityError
+		if !errors.As(err, &unknownAuth) {
+			t.Fatalf("expected x509.UnknownAuthorityError, got %v", err)
+		}
+		if sni != "proxy.example.com" {
+			t.Fatalf("expected SNI proxy.example.com, got %q", sni)
+		}
+	})
+
+	t.Run("insecure hint accepts self-signed cert", func(t *testing.T) {
+		outbound := &config.Outbound{
+			Protocol: config.ProtocolHTTPS,
+			Address:  "proxy.example.com:8443",
+			Hints:    config.Hints{TLS: config.TLSHintInsecure},
+		}
+		sni, err := runHandshake(outbound)
+		if err != nil {
+			t.Fatalf("expected insecure HTTPS proxy handshake to succeed, got %v", err)
+		}
+		if sni != "proxy.example.com" {
+			t.Fatalf("expected SNI proxy.example.com, got %q", sni)
+		}
+	})
+}
+
+func TestStripTLSConfigVerification(t *testing.T) {
+	cert, roots := newTestSelfSignedCert(t, "example.com")
+
+	runTLS := func(conf *tls.Config) (sni string, err error) {
+		clientRaw, serverRaw := newBufferedPipe()
+		defer clientRaw.Close()
+		defer serverRaw.Close()
+
+		sniCh := make(chan string, 1)
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			srv := tls.Server(serverRaw, &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+					sniCh <- chi.ServerName
+					return nil, nil
+				},
+			})
+			defer srv.Close()
+			_ = srv.Handshake()
+		}()
+
+		cli := tls.Client(clientRaw, conf)
+		err = cli.Handshake()
+		cli.Close()
+		serverRaw.Close()
+		<-srvDone
+		select {
+		case sni = <-sniCh:
+		default:
+		}
+		return sni, err
+	}
+
+	t.Run("strip default rejects untrusted cert", func(t *testing.T) {
+		conf := stripTLSConfig(&config.Outbound{}, "example.com", "example.com")
+		sni, err := runTLS(conf)
+		var unknownAuth x509.UnknownAuthorityError
+		if !errors.As(err, &unknownAuth) {
+			t.Fatalf("expected x509.UnknownAuthorityError, got %v", err)
+		}
+		if sni != "example.com" {
+			t.Fatalf("expected SNI example.com, got %q", sni)
+		}
+	})
+
+	t.Run("strip trusted CA succeeds for matching host", func(t *testing.T) {
+		conf := stripTLSConfig(&config.Outbound{}, "example.com", "example.com")
+		conf.RootCAs = roots
+		if sni, err := runTLS(conf); err != nil || sni != "example.com" {
+			t.Fatalf("expected verified strip handshake, got sni=%q err=%v", sni, err)
+		}
+	})
+
+	t.Run("fronting omits SNI and verifies host against trusted CA", func(t *testing.T) {
+		conf := stripTLSConfig(&config.Outbound{}, "example.com", "")
+		conf.RootCAs = roots
+		sni, err := runTLS(conf)
+		if err != nil {
+			t.Fatalf("expected verified fronting handshake to succeed, got %v", err)
+		}
+		if sni != "" {
+			t.Fatalf("expected empty SNI for fronting, got %q", sni)
+		}
+
+		badConf := stripTLSConfig(&config.Outbound{}, "wrong.example", "")
+		badConf.RootCAs = roots
+		_, err = runTLS(badConf)
+		var hostErr x509.HostnameError
+		if !errors.As(err, &hostErr) {
+			t.Fatalf("expected x509.HostnameError for mismatched fronting host, got %v", err)
+		}
+	})
+
+	t.Run("fronting with insecure hint skips verification and omits SNI", func(t *testing.T) {
+		conf := stripTLSConfig(&config.Outbound{Hints: config.Hints{TLS: config.TLSHintInsecure}}, "wrong.example", "")
+		sni, err := runTLS(conf)
+		if err != nil {
+			t.Fatalf("expected insecure fronting handshake to succeed, got %v", err)
+		}
+		if sni != "" {
+			t.Fatalf("expected empty SNI for fronting, got %q", sni)
 		}
 	})
 }

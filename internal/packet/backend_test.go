@@ -54,6 +54,12 @@ func TestCurrentBackend(t *testing.T) {
 	if hints["tls-diffver"].TLS != (TLSHintFrag|TLSHintDiffVer) || hints["tls-diffver"].TCP != 0 || hints["tls-diffver"].UDP != 0 {
 		t.Fatalf("expected tls-diffver to imply tls-frag, got %+v", hints["tls-diffver"])
 	}
+	if hints["insecure"].TLS != TLSHintInsecure || hints["insecure"].TCP != 0 || hints["insecure"].UDP != 0 || hints["insecure"].HTTP != 0 {
+		t.Fatalf("expected insecure to be standalone TLS hint, got %+v", hints["insecure"])
+	}
+	if TunnelHints()["insecure"].TLS != TLSHintInsecure {
+		t.Fatalf("expected TunnelHints to include insecure, got %+v", TunnelHints()["insecure"])
+	}
 	if hints["quic-bogus"].QUIC != QUICHintBogus || hints["quic-bogus"].UDP != UDPHintQUIC || hints["quic-bogus"].TCP != 0 || hints["quic-bogus"].HTTP != 0 {
 		t.Fatalf("expected quic-bogus to be standalone QUIC hint, got %+v", hints["quic-bogus"])
 	}
