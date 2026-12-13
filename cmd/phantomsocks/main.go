@@ -24,6 +24,7 @@ import (
 	"github.com/macronut/phantomsocks/internal/proxy/sniproxy"
 	"github.com/macronut/phantomsocks/internal/proxy/socksproxy"
 	"github.com/macronut/phantomsocks/internal/proxy/tproxy"
+	"github.com/macronut/phantomsocks/internal/proxy/tunproxy"
 	"github.com/macronut/phantomsocks/internal/sysproxy"
 )
 
@@ -240,6 +241,19 @@ func startService() {
 			slog.Info("listening", "protocol", "tproxy", "addr", listen)
 			go tproxy.ServeTCP(listen)
 			go tproxy.ServeUDP(listen)
+		case "tun":
+			opts, err := tunproxy.ParseOptions(inbound.Listen, inbound.Address, inbound.MTU, inbound.MultiQueue, inbound.Script)
+			if err != nil {
+				slog.Error("invalid TUN inbound config", "name", inbound.Name, "err", err)
+				continue
+			}
+			srv, err := tunproxy.Start(opts)
+			if err != nil {
+				slog.Error("start TUN inbound failed", "name", opts.Name, "err", err)
+				continue
+			}
+			slog.Info("listening", "protocol", "tun", "device", srv.Name(), "mtu", opts.MTU, "multiqueue", opts.MultiQueue)
+			defer srv.Close()
 		case "tcp":
 			slog.Info("listening", "protocol", "tcp", "listen", inbound.Listen, "target", inbound.Address)
 			go portmap.ServeTCP(inbound.Listen, inbound.Address, inbound.Script)

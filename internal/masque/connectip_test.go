@@ -210,13 +210,13 @@ func newPeerEchoStack(t *testing.T, peerIP4, peerIP6 netip.Addr) (*stack.Stack, 
 	}
 	if err := s.AddProtocolAddress(connectIPNICID, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFrom4(peerIP4.As4()).WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(peerIP4, peerIP4.BitLen()),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("peer AddProtocolAddress v4: %s", err)
 	}
 	if err := s.AddProtocolAddress(connectIPNICID, tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFrom16(peerIP6.As16()).WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(peerIP6, peerIP6.BitLen()),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("peer AddProtocolAddress v6: %s", err)
 	}
