@@ -389,3 +389,78 @@ func TestWriteInjectionPayloadIndependentOOBAndTTL(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteInjectionPayloadDF(t *testing.T) {
+	hello := captureTestClientHello(t, "www.example.com")
+	origOffset, origLen, _ := tlsutil.GetSNI(hello)
+	fakePayload := make([]byte, len(hello))
+	cut := origOffset + origLen/2
+
+	var writes [][]byte
+	stream := &recordingConn{
+		onWrite: func(p []byte) {
+			writes = append(writes, bytes.Clone(p))
+		},
+	}
+	backend := &recordingBackend{stubBackend: stubBackend{injection: true}}
+	connInfo := &packet.ConnectionInfo{}
+	const initSeq uint32 = 2000
+	connInfo.SetSeq(initSeq)
+	tracksSeq := connInfo.Seq() == initSeq
+
+	if err := writeInjectionPayload(packet.NewBackendSender(backend, connInfo), stream, hello, fakePayload, cut, config.TCPHintTTL|config.TCPHintDF, 3); err != nil {
+		t.Fatalf("writeInjectionPayload(DF): %v", err)
+	}
+
+	wantMagic := (len(fakePayload) + 1219) / 1220
+	if len(backend.magicCalls) != wantMagic {
+		t.Fatalf("ModifyAndSendPacket calls = %d, want %d", len(backend.magicCalls), wantMagic)
+	}
+	for i, call := range backend.magicCalls {
+		if call.count != 2 {
+			t.Fatalf("magicCalls[%d].count = %d, want 2", i, call.count)
+		}
+	}
+	if len(writes) != 1 || !bytes.Equal(writes[0], hello) {
+		t.Fatalf("expected single unsplit write of %d bytes, got %d writes", len(hello), len(writes))
+	}
+	if tracksSeq && connInfo.Seq() != initSeq+uint32(len(hello)) {
+		t.Fatalf("final seq = %d, want %d", connInfo.Seq(), initSeq+uint32(len(hello)))
+	}
+}
+
+func TestWriteUserspacePayloadFragValidTOS(t *testing.T) {
+	origSend := sendWithOption
+	defer func() { sendWithOption = origSend }()
+
+	hello := captureTestClientHello(t, "www.example.com")
+	offset, length, _ := tlsutil.GetSNI(hello)
+
+	var calls []oobSendCall
+	var reassembled bytes.Buffer
+	sendWithOption = func(c net.Conn, payload, oob []byte, tos, ttl int) error {
+		calls = append(calls, oobSendCall{
+			payload: bytes.Clone(payload),
+			oob:     bytes.Clone(oob),
+			tos:     tos,
+			ttl:     ttl,
+		})
+		reassembled.Write(payload)
+		return nil
+	}
+
+	if err := writeUserspacePayload(&recordingConn{}, hello, offset, length, config.TCPHintFrag, 0); err != nil {
+		t.Fatalf("writeUserspacePayload(TCPHintFrag): %v", err)
+	}
+	if len(calls) != 4 {
+		t.Fatalf("sendWithOption calls = %d, want 4", len(calls))
+	}
+	for i, c := range calls {
+		if c.tos < 1 || c.tos > 255 || c.tos&0x03 != 0 {
+			t.Fatalf("call[%d] tos = %d, want valid non-zero DSCP byte in [4, 252]", i, c.tos)
+		}
+	}
+	if !bytes.Equal(reassembled.Bytes(), hello) {
+		t.Fatal("reassembled fragmented payload mismatch")
+	}
+}

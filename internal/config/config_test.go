@@ -208,7 +208,8 @@ func TestTunnelOutboundConfig(t *testing.T) {
 		{
 			"name": "auto-6to4",
 			"protocol": "6to4",
-			"device": "eth0"
+			"device": "eth0",
+			"hint": "tfo,synx2,ttl,df,oob"
 		}
 	]`
 
@@ -238,6 +239,10 @@ func TestTunnelOutboundConfig(t *testing.T) {
 	}
 	if ob6to4.Hints.IP&IPHintIPv6 == 0 || ob6to4.Hints.IP&IPHintIPv4 != 0 {
 		t.Fatalf("6to4 outbound should default to IPHintIPv6, got %#x", ob6to4.Hints.IP)
+	}
+	wantTCP := TCPHintTFO | TCPHintSYNX2 | TCPHintTTL | TCPHintDF
+	if ob6to4.Hints.TCP != wantTCP {
+		t.Fatalf("6to4 TCP hints = %#x, want %#x (tunnel hints should include synx2 and exclude oob)", ob6to4.Hints.TCP, wantTCP)
 	}
 	if protocolName(ob6to4.Protocol) != "6to4" {
 		t.Fatalf("protocolName(Protocol6to4) = %q, want 6to4", protocolName(ob6to4.Protocol))

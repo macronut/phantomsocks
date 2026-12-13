@@ -87,8 +87,6 @@ const (
 	IPHintIPv4   = packet.IPHintIPv4
 	IPHintIPv6   = packet.IPHintIPv6
 	IPHintFakeIP = packet.IPHintFakeIP
-	IPHintTTL    = packet.IPHintTTL
-	IPHintDF     = packet.IPHintDF
 )
 
 // TCP transport, fragmentation, OOB, TFO, and fake-packet injection hint bitmasks.
@@ -111,6 +109,7 @@ const (
 	TCPHintFrag      = packet.TCPHintFrag
 	TCPHintKeepAlive = packet.TCPHintKeepAlive
 	TCPHintSYNX2     = packet.TCPHintSYNX2
+	TCPHintDF        = packet.TCPHintDF
 
 	TCPHintFake   = packet.TCPHintFake
 	TCPHintModify = packet.TCPHintModify
@@ -278,8 +277,6 @@ type Profile struct {
 }
 
 var (
-	// PassiveMode enables passive packet modification mode.
-	PassiveMode bool
 	// DefaultProfile is the active routing profile populated by CreateOutbounds and LoadProfile.
 	DefaultProfile *Profile
 	// DefaultOutbound is the fallback outbound named "default".
@@ -466,10 +463,16 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 	outboundsMap = make(map[string]*Outbound)
 
 	backend := packet.Current()
-	hintMap := backend.Hints()
+	backendHints := backend.Hints()
+	tunnelHints := packet.TunnelHints()
 
 	var devices []string
 	for _, cfg := range outbounds {
+		isTunnel := cfg.Protocol == "6in4" || cfg.Protocol == "6to4"
+		hintMap := backendHints
+		if isTunnel {
+			hintMap = tunnelHints
+		}
 		var hints Hints
 		for h := range strings.SplitSeq(cfg.Hint, ",") {
 			if h == "" {
@@ -574,7 +577,6 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 
 		outboundsMap[cfg.Name] = outbound
 
-		isTunnel := outbound.Protocol == Protocol6in4 || outbound.Protocol == Protocol6to4
 		if !isTunnel && hints.TCP&TCPHintFake != 0 {
 			if outbound.Device == "" {
 				outbound.Device = backend.DefaultDevice()

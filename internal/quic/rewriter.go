@@ -500,13 +500,3 @@ func WriteInitialDatagrams(conn net.Conn, datagrams [][]byte, opts WriteOptions,
 func WriteDatagram(conn net.Conn, data []byte, opts WriteOptions, rewriter *InitialRewriter) error {
 	return WriteInitialDatagrams(conn, [][]byte{data}, opts, rewriter)
 }
-
-// FragmentInitial splits a single client Initial datagram around its SNI.
-func FragmentInitial(data []byte) [][]byte {
-	return (&InitialRewriter{}).RewriteClient(data)
-}
-
-// WriteInitial rewrites and writes a single client Initial datagram with a fresh rewriter.
-func WriteInitial(conn net.Conn, data []byte, opts WriteOptions) error {
-	return WriteDatagram(conn, data, opts, &InitialRewriter{})
-}

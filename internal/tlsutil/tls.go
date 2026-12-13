@@ -160,26 +160,6 @@ type FragmentOptions struct {
 	DiffVersions bool // use 0x0303 for the first record and 0x0301 for subsequent records (tls-diffver)
 }
 
-// Fragment splits a TLS ClientHello record into three TLS records around fragSize.
-func Fragment(header []byte, fragSize int) []byte {
-	headerLen := len(header)
-	firstFragOffset := fragSize / 2
-	fragmented := make([]byte, headerLen+10)
-
-	copy(fragmented, header[:3])
-	binary.BigEndian.PutUint16(fragmented[3:], uint16(firstFragOffset-5))
-	copy(fragmented[5:], header[5:firstFragOffset])
-
-	copy(fragmented[firstFragOffset:], header[:3])
-	binary.BigEndian.PutUint16(fragmented[firstFragOffset+3:], uint16(fragSize-firstFragOffset))
-	copy(fragmented[firstFragOffset+5:], header[firstFragOffset:fragSize])
-
-	copy(fragmented[fragSize+5:], header[:3])
-	binary.BigEndian.PutUint16(fragmented[fragSize+8:], uint16(headerLen-fragSize))
-	copy(fragmented[fragSize+10:], header[fragSize:])
-	return fragmented
-}
-
 // FragmentClientHello splits a TLS ClientHello record according to opts and returns
 // the fragmented bytes along with the updated SNI start offset.
 func FragmentClientHello(header []byte, offset, length int, opts FragmentOptions) ([]byte, int) {

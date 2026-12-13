@@ -51,6 +51,7 @@ type Config struct {
 type Endpoint interface {
 	DialTCP(ctx context.Context, addr netip.AddrPort) (net.Conn, error)
 	DialTCPWithSender(ctx context.Context, addr netip.AddrPort, cfg packet.DialConfig) (net.Conn, packet.PacketSender, error)
+	DialTCPFastOpen(ctx context.Context, addr netip.AddrPort, cfg packet.DialConfig, payload []byte) (net.Conn, int, packet.PacketSender, error)
 	DialUDP(addr netip.AddrPort) (net.Conn, error)
 	LocalAddr() netip.Addr
 	Close() error
