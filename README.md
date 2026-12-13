@@ -204,6 +204,26 @@ UDP sessions are tracked in userspace. Do not use a UDP
 `-m socket --transparent` DIVERT rule, because all requests must reach the
 TProxy listener. IPv6 requires equivalent `ip -6` and `ip6tables` rules.
 
+### TUN (Linux / OpenWrt):
+Build with `-tags tunnel` (pure Go, `CGO_ENABLED=0`; requires `kmod-tun` on OpenWrt):
+```
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags tunnel ./cmd/phantomsocks
+```
+```json
+    "inbounds": [
+        {
+            "name": "tun",
+            "protocol": "tun",
+            "listen": "tun0",
+            "address": "198.18.0.1/16,fc00::1/64",
+            "mtu": 8500,
+            "multiqueue": false,
+            "script": "/etc/phantomsocks/tun-up.sh"
+        }
+    ]
+```
+`listen` sets the TUN device name (default `tun0`), `address` optionally assigns comma-separated IPv4/IPv6 CIDRs (omit if configured externally by `netifd`), and `script` runs after the interface is brought up (`TUN_NAME` and `TUN_MTU` are exported in the environment). Configure outbound `device` (or routing policy) so outbound traffic bypasses the TUN device to avoid routing loops.
+
 ### Local Redirect (unsafe):
 ```
 config.json:

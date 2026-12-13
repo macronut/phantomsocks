@@ -41,6 +41,8 @@ type InboundConfig struct {
 	Protocol   string `json:"protocol,omitempty"`
 	Listen     string `json:"listen,omitempty"`
 	Address    string `json:"address,omitempty"`
+	MTU        int    `json:"mtu,omitempty"`
+	MultiQueue bool   `json:"multiqueue,omitempty"`
 	PrivateKey string `json:"privatekey,omitempty"`
 	Script     string `json:"script,omitempty"`
 }

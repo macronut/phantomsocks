@@ -132,7 +132,7 @@ func NewStack(local4, peer4, local6 netip.Addr, mtu int, link PacketLink, sixToF
 	}
 	addr := tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddrFromSlice(local6.AsSlice()).WithPrefix(),
+		AddressWithPrefix: netip.PrefixFrom(local6, local6.BitLen()),
 	}
 	if err := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
 		t.CloseStack()

@@ -126,28 +126,22 @@ func (s *connectIPStack) SetAssignedPrefixes(prefixes []netip.Prefix) error {
 				local4 = addr
 			}
 			newAddrs = append(newAddrs, tcpip.ProtocolAddress{
-				Protocol: ipv4.ProtocolNumber,
-				AddressWithPrefix: tcpip.AddressWithPrefix{
-					Address:   tcpip.AddrFrom4(addr.As4()),
-					PrefixLen: p.Bits(),
-				},
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: netip.PrefixFrom(addr, p.Bits()),
 			})
 		} else if addr.Is6() {
 			if !local6.IsValid() {
 				local6 = addr
 			}
 			newAddrs = append(newAddrs, tcpip.ProtocolAddress{
-				Protocol: ipv6.ProtocolNumber,
-				AddressWithPrefix: tcpip.AddressWithPrefix{
-					Address:   tcpip.AddrFrom16(addr.As16()),
-					PrefixLen: p.Bits(),
-				},
+				Protocol:          ipv6.ProtocolNumber,
+				AddressWithPrefix: netip.PrefixFrom(addr, p.Bits()),
 			})
 		}
 	}
 
 	for _, old := range s.activeAddrs {
-		_ = s.stack.RemoveAddress(connectIPNICID, old.AddressWithPrefix.Address)
+		_ = s.stack.RemoveAddress(connectIPNICID, old.AddressWithPrefix.Addr())
 	}
 	s.activeAddrs = nil
 

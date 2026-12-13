@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"github.com/chai2010/winsvc"
 	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 
@@ -114,11 +113,11 @@ func SetKeepAlive(conn net.Conn) error {
 
 // InstallService installs phantomsocks as a Windows service.
 func InstallService(args ...string) {
-	appPath, err := winsvc.GetAppPath()
-	log.Println("Installing", appPath)
+	appPath, err := executablePath()
 	if err != nil {
 		log.Fatal(err)
 	}
+	log.Println("Installing", appPath)
 	if err := installWindowsService(appPath, args...); err != nil {
 		log.Fatalf("installService(%s, %s): %v\n", serviceName, "", err)
 	}
@@ -127,7 +126,7 @@ func InstallService(args ...string) {
 
 // RemoveService removes the phantomsocks Windows service.
 func RemoveService() {
-	if err := winsvc.RemoveService(serviceName); err != nil {
+	if err := deleteService(serviceName); err != nil {
 		log.Fatalln("removeService:", err)
 	}
 	log.Println(serviceName, "removed")
@@ -135,7 +134,7 @@ func RemoveService() {
 
 // StartService starts the phantomsocks Windows service.
 func StartService() {
-	if err := winsvc.StartService(serviceName); err != nil {
+	if err := startService(serviceName); err != nil {
 		log.Fatalln("startService:", err)
 	}
 	log.Println(serviceName, "started")
@@ -143,7 +142,7 @@ func StartService() {
 
 // StopService stops the phantomsocks Windows service.
 func StopService() {
-	if err := winsvc.StopService(serviceName); err != nil {
+	if err := stopService(serviceName); err != nil {
 		log.Fatalln("stopService:", err)
 	}
 	log.Println(serviceName, "stopped")
@@ -158,7 +157,7 @@ func RunAsService(start func()) bool {
 	if isService {
 		log.Println("main:", "runService")
 
-		appPath, err := winsvc.GetAppPath()
+		appPath, err := executablePath()
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -172,10 +171,10 @@ func RunAsService(start func()) bool {
 			if out, err := cmd.CombinedOutput(); err != nil {
 				log.Println(string(out), err)
 			}
-			// Return so winsvc can report SERVICE_STOPPED before the process exits.
+			// Return so the handler can report SERVICE_STOPPED before the process exits.
 		}
 
-		if err := winsvc.RunAsService(serviceName, start, stop, false); err != nil {
+		if err := runService(serviceName, start, stop); err != nil {
 			log.Fatalf("svc.Run: %v\n", err)
 		}
 		return true

@@ -5,13 +5,12 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/chai2010/winsvc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
 func installWindowsService(path string, args ...string) error {
 	return registerWithRecovery(
-		func() error { return winsvc.InstallService(path, serviceName, "", args...) },
+		func() error { return createService(path, serviceName, args...) },
 		func(actions []mgr.RecoveryAction, reset uint32) error {
 			scm, err := mgr.Connect()
 			if err != nil {
@@ -25,7 +24,7 @@ func installWindowsService(path string, args ...string) error {
 			defer service.Close()
 			return service.SetRecoveryActions(actions, reset)
 		},
-		func() error { return winsvc.RemoveService(serviceName) },
+		func() error { return deleteService(serviceName) },
 	)
 }
 
