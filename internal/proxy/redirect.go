@@ -56,7 +56,7 @@ func TCPRedirect(client net.Conn, addr *net.TCPAddr, domain string, header []byt
 	}
 
 	var conn net.Conn
-	if outbound != nil && (outbound.Protocol != 0 || !outbound.Hints.IsZero()) {
+	if outbound != nil && (outbound.Protocol != 0 || outbound.UsesTunnel() || !outbound.Hints.IsZero()) {
 		if outbound.Hints.TCP&config.TCPHintNoTCP != 0 {
 			time.Sleep(time.Second)
 			return

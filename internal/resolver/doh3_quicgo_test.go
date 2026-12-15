@@ -119,12 +119,12 @@ func TestDoH3Over6in4Tunnel(t *testing.T) {
 
 	loadTestProfile(t, []config.OutboundConfig{
 		{Name: "default", DNS: "udp://127.0.0.1:53"},
-		{Name: "he-6in4", Protocol: "6in4", Hint: "h3,quic-frag"},
+		{Name: "6in4-tun", Protocol: "6in4", Hint: "h3,quic-frag"},
 	}, `
-[he-6in4]
+[6in4-tun]
 2001:db8::/32
 `)
-	ob := config.GetOutboundByName("he-6in4")
+	ob := config.GetOutboundByName("6in4-tun")
 	ob.Tunnel = mockTun
 
 	up, err := dns.NewUpstream("tun-doh3", "", "https://[2001:db8::53]/dns-query?domain=dns6.example.com&hint=insecure")

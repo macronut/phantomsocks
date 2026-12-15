@@ -10,10 +10,10 @@ import (
 
 func TestServiceConfigLoadOrder(t *testing.T) {
 	var c ServiceConfig
-	if err := json.Unmarshal([]byte(`{"profiles":["first","second"],"hosts":"hosts","proxy":"localhost:8080","vaddrprefix":240,"clients":["localhost"]}`), &c); err != nil {
+	if err := json.Unmarshal([]byte(`{"profiles":["first","second"],"hosts":"hosts","proxy":"localhost:8080","vaddrprefix":"198.18.0.0/16","clients":["localhost"]}`), &c); err != nil {
 		t.Fatal(err)
 	}
-	if c.VirtualAddrPrefix != 240 || c.SystemProxy != "localhost:8080" || len(c.Clients) != 1 || len(c.Profiles) != 2 || c.HostsFile != "hosts" {
+	if c.VirtualAddrPrefix != "198.18.0.0/16" || c.SystemProxy != "localhost:8080" || len(c.Clients) != 1 || len(c.Profiles) != 2 || c.HostsFile != "hosts" {
 		t.Fatalf("unexpected service configuration: %+v", c)
 	}
 	dir := t.TempDir()

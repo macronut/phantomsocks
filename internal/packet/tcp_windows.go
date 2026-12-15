@@ -2,6 +2,7 @@ package packet
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 	"syscall"
 	"time"
@@ -36,8 +37,8 @@ func GetOriginalDST(conn *net.TCPConn) (*net.TCPAddr, error) {
 
 	if ip4 := localTCPAddr.IP.To4(); ip4 != nil {
 		if ip4[0] == 127 && ip4[1] == 255 {
-			ip4[0] = dns.VirtualAddrPrefix
-			ip4[1] = 0
+			fakeIP := dns.FakeIPv4(uint32(binary.BigEndian.Uint16(ip4[2:4])))
+			copy(ip4, fakeIP[:])
 			localTCPAddr.IP = ip4
 			remoteTCPAddr := conn.RemoteAddr().(*net.TCPAddr).IP.To4()
 			localTCPAddr.Port = int(remoteTCPAddr[2])<<8 | int(remoteTCPAddr[3])

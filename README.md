@@ -52,7 +52,7 @@ Unhandled panics and fatal Go runtime errors append full goroutine stacks to `cr
 ### config.json:
 ```
 {
-    "vaddrprefix": 6,
+    "vaddrprefix": "6.0.0.0/8",
     "proxy": "socks://address:port",
     "profiles": ["1.conf", "2.conf", "3.conf"],
     "dns": [
@@ -166,7 +166,7 @@ config.json:
 Linux:
 iptables -t nat -A OUTPUT -d 6.0.0.0/8 -p tcp -j REDIRECT --to-port 6
 config.json:
-    "vaddrprefix": 6,
+    "vaddrprefix": "6.0.0.0/8",
     "inbounds": [
         {
             "name": "DNS",
@@ -182,7 +182,7 @@ config.json:
 
 Windows(windivert):
 config.json:
-    "vaddrprefix": 6,
+    "vaddrprefix": "6.0.0.0/8",
     "proxy": "redirect://6.0.0.0:6",
     "inbounds": [
         {
@@ -227,7 +227,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags tunnel ./cmd/phantomsocks
 ### Local Redirect (unsafe):
 ```
 config.json:
-    "vaddrprefix": 127,
+    "vaddrprefix": "127.0.0.0/8",
     "proxy": "dns://127.0.0.1/?if=Ethernet",
     "inbounds": [
         {

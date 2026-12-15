@@ -34,7 +34,7 @@ func ServeTCP(address string) {
 			addr.IP = ipv4
 		}
 
-		if addr.IP[0] == dns.VirtualAddrPrefix || addr.String() != conn.LocalAddr().String() {
+		if dns.IsFakeIP(addr.IP) || addr.String() != conn.LocalAddr().String() {
 			go proxy.TCPRedirect(conn, addr, "", nil)
 		} else {
 			conn.Close()

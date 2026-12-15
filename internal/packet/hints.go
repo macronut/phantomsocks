@@ -206,6 +206,21 @@ func ConnectIPHints() map[string]Hints {
 	return connectIPHintMap
 }
 
+var proxyDeviceHintMap = selectHints(
+	"none",
+	"https", "h2", "h3",
+	"ipv4", "ipv6", "fakeip",
+	"tls1.3", "insecure",
+	"no-tcp", "keep-alive",
+	"udp", "quic", "zero",
+)
+
+// ProxyDeviceHints returns the hint map allowed for outbounds layered on top of
+// an application-layer proxy via "@<outbound>", excluding packet modification hints.
+func ProxyDeviceHints() map[string]Hints {
+	return proxyDeviceHintMap
+}
+
 // DialConfig carries the per-outbound TCP parameters needed when dialing with connection tracking.
 type DialConfig struct {
 	Timeout uint16

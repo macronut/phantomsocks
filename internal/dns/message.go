@@ -444,15 +444,14 @@ func (records *Records) BuildResponse(request []byte, qtype int, minTTL uint32) 
 
 		switch qtype {
 		case qtypeA:
+			fakeIP := FakeIPv4(records.Index)
 			answer := []byte{
 				0xC0, 0x0C, 0x00, qtypeA,
 				0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x04,
-				VirtualAddrPrefix, 0,
+				fakeIP[0], fakeIP[1], fakeIP[2], fakeIP[3],
 			}
 			copy(response[length:], answer)
-			length += 14
-			binary.BigEndian.PutUint16(response[length:], uint16(records.Index))
-			length += 2
+			length += 16
 			binary.BigEndian.PutUint16(response[6:], 1)
 		case qtypeHTTPS:
 			if records.ALPN&(ALPNHTTPS|ALPNHTTP2|ALPNHTTP3) == 0 {
@@ -479,10 +478,9 @@ func (records *Records) BuildResponse(request []byte, qtype int, minTTL uint32) 
 				binary.BigEndian.PutUint16(response[svcLenOffset:], uint16(length-svcLenOffset-2))
 			}
 
-			copy(response[length:], []byte{0, 4, 0, 4, VirtualAddrPrefix, 0})
-			length += 6
-			binary.BigEndian.PutUint16(response[length:], uint16(records.Index))
-			length += 2
+			fakeIP := FakeIPv4(records.Index)
+			copy(response[length:], []byte{0, 4, 0, 4, fakeIP[0], fakeIP[1], fakeIP[2], fakeIP[3]})
+			length += 8
 
 			echLen := len(records.ECH)
 			if echLen > 0 {

@@ -39,22 +39,21 @@ var TCPDialer func(outbound *config.Outbound, host string, port int, payload []b
 // It is registered by internal/proxy at package initialization.
 var UDPDialer func(outbound *config.Outbound, host string, port int) (net.Conn, error)
 
-func isTunnelOutbound(ob *config.Outbound) bool {
-	return ob != nil && (ob.Protocol == config.Protocol6in4 ||
-		ob.Protocol == config.Protocol6to4 ||
-		ob.Protocol == config.ProtocolConnectIP)
+func isDirectTunnelOutbound(ob *config.Outbound) bool {
+	return ob != nil && ob.UsesTunnel() && !ob.IsProxyProtocol() &&
+		ob.Protocol != config.ProtocolNAT64 && ob.Protocol != config.ProtocolRedirect
 }
 
-func isProto41TunnelOutbound(ob *config.Outbound) bool {
-	return ob != nil && (ob.Protocol == config.Protocol6in4 || ob.Protocol == config.Protocol6to4)
+func isDirectProto41Outbound(ob *config.Outbound) bool {
+	return isDirectTunnelOutbound(ob) && ob.UsesProto41Tunnel()
 }
 
 func isQUICOutbound(ob *config.Outbound) bool {
-	return ob != nil && (ob.Protocol == config.ProtocolConnectIP || ob.IsHTTP3Proxy())
+	return ob != nil && (ob.UsesConnectIPTunnel() || ob.IsHTTP3Proxy())
 }
 
 func isProxyOutbound(ob *config.Outbound) bool {
-	return ob != nil && ob.Protocol != config.ProtocolDirect && !isTunnelOutbound(ob)
+	return ob != nil && ob.Protocol != config.ProtocolDirect && !isDirectTunnelOutbound(ob)
 }
 
 func tunnelAddrPort(ob *config.Outbound, ip net.IP, port int) (netip.AddrPort, bool) {
@@ -63,19 +62,7 @@ func tunnelAddrPort(ob *config.Outbound, ip net.IP, port int) (netip.AddrPort, b
 		return netip.AddrPort{}, false
 	}
 	addr = addr.Unmap()
-	if ob != nil && ob.Protocol == config.ProtocolConnectIP {
-		ipHint := ob.Hints.IP & (config.IPHintIPv4 | config.IPHintIPv6)
-		if ipHint != 0 {
-			if addr.Is4() && ipHint&config.IPHintIPv4 == 0 {
-				return netip.AddrPort{}, false
-			}
-			if addr.Is6() && ipHint&config.IPHintIPv6 == 0 {
-				return netip.AddrPort{}, false
-			}
-		}
-		return netip.AddrPortFrom(addr, uint16(port)), true
-	}
-	if !addr.Is6() {
+	if !ob.TunnelAcceptsAddr(addr) {
 		return netip.AddrPort{}, false
 	}
 	return netip.AddrPortFrom(addr, uint16(port)), true
@@ -144,7 +131,7 @@ func resolveDNSEndpoint(ctx context.Context, address, serverName, defaultPort st
 	}
 
 	outbound := matchDNSOutbound(address, serverName, nil)
-	preferIPv6 := isProto41TunnelOutbound(outbound) ||
+	preferIPv6 := isDirectProto41Outbound(outbound) ||
 		(outbound != nil && outbound.Hints.IP&config.IPHintIPv6 != 0 && outbound.Hints.IP&config.IPHintIPv4 == 0)
 
 	ip, zone, err := resolveDNSIP(ctx, host, preferIPv6)
@@ -177,15 +164,16 @@ func dialDNSUDP(ctx context.Context, address string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if isTunnelOutbound(outbound) {
+	if isDirectTunnelOutbound(outbound) {
 		if ap, ok := tunnelAddrPort(outbound, ip, port); ok {
-			if outbound.Tunnel == nil {
+			ep := outbound.TunnelEndpoint()
+			if ep == nil {
 				return nil, errors.New("tunnel outbound not initialized")
 			}
-			return outbound.Tunnel.DialUDP(ap)
+			return ep.DialUDP(ap)
 		}
 	}
-	if outbound != nil && (outbound.Protocol == config.ProtocolSOCKS5 || outbound.SupportsConnectUDP()) && UDPDialer != nil {
+	if outbound != nil && (outbound.Protocol == config.ProtocolSOCKS5 || outbound.Protocol == config.ProtocolNAT64 || outbound.SupportsConnectUDP()) && UDPDialer != nil {
 		return UDPDialer(outbound, ip.String(), port)
 	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
@@ -200,15 +188,16 @@ func dialDNSTCP(address string, payload []byte) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if isTunnelOutbound(outbound) {
+	if isDirectTunnelOutbound(outbound) {
 		if ap, ok := tunnelAddrPort(outbound, ip, port); ok {
-			if outbound.Tunnel == nil {
+			ep := outbound.TunnelEndpoint()
+			if ep == nil {
 				return nil, errors.New("tunnel outbound not initialized")
 			}
 			if TCPDialer != nil {
 				return TCPDialer(outbound, ip.String(), port, payload, 2, len(payload)-2)
 			}
-			conn, err := outbound.Tunnel.DialTCP(ctx, ap)
+			conn, err := ep.DialTCP(ctx, ap)
 			if err != nil {
 				return nil, err
 			}
@@ -219,7 +208,7 @@ func dialDNSTCP(address string, payload []byte) (net.Conn, error) {
 			return conn, nil
 		}
 	}
-	if !isTunnelOutbound(outbound) && outbound != nil && TCPDialer != nil {
+	if !isDirectTunnelOutbound(outbound) && outbound != nil && TCPDialer != nil {
 		return TCPDialer(outbound, ip.String(), port, payload, 2, len(payload)-2)
 	}
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(formatIPWithZone(ip, zone), strconv.Itoa(port)), 5*time.Second)
@@ -231,16 +220,17 @@ func dialDNSTCP(address string, payload []byte) (net.Conn, error) {
 
 func dialDNSTFO(addr *net.TCPAddr, payload []byte) (net.Conn, error) {
 	outbound := matchDNSOutbound(addr.String(), "", addr.IP)
-	if isProto41TunnelOutbound(outbound) {
+	if isDirectProto41Outbound(outbound) {
 		if ap, ok := tunnelAddrPort(outbound, addr.IP, addr.Port); ok {
-			if outbound.Tunnel == nil {
+			ep := outbound.TunnelEndpoint()
+			if ep == nil {
 				return nil, errors.New("tunnel outbound not initialized")
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			cfg := outbound.DialConfig()
 			cfg.TCPHint |= config.TCPHintTFO
-			conn, tfoSent, _, err := outbound.Tunnel.DialTCPFastOpen(ctx, ap, cfg, payload)
+			conn, tfoSent, _, err := ep.DialTCPFastOpen(ctx, ap, cfg, payload)
 			if err != nil {
 				return nil, err
 			}
@@ -490,18 +480,19 @@ func dialDNSStream(ctx context.Context, address, serverName string) (net.Conn, e
 	if err != nil {
 		return nil, err
 	}
-	if isTunnelOutbound(outbound) {
+	if isDirectTunnelOutbound(outbound) {
 		if ap, ok := tunnelAddrPort(outbound, ip, port); ok {
-			if outbound.Tunnel == nil {
+			ep := outbound.TunnelEndpoint()
+			if ep == nil {
 				return nil, errors.New("tunnel outbound not initialized")
 			}
-			if !outbound.ConnectIPUsesHTTP2() && shouldUseStreamHints(outbound) {
+			if !outbound.TunnelBase().ConnectIPUsesHTTP2() && shouldUseStreamHints(outbound) {
 				return newDeferredHintConn(outbound, ip.String(), port), nil
 			}
-			return outbound.Tunnel.DialTCP(ctx, ap)
+			return ep.DialTCP(ctx, ap)
 		}
 	}
-	if !isTunnelOutbound(outbound) && !outbound.IsHTTP2Proxy() && !outbound.IsHTTP3Proxy() && shouldUseStreamHints(outbound) {
+	if !isDirectTunnelOutbound(outbound) && !outbound.IsHTTP2Proxy() && !outbound.IsHTTP3Proxy() && shouldUseStreamHints(outbound) {
 		return newDeferredHintConn(outbound, ip.String(), port), nil
 	}
 	if isProxyOutbound(outbound) && TCPDialer != nil {
@@ -570,18 +561,19 @@ func dialDNSQUIC(ctx context.Context, address, serverName, defaultPort string) (
 	remoteAddr := &net.UDPAddr{IP: ip, Port: port, Zone: zone}
 
 	var pconn net.PacketConn
-	if isTunnelOutbound(outbound) {
+	if isDirectTunnelOutbound(outbound) {
 		if ap, ok := tunnelAddrPort(outbound, ip, port); ok {
-			if outbound.Tunnel == nil {
+			ep := outbound.TunnelEndpoint()
+			if ep == nil {
 				return nil, nil, errors.New("tunnel outbound not initialized")
 			}
-			conn, err := outbound.Tunnel.DialUDP(ap)
+			conn, err := ep.DialUDP(ap)
 			if err != nil {
 				return nil, nil, err
 			}
 			pconn = &connectedPacketConn{Conn: conn, peer: remoteAddr}
 		}
-	} else if outbound != nil && outbound.SupportsConnectUDP() && UDPDialer != nil {
+	} else if outbound != nil && (outbound.SupportsConnectUDP() || outbound.Protocol == config.ProtocolNAT64) && UDPDialer != nil {
 		conn, err := UDPDialer(outbound, ip.String(), port)
 		if err != nil {
 			return nil, nil, err
@@ -604,9 +596,77 @@ func dialDNSQUIC(ctx context.Context, address, serverName, defaultPort string) (
 	return pconn, remoteAddr, nil
 }
 
-// OpenOuterQUICPacketConn resolves host:port through profiles/DNS cache and opens
-// a UDP PacketConn for an outer QUIC proxy or tunnel connection, applying any matching
-// device binding and QUIC Initial options while avoiding recursion into QUIC outbounds.
+func lookupExplicitDeviceOutbound(device string) (*config.Outbound, bool, error) {
+	if !strings.HasPrefix(device, "@") {
+		return nil, false, nil
+	}
+	ob := config.GetOutboundByName(strings.TrimPrefix(device, "@"))
+	if ob == nil {
+		return nil, true, fmt.Errorf("unknown outer outbound %q", device)
+	}
+	return ob, true, nil
+}
+
+func isOuterTCPRecursive(ob *config.Outbound) bool {
+	return ob != nil && (ob.UsesConnectIPTunnel() || ob.IsHTTP2Proxy() || ob.IsHTTP3Proxy())
+}
+
+func mergeOuterTCPOpts(dst *config.Outbound, opts masque.OuterTCPConfig) {
+	if dst.MTU == 0 {
+		dst.MTU = opts.MTU
+	}
+	if dst.TTL == 0 {
+		dst.TTL = opts.TTL
+	}
+	if dst.MaxTTL == 0 {
+		dst.MaxTTL = opts.MaxTTL
+	}
+	if dst.Timeout == 0 || dst.Timeout == 65535 {
+		dst.Timeout = opts.Timeout
+	}
+	if dst.Hints.TCP&(config.TCPHintModify|config.TCPHintDF|config.TCPHintSYNX2) == 0 {
+		dst.Hints.TCP |= opts.TCPHint
+	}
+	if dst.Hints.TLS&config.TLSHintRecordFrag == 0 {
+		dst.Hints.TLS |= opts.TLSHint & config.TLSHintRecordFrag
+	}
+}
+
+func dialOuterUDPProxy(outerOb *config.Outbound, host string, port int, resolvedIP net.IP, zone string) (net.PacketConn, *net.UDPAddr, error) {
+	if UDPDialer == nil {
+		return nil, nil, errors.New("UDP dialer not initialized")
+	}
+	targetHost := host
+	var remoteAddr *net.UDPAddr
+	if resolvedIP != nil {
+		targetHost = resolvedIP.String()
+		remoteAddr = &net.UDPAddr{IP: resolvedIP, Port: port, Zone: zone}
+	} else if parsed := net.ParseIP(host); parsed != nil {
+		remoteAddr = &net.UDPAddr{IP: parsed, Port: port}
+	} else if outerOb.Protocol == config.ProtocolSOCKS5 && outerOb.DNS != nil {
+		_, ips := NSLookup(outerOb, host, 0)
+		if len(ips) == 0 {
+			return nil, nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		targetHost = ips[0].String()
+		remoteAddr = &net.UDPAddr{IP: ips[0], Port: port}
+	} else {
+		// Remote domain resolution on the UDP proxy (e.g. SOCKS5 ATYP=0x03 or CONNECT-UDP).
+		// connectedPacketConn returns this synthetic peer addr for ReadFrom matching.
+		remoteAddr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+	}
+	conn, err := UDPDialer(outerOb, targetHost, port)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &connectedPacketConn{Conn: conn, peer: remoteAddr}, remoteAddr, nil
+}
+
+// OpenOuterQUICPacketConn resolves host:port through profiles/DNS cache (or an explicit
+// "@<outbound>" device reference) and opens a UDP PacketConn for an outer QUIC proxy
+// or tunnel connection, applying device binding and QUIC Initial options when backed
+// by a host NIC or userspace tunnel (never re-applying packet modification on top of
+// an application-layer proxy).
 func OpenOuterQUICPacketConn(
 	ctx context.Context,
 	host string,
@@ -615,25 +675,49 @@ func OpenOuterQUICPacketConn(
 	quicOpts quic.WriteOptions,
 	quicFrag bool,
 ) (net.PacketConn, *net.UDPAddr, error) {
-	address := net.JoinHostPort(host, strconv.Itoa(port))
-	outerOb := matchDNSOutbound(address, host, nil)
-	if isQUICOutbound(outerOb) {
-		outerOb = nil
+	outerOb, explicit, err := lookupExplicitDeviceOutbound(device)
+	if err != nil {
+		return nil, nil, err
 	}
-	preferIPv6 := isProto41TunnelOutbound(outerOb) ||
+	if explicit {
+		if !outerOb.SupportsOuterUDP() {
+			return nil, nil, fmt.Errorf("outer outbound %q does not support UDP/QUIC", device)
+		}
+		device = ""
+	}
+
+	address := net.JoinHostPort(host, strconv.Itoa(port))
+	if !explicit {
+		outerOb = matchDNSOutbound(address, host, nil)
+		if isQUICOutbound(outerOb) {
+			outerOb = nil
+		}
+	}
+
+	if outerOb != nil && outerOb.IsProxyProtocol() && outerOb.SupportsOuterUDP() {
+		return dialOuterUDPProxy(outerOb, host, port, nil, "")
+	}
+
+	preferIPv6 := isDirectProto41Outbound(outerOb) ||
 		(outerOb != nil && outerOb.Hints.IP&config.IPHintIPv6 != 0 && outerOb.Hints.IP&config.IPHintIPv4 == 0)
 
 	ip, zone, err := resolveDNSIP(ctx, host, preferIPv6)
 	if err != nil {
 		return nil, nil, err
 	}
-	if matched := matchDNSOutbound(address, host, ip); matched != nil && !isQUICOutbound(matched) {
-		outerOb = matched
+	if !explicit {
+		if matched := matchDNSOutbound(address, host, ip); matched != nil && !isQUICOutbound(matched) {
+			outerOb = matched
+		}
+	}
+
+	if outerOb != nil && outerOb.IsProxyProtocol() && outerOb.SupportsOuterUDP() {
+		return dialOuterUDPProxy(outerOb, host, port, ip, zone)
 	}
 
 	remoteAddr := &net.UDPAddr{IP: ip, Port: port, Zone: zone}
 	if device == "" && outerOb != nil {
-		device = outerOb.Device
+		device = outerOb.PhysicalDevice()
 	}
 	if !quicFrag && quicOpts == (quic.WriteOptions{}) && outerOb != nil && outerOb.Hints.QUIC&config.QUICHintModify != 0 {
 		quicOpts = outerOb.QUICWriteOptions()
@@ -641,17 +725,24 @@ func OpenOuterQUICPacketConn(
 	}
 
 	var pconn net.PacketConn
-	if isProto41TunnelOutbound(outerOb) {
+	if isDirectTunnelOutbound(outerOb) {
 		if ap, ok := tunnelAddrPort(outerOb, ip, port); ok {
-			if outerOb.Tunnel == nil {
+			ep := outerOb.TunnelEndpoint()
+			if ep == nil {
 				return nil, nil, errors.New("tunnel outbound not initialized")
 			}
-			conn, err := outerOb.Tunnel.DialUDP(ap)
+			conn, err := ep.DialUDP(ap)
 			if err != nil {
 				return nil, nil, err
 			}
 			pconn = &connectedPacketConn{Conn: conn, peer: remoteAddr}
 		}
+	} else if outerOb != nil && (outerOb.Protocol == config.ProtocolNAT64 || outerOb.Protocol == config.ProtocolRedirect) && UDPDialer != nil {
+		conn, err := UDPDialer(outerOb, ip.String(), port)
+		if err != nil {
+			return nil, nil, err
+		}
+		pconn = &connectedPacketConn{Conn: conn, peer: remoteAddr}
 	}
 	if pconn == nil {
 		network := "udp6"
@@ -677,50 +768,93 @@ func OpenOuterQUICPacketConn(
 	return pconn, remoteAddr, nil
 }
 
-// OpenOuterTCPConn resolves host:port through profiles/DNS cache and opens an
-// outer TCP/stream connection for an HTTP/2 proxy or CONNECT-IP tunnel, applying matching
-// TCP/TLS hints from either opts or the matched outer outbound while
-// avoiding recursion into connect-ip or HTTP outbounds.
+// OpenOuterTCPConn resolves host:port through profiles/DNS cache (or an explicit
+// "@<outbound>" device reference) and opens an outer TCP/stream connection for an
+// HTTP/1.1, HTTP/2, or CONNECT-IP outbound, applying TCP/TLS hints only on physical
+// NIC or userspace-tunnel hops (never re-applying packet modification on top of an
+// application-layer proxy).
 func OpenOuterTCPConn(
 	ctx context.Context,
 	host string,
 	port int,
 	opts masque.OuterTCPConfig,
 ) (net.Conn, error) {
-	address := net.JoinHostPort(host, strconv.Itoa(port))
-	outerOb := matchDNSOutbound(address, host, nil)
-	if outerOb != nil && (outerOb.Protocol == config.ProtocolConnectIP || outerOb.Protocol == config.ProtocolHTTP) {
-		outerOb = nil
+	outerOb, explicit, err := lookupExplicitDeviceOutbound(opts.Device)
+	if err != nil {
+		return nil, err
 	}
-	preferIPv6 := isProto41TunnelOutbound(outerOb) ||
+	physDevice := opts.Device
+	if explicit {
+		physDevice = ""
+	}
+
+	address := net.JoinHostPort(host, strconv.Itoa(port))
+	if !explicit {
+		outerOb = matchDNSOutbound(address, host, nil)
+		if isOuterTCPRecursive(outerOb) {
+			outerOb = nil
+		}
+	}
+
+	if outerOb != nil && outerOb.IsProxyProtocol() {
+		if TCPDialer == nil {
+			return nil, errors.New("TCP dialer not initialized")
+		}
+		return TCPDialer(outerOb, host, port, nil, 0, 0)
+	}
+
+	preferIPv6 := isDirectProto41Outbound(outerOb) ||
 		(outerOb != nil && outerOb.Hints.IP&config.IPHintIPv6 != 0 && outerOb.Hints.IP&config.IPHintIPv4 == 0)
 
 	ip, zone, err := resolveDNSIP(ctx, host, preferIPv6)
 	if err != nil {
 		return nil, err
 	}
-	if matched := matchDNSOutbound(address, host, ip); matched != nil && matched.Protocol != config.ProtocolConnectIP && matched.Protocol != config.ProtocolHTTP {
-		outerOb = matched
-	}
-
-	if isProto41TunnelOutbound(outerOb) {
-		if ap, ok := tunnelAddrPort(outerOb, ip, port); ok {
-			if outerOb.Tunnel == nil {
-				return nil, errors.New("tunnel outbound not initialized")
-			}
-			if shouldUseStreamHints(outerOb) {
-				return newDeferredHintConn(outerOb, ip.String(), port), nil
-			}
-			return outerOb.Tunnel.DialTCP(ctx, ap)
+	if !explicit {
+		if matched := matchDNSOutbound(address, host, ip); matched != nil && !isOuterTCPRecursive(matched) {
+			outerOb = matched
 		}
 	}
-	if isProxyOutbound(outerOb) && TCPDialer != nil {
+
+	if outerOb != nil && (outerOb.IsProxyProtocol() || outerOb.Protocol == config.ProtocolNAT64 || outerOb.Protocol == config.ProtocolRedirect) && TCPDialer != nil {
 		return TCPDialer(outerOb, ip.String(), port, nil, 0, 0)
+	}
+
+	if isDirectTunnelOutbound(outerOb) {
+		if ap, ok := tunnelAddrPort(outerOb, ip, port); ok {
+			ep := outerOb.TunnelEndpoint()
+			if ep == nil {
+				return nil, errors.New("tunnel outbound not initialized")
+			}
+			dialOb := *outerOb
+			if opts.MTU != 0 {
+				dialOb.MTU = opts.MTU
+			}
+			if opts.TTL != 0 {
+				dialOb.TTL = opts.TTL
+			}
+			if opts.MaxTTL != 0 {
+				dialOb.MaxTTL = opts.MaxTTL
+			}
+			if opts.Timeout != 0 && opts.Timeout != 65535 {
+				dialOb.Timeout = opts.Timeout
+			}
+			if opts.TCPHint&(config.TCPHintModify|config.TCPHintDF|config.TCPHintSYNX2) != 0 {
+				dialOb.Hints.TCP = opts.TCPHint
+			}
+			if opts.TLSHint&config.TLSHintRecordFrag != 0 {
+				dialOb.Hints.TLS = (dialOb.Hints.TLS &^ config.TLSHintRecordFrag) | (opts.TLSHint & config.TLSHintRecordFrag)
+			}
+			if shouldUseStreamHints(&dialOb) {
+				return newDeferredHintConn(&dialOb, ip.String(), port), nil
+			}
+			return ep.DialTCP(ctx, ap)
+		}
 	}
 
 	directOb := &config.Outbound{
 		Protocol: config.ProtocolDirect,
-		Device:   opts.Device,
+		Device:   physDevice,
 		MTU:      opts.MTU,
 		TTL:      opts.TTL,
 		MaxTTL:   opts.MaxTTL,
@@ -732,26 +866,16 @@ func OpenOuterTCPConn(
 	}
 	if outerOb != nil {
 		if directOb.Device == "" {
-			directOb.Device = outerOb.Device
+			directOb.Device = outerOb.PhysicalDevice()
 		}
-		if directOb.MTU == 0 {
-			directOb.MTU = outerOb.MTU
-		}
-		if directOb.TTL == 0 {
-			directOb.TTL = outerOb.TTL
-		}
-		if directOb.MaxTTL == 0 {
-			directOb.MaxTTL = outerOb.MaxTTL
-		}
-		if directOb.Timeout == 0 || directOb.Timeout == 65535 {
-			directOb.Timeout = outerOb.Timeout
-		}
-		if directOb.Hints.TCP&(config.TCPHintModify|config.TCPHintDF|config.TCPHintSYNX2) == 0 {
-			directOb.Hints.TCP |= outerOb.Hints.TCP
-		}
-		if directOb.Hints.TLS&config.TLSHintRecordFrag == 0 {
-			directOb.Hints.TLS |= outerOb.Hints.TLS & config.TLSHintRecordFrag
-		}
+		mergeOuterTCPOpts(directOb, masque.OuterTCPConfig{
+			MTU:     outerOb.MTU,
+			TTL:     outerOb.TTL,
+			MaxTTL:  outerOb.MaxTTL,
+			Timeout: outerOb.Timeout,
+			TCPHint: outerOb.Hints.TCP,
+			TLSHint: outerOb.Hints.TLS,
+		})
 	}
 	if directOb.Timeout == 0 || directOb.Timeout == 65535 {
 		directOb.Timeout = 10000
@@ -820,7 +944,7 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 		ipv6 := ipHint&config.IPHintIPv6 != 0
 		if outbound.Protocol == config.ProtocolNAT64 {
 			qtype = 1
-		} else if outbound.Protocol == config.Protocol6in4 || outbound.Protocol == config.Protocol6to4 {
+		} else if outbound.UsesProto41Tunnel() {
 			qtype = 28
 		} else if ipv4 == ipv6 {
 			ch := make(chan []net.IP, 1)
@@ -1179,7 +1303,23 @@ func GetRemoteAddresses(outbound *config.Outbound, host string, port int) ([]*ne
 				return nil, err
 			}
 		}
-		ob, _ := config.DefaultProfile.GetOutbound(proxyHost)
+		var ob *config.Outbound
+		if config.DefaultProfile != nil {
+			ob, _ = config.DefaultProfile.GetOutbound(proxyHost)
+		}
+		if (ob == nil || ob == config.DefaultOutbound) && outbound.UsesTunnel() {
+			for cur := outbound; cur != nil; cur = cur.DeviceOutbound {
+				if cur.DNS != nil {
+					ob = cur
+					break
+				}
+			}
+			if ob == nil || ob == config.DefaultOutbound {
+				ob = outbound.TunnelBase()
+			}
+		} else if ob == nil {
+			ob = config.DefaultOutbound
+		}
 		return ResolveTCPAddrs(ob, proxyHost, proxyPort)
 	}
 }

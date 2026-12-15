@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -26,7 +27,9 @@ import (
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/dns"
 	"github.com/macronut/phantomsocks/internal/proxy"
+	"github.com/macronut/phantomsocks/internal/proxy/dnsproxy"
 	"github.com/macronut/phantomsocks/internal/quic"
+	"github.com/macronut/phantomsocks/internal/resolver"
 )
 
 const (
@@ -46,21 +49,14 @@ const (
 
 	defaultUDPIdleTimeout    = 2 * time.Minute
 	defaultUDPSetupTimeout   = 15 * time.Second
+	defaultDNSUDPIdleTimeout = 5 * time.Second
 	defaultUDPMaxSessions    = 1024
 	defaultUDPMaxDialWorkers = 64
-)
 
-// StackConfig customizes forwarding callbacks and resource limits for Stack.
-// Zero values select production defaults wired into internal/proxy.
-type StackConfig struct {
-	TCPHandler        func(conn net.Conn, dst *net.TCPAddr)
-	UDPTargetResolver func(dst *net.UDPAddr) (string, *config.Outbound)
-	UDPDialer         func(outbound *config.Outbound, host string, port int, deadline time.Time) (net.Conn, error)
-	UDPIdleTimeout    time.Duration
-	UDPSetupTimeout   time.Duration
-	UDPMaxSessions    int
-	UDPMaxDialWorkers int
-}
+	dnsPort = 53
+	// dnsUDPPacketSize covers standard EDNS0 UDP DNS payloads.
+	dnsUDPPacketSize = 4096
+)
 
 // Stack bridges a gVisor LinkEndpoint (backed by a TUN device or test channel)
 // to phantomsocks TCP and UDP outbound forwarding.
@@ -96,6 +92,18 @@ func NewStack(ep stack.LinkEndpoint, cfg StackConfig) (*Stack, error) {
 	}
 	if cfg.UDPDialer == nil {
 		cfg.UDPDialer = proxy.DialUDPWithDeadline
+	}
+	if cfg.DNSAddr.IsValid() {
+		cfg.DNSAddr = cfg.DNSAddr.Unmap()
+		if cfg.DNSUDPHandler == nil {
+			cfg.DNSUDPHandler = func(req []byte) []byte {
+				_, resp := resolver.NSRequest(req, true)
+				return resp
+			}
+		}
+		if cfg.DNSTCPHandler == nil {
+			cfg.DNSTCPHandler = dnsproxy.ServeTCP
+		}
 	}
 	if cfg.UDPIdleTimeout <= 0 {
 		cfg.UDPIdleTimeout = defaultUDPIdleTimeout
@@ -278,6 +286,17 @@ func (ts *Stack) handleTCPForward(r *tcp.ForwarderRequest) {
 		return
 	}
 
+	if ts.isVirtualDNS(dstIP, id.Local.Port()) {
+		ts.wg.Add(1)
+		go func() {
+			defer ts.wg.Done()
+			defer ts.untrackConn(conn)
+			defer conn.Close()
+			ts.cfg.DNSTCPHandler(conn)
+		}()
+		return
+	}
+
 	dstAddr := &net.TCPAddr{
 		IP:   net.IP(dstIP.AsSlice()),
 		Port: int(id.Local.Port()),
@@ -290,6 +309,10 @@ func (ts *Stack) handleTCPForward(r *tcp.ForwarderRequest) {
 		defer conn.Close()
 		ts.cfg.TCPHandler(conn, dstAddr)
 	}()
+}
+
+func (ts *Stack) isVirtualDNS(dstIP netip.Addr, dstPort uint16) bool {
+	return dstPort == dnsPort && ts.cfg.DNSAddr.IsValid() && dstIP == ts.cfg.DNSAddr
 }
 
 func (ts *Stack) handleUDPForward(r *udp.ForwarderRequest) bool {
@@ -330,6 +353,12 @@ func (ts *Stack) handleUDPForward(r *udp.ForwarderRequest) bool {
 		return false
 	}
 
+	if ts.isVirtualDNS(dstIP, id.Local.Port()) {
+		ts.wg.Add(1)
+		go ts.runDNSUDPSession(localConn)
+		return true
+	}
+
 	srcAddr := &net.UDPAddr{
 		IP:   net.IP(srcIP.AsSlice()),
 		Port: int(id.Remote.Port()),
@@ -342,6 +371,29 @@ func (ts *Stack) handleUDPForward(r *udp.ForwarderRequest) bool {
 	ts.wg.Add(1)
 	go ts.runUDPSession(localConn, srcAddr, dstAddr)
 	return true
+}
+
+func (ts *Stack) runDNSUDPSession(localConn *gonet.UDPConn) {
+	defer ts.wg.Done()
+	defer ts.releaseUDPSession(localConn)
+	defer localConn.Close()
+
+	idleTimeout := min(defaultDNSUDPIdleTimeout, ts.cfg.UDPIdleTimeout)
+	buf := make([]byte, dnsUDPPacketSize)
+	for {
+		_ = localConn.SetReadDeadline(time.Now().Add(idleTimeout))
+		n, err := localConn.Read(buf)
+		if err != nil || n == 0 {
+			return
+		}
+		resp := ts.cfg.DNSUDPHandler(bytes.Clone(buf[:n]))
+		if len(resp) == 0 {
+			continue
+		}
+		if _, err := localConn.Write(resp); err != nil {
+			return
+		}
+	}
 }
 
 func (ts *Stack) releaseUDPSession(localConn io.Closer) {

@@ -4,7 +4,7 @@ import "log/slog"
 
 // ServiceConfig is the top-level JSON configuration for phantomsocks.
 type ServiceConfig struct {
-	VirtualAddrPrefix int    `json:"vaddrprefix,omitempty"`
+	VirtualAddrPrefix string `json:"vaddrprefix,omitempty"`
 	SystemProxy       string `json:"proxy,omitempty"`
 	HostsFile         string `json:"hosts,omitempty"`
 

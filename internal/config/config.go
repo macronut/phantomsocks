@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/bits"
 	"net"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -177,13 +178,137 @@ type Outbound struct {
 	TTL    byte
 	MaxTTL byte
 
-	Protocol      byte
-	Address       string
-	Authorization string
-	Tunnel        tunnel.Endpoint
+	Protocol       byte
+	Address        string
+	Authorization  string
+	DeviceOutbound *Outbound
+	Tunnel         tunnel.Endpoint
 
 	Timeout  uint16
 	Fallback *Outbound
+}
+
+// PhysicalDevice returns the OS network interface name for outbound, or "" when
+// Device references another outbound via the OpenWrt-style "@<name>" syntax.
+func (outbound *Outbound) PhysicalDevice() string {
+	if outbound == nil || strings.HasPrefix(outbound.Device, "@") {
+		return ""
+	}
+	return outbound.Device
+}
+
+// TunnelBase returns the underlying tunnel outbound (6in4, 6to4, or connect-ip)
+// whose userspace IP stack outbound directly shares, or nil when outbound uses
+// host sockets or sits above an application-layer proxy / outer-transport hop.
+func (outbound *Outbound) TunnelBase() *Outbound {
+	if outbound == nil {
+		return nil
+	}
+	switch outbound.Protocol {
+	case Protocol6in4, Protocol6to4, ProtocolConnectIP:
+		return outbound
+	}
+	if outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy() {
+		return nil
+	}
+	seen := make(map[*Outbound]struct{}, 4)
+	seen[outbound] = struct{}{}
+	for cur := outbound.DeviceOutbound; cur != nil; cur = cur.DeviceOutbound {
+		if _, dup := seen[cur]; dup {
+			return nil
+		}
+		seen[cur] = struct{}{}
+		switch cur.Protocol {
+		case Protocol6in4, Protocol6to4, ProtocolConnectIP:
+			return cur
+		case ProtocolDirect:
+			continue
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// TunnelEndpoint returns the active tunnel.Endpoint backing outbound, if any.
+func (outbound *Outbound) TunnelEndpoint() tunnel.Endpoint {
+	if base := outbound.TunnelBase(); base != nil {
+		return base.Tunnel
+	}
+	return nil
+}
+
+// UsesTunnel reports whether outbound routes traffic through a userspace tunnel
+// (either directly or via an "@<outbound>" device reference).
+func (outbound *Outbound) UsesTunnel() bool {
+	return outbound.TunnelBase() != nil
+}
+
+// UsesProto41Tunnel reports whether outbound is backed by a 6in4 or 6to4 tunnel.
+func (outbound *Outbound) UsesProto41Tunnel() bool {
+	base := outbound.TunnelBase()
+	return base != nil && (base.Protocol == Protocol6in4 || base.Protocol == Protocol6to4)
+}
+
+// UsesConnectIPTunnel reports whether outbound is backed by an RFC 9484 connect-ip tunnel.
+func (outbound *Outbound) UsesConnectIPTunnel() bool {
+	base := outbound.TunnelBase()
+	return base != nil && base.Protocol == ProtocolConnectIP
+}
+
+// TunnelAcceptsAddr reports whether ip is a valid destination address for outbound's backing tunnel.
+func (outbound *Outbound) TunnelAcceptsAddr(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	if outbound.UsesConnectIPTunnel() {
+		ipHint := outbound.Hints.IP & (IPHintIPv4 | IPHintIPv6)
+		if ipHint == 0 {
+			return true
+		}
+		if ip.Is4() {
+			return ipHint&IPHintIPv4 != 0
+		}
+		return ipHint&IPHintIPv6 != 0
+	}
+	return ip.Is6()
+}
+
+// IsProxyProtocol reports whether outbound speaks an upstream proxy handshake protocol.
+func (outbound *Outbound) IsProxyProtocol() bool {
+	return outbound != nil && (outbound.Protocol == ProtocolHTTP ||
+		outbound.Protocol == ProtocolSOCKS4 ||
+		outbound.Protocol == ProtocolSOCKS5)
+}
+
+// UsesOuterTransport reports whether outbound opens its own outer TCP/QUIC transport
+// (connect-ip, HTTP/2 proxy, or HTTP/3 proxy), where "@<outbound>" selects the outer hop.
+func (outbound *Outbound) UsesOuterTransport() bool {
+	return outbound != nil && (outbound.Protocol == ProtocolConnectIP ||
+		outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy())
+}
+
+// UsesProxyDevice reports whether outbound's "@<outbound>" device references an
+// application-layer proxy outbound (rather than directly sharing a userspace tunnel).
+func (outbound *Outbound) UsesProxyDevice() bool {
+	return outbound != nil && outbound.DeviceOutbound != nil && outbound.DeviceOutbound.IsProxyProtocol()
+}
+
+// SupportsOuterUDP reports whether outbound can carry UDP datagrams for an outer
+// QUIC / HTTP/3 connection (or SOCKS5 UDP relay).
+func (outbound *Outbound) SupportsOuterUDP() bool {
+	if outbound == nil {
+		return false
+	}
+	switch outbound.Protocol {
+	case ProtocolDirect, ProtocolRedirect, ProtocolNAT64, Protocol6in4, Protocol6to4, ProtocolConnectIP, ProtocolSOCKS5:
+		return true
+	case ProtocolHTTP:
+		return outbound.SupportsConnectUDP()
+	default:
+		return false
+	}
 }
 
 func protocolName(protocol byte) string {
@@ -506,6 +631,25 @@ func CloseOutbounds() {
 	for _, fn := range outboundClose {
 		fn()
 	}
+	outboundClose = nil
+}
+
+// Reset shuts down active outbounds and clears all global DNS, outbound, and
+// profile routing state so a host process (such as Android) can cleanly restart.
+func Reset() {
+	CloseOutbounds()
+	DefaultProfile = nil
+	DefaultOutbound = nil
+	outboundsMap = nil
+	dnsMap = nil
+	dns.Reset()
+}
+
+// ResetProfile clears loaded routing rules and DNS cache/FakeIP mappings while
+// preserving configured DNS upstreams and outbounds for hot rule reloads.
+func ResetProfile() {
+	DefaultProfile = new(Profile)
+	dns.Reset()
 }
 
 // CreateOutbounds initializes outbound routes and starts the connection monitor.
@@ -513,6 +657,170 @@ func CreateOutbounds(outbounds []OutboundConfig) []string {
 	devices := ConfigureOutbounds(outbounds)
 	go packet.Current().StartMonitor(devices)
 	return devices
+}
+
+func parseOutboundHints(raw string, hintMap map[string]Hints) Hints {
+	var hints Hints
+	for h := range strings.SplitSeq(raw, ",") {
+		if h == "" {
+			continue
+		}
+		if v, ok := hintMap[h]; ok {
+			hints.Merge(v)
+		} else {
+			slog.Warn("unsupported hint", "hint", h)
+		}
+	}
+	return hints
+}
+
+func resolveOutboundDNS(raw string) *dns.Upstream {
+	if raw == "" {
+		return nil
+	}
+	if u, ok := dnsMap[raw]; ok {
+		return u
+	}
+	if strings.Contains(raw, "://") {
+		if dnsMap == nil {
+			dnsMap = make(map[string]*dns.Upstream)
+		}
+		if u, err := dns.NewUpstream(raw, "", raw); err == nil {
+			dnsMap[raw] = u
+			return u
+		} else {
+			slog.Warn("invalid dns", "dns", raw, "err", err)
+		}
+		return nil
+	}
+	slog.Warn("unknown dns", "dns", raw)
+	return nil
+}
+
+func applyBasicProtocol(cfg OutboundConfig, outbound *Outbound) {
+	switch cfg.Protocol {
+	case "", "direct":
+		outbound.Protocol = ProtocolDirect
+	case "redirect":
+		outbound.Protocol = ProtocolRedirect
+	case "nat64":
+		outbound.Protocol = ProtocolNAT64
+	case "http", "https", "http2", "h2", "http3", "h3":
+		outbound.Protocol = ProtocolHTTP
+		switch cfg.Protocol {
+		case "https":
+			if outbound.Hints.HTTP&(HTTPHintHTTPS|HTTPHintHTTP2|HTTPHintHTTP3) == 0 {
+				outbound.Hints.HTTP |= HTTPHintHTTPS
+			}
+		case "http2", "h2":
+			if outbound.Hints.HTTP&(HTTPHintHTTP2|HTTPHintHTTP3) == 0 {
+				outbound.Hints.HTTP |= HTTPHintHTTP2
+			}
+		case "http3", "h3":
+			outbound.Hints.HTTP |= HTTPHintHTTP3
+		}
+		if cfg.Username != "" || cfg.Password != "" {
+			outbound.Authorization = "Basic " + base64.StdEncoding.EncodeToString(
+				fmt.Appendf(nil, "%s:%s", cfg.Username, cfg.Password),
+			)
+		}
+	case "socks4":
+		outbound.Protocol = ProtocolSOCKS4
+	case "socks5", "socks":
+		outbound.Protocol = ProtocolSOCKS5
+		if auth, err := socks5.EncodeAuth(cfg.Username, cfg.Password); err != nil {
+			slog.Warn("invalid socks5 credentials, ignoring", "outbound", cfg.Name, "err", err)
+		} else {
+			outbound.Authorization = auth
+		}
+	}
+}
+
+func newBaseOutbound(cfg OutboundConfig, dnsUpstream *dns.Upstream, hints Hints) *Outbound {
+	ob := &Outbound{
+		Device:  cfg.Device,
+		DNS:     dnsUpstream,
+		Hints:   hints,
+		MTU:     uint16(cfg.MTU),
+		TTL:     byte(cfg.TTL),
+		MaxTTL:  byte(cfg.MaxTTL),
+		Address: cfg.Address,
+		Timeout: 65535,
+	}
+	if cfg.Timeout > 0 {
+		ob.Timeout = uint16(cfg.Timeout)
+	}
+	return ob
+}
+
+func initConnectIPOutbound(cfg OutboundConfig, outbound *Outbound, backend packet.Backend) {
+	outbound.Protocol = ProtocolConnectIP
+	if cfg.Username != "" || cfg.Password != "" {
+		outbound.Authorization = "Basic " + base64.StdEncoding.EncodeToString(
+			fmt.Appendf(nil, "%s:%s", cfg.Username, cfg.Password),
+		)
+	}
+	hints := outbound.Hints
+	useHTTP2 := outbound.ConnectIPUsesHTTP2()
+	if useHTTP2 && hints.TCP&TCPHintFake != 0 && outbound.Device == "" {
+		outbound.Device = backend.DefaultDevice()
+	}
+	reqIPv4 := hints.IP&IPHintIPv4 != 0
+	reqIPv6 := hints.IP&IPHintIPv6 != 0
+	if !reqIPv4 && !reqIPv6 {
+		has4 := cfg.Tunnel != nil && strings.TrimSpace(cfg.Tunnel.IP4Addr) != ""
+		has6 := cfg.Tunnel != nil && strings.TrimSpace(cfg.Tunnel.IP6Addr) != ""
+		switch {
+		case has4 && !has6:
+			reqIPv4 = true
+		case has6 && !has4:
+			reqIPv6 = true
+		default:
+			reqIPv4 = true
+			reqIPv6 = true
+		}
+		if reqIPv4 {
+			outbound.Hints.IP |= IPHintIPv4
+		}
+		if reqIPv6 {
+			outbound.Hints.IP |= IPHintIPv6
+		}
+	}
+	var timeout time.Duration
+	if cfg.Timeout > 0 {
+		timeout = time.Millisecond * time.Duration(cfg.Timeout)
+	}
+	ep, err := masque.NewConnectIP(masque.ConnectIPConfig{
+		Name:          cfg.Name,
+		Address:       cfg.Address,
+		Device:        outbound.Device,
+		MTU:           cfg.MTU,
+		Authorization: outbound.Authorization,
+		Insecure:      hints.TLS&TLSHintInsecure != 0,
+		HTTP2:         hints.HTTP&HTTPHintHTTP2 != 0,
+		HTTP3:         hints.HTTP&HTTPHintHTTP3 != 0,
+		IPv4:          reqIPv4,
+		IPv6:          reqIPv6,
+		KeepAlive:     hints.TCP&TCPHintKeepAlive != 0,
+		Timeout:       timeout,
+		QUICOptions:   outbound.QUICWriteOptions(),
+		QUICFragment:  hints.QUIC&QUICHintFrag != 0,
+		OuterTCP: masque.OuterTCPConfig{
+			Device:  outbound.Device,
+			MTU:     outbound.MTU,
+			TTL:     outbound.TTL,
+			MaxTTL:  outbound.MaxTTL,
+			Timeout: outbound.Timeout,
+			TCPHint: outbound.Hints.TCP,
+			TLSHint: outbound.Hints.TLS,
+		},
+		Settings: cfg.Tunnel,
+	})
+	if err != nil {
+		slog.Error("init connect-ip outbound failed", "outbound", cfg.Name, "err", err)
+	} else {
+		outbound.Tunnel = ep
+	}
 }
 
 // ConfigureOutbounds builds the routes without launching a packet monitor.
@@ -525,9 +833,20 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 	backendHints := backend.Hints()
 	tunnelHints := packet.TunnelHints()
 	connectIPHints := packet.ConnectIPHints()
+	proxyDeviceHints := packet.ProxyDeviceHints()
 
-	var devices []string
+	var (
+		devices     []string
+		deferredRef []OutboundConfig
+	)
+
+	// Pass 1: build concrete outbounds (non-"@<name>" device).
 	for _, cfg := range outbounds {
+		if strings.HasPrefix(cfg.Device, "@") {
+			deferredRef = append(deferredRef, cfg)
+			continue
+		}
+
 		isProto41Tunnel := cfg.Protocol == "6in4" || cfg.Protocol == "6to4"
 		isConnectIP := cfg.Protocol == "connect-ip"
 		isTunnel := isProto41Tunnel || isConnectIP
@@ -537,93 +856,11 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 		} else if isConnectIP {
 			hintMap = connectIPHints
 		}
-		var hints Hints
-		for h := range strings.SplitSeq(cfg.Hint, ",") {
-			if h == "" {
-				continue
-			}
-			if v, ok := hintMap[h]; ok {
-				hints.Merge(v)
-			} else {
-				slog.Warn("unsupported hint", "hint", h)
-			}
-		}
 
-		var dnsUpstream *dns.Upstream
-		if cfg.DNS != "" {
-			if u, ok := dnsMap[cfg.DNS]; ok {
-				dnsUpstream = u
-			} else if strings.Contains(cfg.DNS, "://") {
-				if dnsMap == nil {
-					dnsMap = make(map[string]*dns.Upstream)
-				}
-				if u, err := dns.NewUpstream(cfg.DNS, "", cfg.DNS); err == nil {
-					dnsMap[cfg.DNS] = u
-					dnsUpstream = u
-				} else {
-					slog.Warn("invalid dns", "dns", cfg.DNS, "err", err)
-				}
-			} else {
-				slog.Warn("unknown dns", "dns", cfg.DNS)
-			}
-		}
-
-		outbound := &Outbound{
-			Device:  cfg.Device,
-			DNS:     dnsUpstream,
-			Hints:   hints,
-			MTU:     uint16(cfg.MTU),
-			TTL:     byte(cfg.TTL),
-			MaxTTL:  byte(cfg.MaxTTL),
-			Address: cfg.Address,
-			Timeout: 65535,
-		}
-
-		if cfg.Fallback != "" {
-			if fallback, ok := outboundsMap[cfg.Fallback]; ok {
-				outbound.Fallback = fallback
-			}
-		}
-
-		if cfg.Timeout > 0 {
-			outbound.Timeout = uint16(cfg.Timeout)
-		}
+		hints := parseOutboundHints(cfg.Hint, hintMap)
+		outbound := newBaseOutbound(cfg, resolveOutboundDNS(cfg.DNS), hints)
 
 		switch cfg.Protocol {
-		case "direct":
-			outbound.Protocol = ProtocolDirect
-		case "redirect":
-			outbound.Protocol = ProtocolRedirect
-		case "nat64":
-			outbound.Protocol = ProtocolNAT64
-		case "http", "https", "http2", "h2", "http3", "h3":
-			outbound.Protocol = ProtocolHTTP
-			switch cfg.Protocol {
-			case "https":
-				if outbound.Hints.HTTP&(HTTPHintHTTPS|HTTPHintHTTP2|HTTPHintHTTP3) == 0 {
-					outbound.Hints.HTTP |= HTTPHintHTTPS
-				}
-			case "http2", "h2":
-				if outbound.Hints.HTTP&(HTTPHintHTTP2|HTTPHintHTTP3) == 0 {
-					outbound.Hints.HTTP |= HTTPHintHTTP2
-				}
-			case "http3", "h3":
-				outbound.Hints.HTTP |= HTTPHintHTTP3
-			}
-			if cfg.Username != "" || cfg.Password != "" {
-				outbound.Authorization = "Basic " + base64.StdEncoding.EncodeToString(
-					fmt.Appendf(nil, "%s:%s", cfg.Username, cfg.Password),
-				)
-			}
-		case "socks4":
-			outbound.Protocol = ProtocolSOCKS4
-		case "socks5", "socks":
-			outbound.Protocol = ProtocolSOCKS5
-			if auth, err := socks5.EncodeAuth(cfg.Username, cfg.Password); err != nil {
-				slog.Warn("invalid socks5 credentials, ignoring", "outbound", cfg.Name, "err", err)
-			} else {
-				outbound.Authorization = auth
-			}
 		case "6in4", "6to4":
 			if cfg.Protocol == "6in4" {
 				outbound.Protocol = Protocol6in4
@@ -647,66 +884,9 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 				outbound.Tunnel = ep
 			}
 		case "connect-ip":
-			outbound.Protocol = ProtocolConnectIP
-			if cfg.Username != "" || cfg.Password != "" {
-				outbound.Authorization = "Basic " + base64.StdEncoding.EncodeToString(
-					fmt.Appendf(nil, "%s:%s", cfg.Username, cfg.Password),
-				)
-			}
-			useHTTP2 := outbound.ConnectIPUsesHTTP2()
-			if useHTTP2 && hints.TCP&TCPHintFake != 0 && outbound.Device == "" {
-				outbound.Device = backend.DefaultDevice()
-			}
-			reqIPv4 := hints.IP&IPHintIPv4 != 0
-			reqIPv6 := hints.IP&IPHintIPv6 != 0
-			if !reqIPv4 && !reqIPv6 {
-				has4 := cfg.Tunnel != nil && strings.TrimSpace(cfg.Tunnel.IP4Addr) != ""
-				has6 := cfg.Tunnel != nil && strings.TrimSpace(cfg.Tunnel.IP6Addr) != ""
-				switch {
-				case has4 && !has6:
-					reqIPv4 = true
-				case has6 && !has4:
-					reqIPv6 = true
-				default:
-					reqIPv4 = true
-					reqIPv6 = true
-				}
-			}
-			var timeout time.Duration
-			if cfg.Timeout > 0 {
-				timeout = time.Millisecond * time.Duration(cfg.Timeout)
-			}
-			ep, err := masque.NewConnectIP(masque.ConnectIPConfig{
-				Name:          cfg.Name,
-				Address:       cfg.Address,
-				Device:        outbound.Device,
-				MTU:           cfg.MTU,
-				Authorization: outbound.Authorization,
-				Insecure:      hints.TLS&TLSHintInsecure != 0,
-				HTTP2:         hints.HTTP&HTTPHintHTTP2 != 0,
-				HTTP3:         hints.HTTP&HTTPHintHTTP3 != 0,
-				IPv4:          reqIPv4,
-				IPv6:          reqIPv6,
-				KeepAlive:     hints.TCP&TCPHintKeepAlive != 0,
-				Timeout:       timeout,
-				QUICOptions:   outbound.QUICWriteOptions(),
-				QUICFragment:  hints.QUIC&QUICHintFrag != 0,
-				OuterTCP: masque.OuterTCPConfig{
-					Device:  outbound.Device,
-					MTU:     outbound.MTU,
-					TTL:     outbound.TTL,
-					MaxTTL:  outbound.MaxTTL,
-					Timeout: outbound.Timeout,
-					TCPHint: outbound.Hints.TCP,
-					TLSHint: outbound.Hints.TLS,
-				},
-				Settings: cfg.Tunnel,
-			})
-			if err != nil {
-				slog.Error("init connect-ip outbound failed", "outbound", cfg.Name, "err", err)
-			} else {
-				outbound.Tunnel = ep
-			}
+			initConnectIPOutbound(cfg, outbound, backend)
+		default:
+			applyBasicProtocol(cfg, outbound)
 		}
 
 		outboundsMap[cfg.Name] = outbound
@@ -727,20 +907,7 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 			}
 			continue
 		}
-
 		if isConnectIP {
-			if hints.IP&(IPHintIPv4|IPHintIPv6) == 0 {
-				has4 := cfg.Tunnel != nil && strings.TrimSpace(cfg.Tunnel.IP4Addr) != ""
-				has6 := cfg.Tunnel != nil && strings.TrimSpace(cfg.Tunnel.IP6Addr) != ""
-				switch {
-				case has4 && !has6:
-					outbound.Hints.IP |= IPHintIPv4
-				case has6 && !has4:
-					outbound.Hints.IP |= IPHintIPv6
-				default:
-					outbound.Hints.IP |= IPHintIPv4 | IPHintIPv6
-				}
-			}
 			continue
 		}
 
@@ -755,6 +922,145 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 
 		if hints.IP&(IPHintIPv4|IPHintIPv6) == 0 {
 			outbound.Hints.IP |= IPHintIPv4
+		}
+	}
+
+	// Pass 2: resolve OpenWrt-style "@<outbound>" virtual-device references (order-independent).
+	if len(deferredRef) > 0 {
+		refByName := make(map[string]OutboundConfig, len(deferredRef))
+		for _, cfg := range deferredRef {
+			refByName[cfg.Name] = cfg
+		}
+		resolving := make(map[string]bool, len(deferredRef))
+		failed := make(map[string]bool, len(deferredRef))
+		var resolveRef func(cfg OutboundConfig) *Outbound
+		resolveRef = func(cfg OutboundConfig) *Outbound {
+			if existing, ok := outboundsMap[cfg.Name]; ok {
+				return existing
+			}
+			if failed[cfg.Name] {
+				return nil
+			}
+			if resolving[cfg.Name] {
+				slog.Error("cyclic outbound device reference", "outbound", cfg.Name, "device", cfg.Device)
+				failed[cfg.Name] = true
+				return nil
+			}
+			resolving[cfg.Name] = true
+			defer delete(resolving, cfg.Name)
+
+			targetName := strings.TrimPrefix(cfg.Device, "@")
+			target := outboundsMap[targetName]
+			if target == nil {
+				if nextCfg, ok := refByName[targetName]; ok {
+					target = resolveRef(nextCfg)
+					if target == nil {
+						failed[cfg.Name] = true
+						return nil
+					}
+				}
+			}
+			if target == nil {
+				slog.Error("unknown outbound device reference", "outbound", cfg.Name, "device", cfg.Device)
+				failed[cfg.Name] = true
+				return nil
+			}
+
+			if cfg.Protocol == "6in4" || cfg.Protocol == "6to4" {
+				slog.Error("tunnel protocol cannot use @outbound device reference", "outbound", cfg.Name, "protocol", cfg.Protocol, "device", cfg.Device)
+				failed[cfg.Name] = true
+				return nil
+			}
+
+			// Only physical NICs (Pass 1) and tunnel targets allow packet modification hints.
+			isTunnelTarget := target.Protocol == Protocol6in4 ||
+				target.Protocol == Protocol6to4 ||
+				target.Protocol == ProtocolConnectIP ||
+				(target.Protocol == ProtocolDirect && target.UsesTunnel())
+
+			var hintMap map[string]Hints
+			switch {
+			case !isTunnelTarget:
+				hintMap = proxyDeviceHints
+			case cfg.Protocol == "connect-ip":
+				hintMap = connectIPHints
+			default:
+				hintMap = tunnelHints
+			}
+			hints := parseOutboundHints(cfg.Hint, hintMap)
+
+			outbound := newBaseOutbound(cfg, resolveOutboundDNS(cfg.DNS), hints)
+			outbound.DeviceOutbound = target
+			if cfg.Protocol == "connect-ip" {
+				outbound.Protocol = ProtocolConnectIP
+			} else {
+				applyBasicProtocol(cfg, outbound)
+			}
+
+			if outbound.UsesOuterTransport() {
+				needsUDP := outbound.IsHTTP3Proxy() || (outbound.Protocol == ProtocolConnectIP && !outbound.ConnectIPUsesHTTP2())
+				if needsUDP && !target.SupportsOuterUDP() {
+					slog.Error("UDP/QUIC outbound device reference requires a UDP-capable target", "outbound", cfg.Name, "protocol", cfg.Protocol, "device", cfg.Device)
+					failed[cfg.Name] = true
+					return nil
+				}
+				if outbound.Protocol == ProtocolConnectIP {
+					initConnectIPOutbound(cfg, outbound, backend)
+				}
+			} else {
+				sharedTunnel := outbound.TunnelBase()
+				if sharedTunnel == nil && !(outbound.IsProxyProtocol() && target.IsProxyProtocol()) {
+					slog.Error("outbound device reference requires a tunnel target (or proxy target for proxy chaining)", "outbound", cfg.Name, "device", cfg.Device)
+					failed[cfg.Name] = true
+					return nil
+				}
+			}
+
+			// Inherit DNS from the referenced chain when omitted, except for
+			// SOCKS4/SOCKS5 where omitting dns preserves remote domain resolution.
+			if outbound.DNS == nil && outbound.Protocol != ProtocolSOCKS4 && outbound.Protocol != ProtocolSOCKS5 {
+				if target.DNS != nil {
+					outbound.DNS = target.DNS
+				} else if base := target.TunnelBase(); base != nil {
+					outbound.DNS = base.DNS
+				}
+			}
+
+			if outbound.Protocol != ProtocolConnectIP && outbound.Hints.IP&(IPHintIPv4|IPHintIPv6) == 0 {
+				if sharedTunnel := outbound.TunnelBase(); sharedTunnel != nil {
+					switch {
+					case outbound.Protocol == ProtocolNAT64:
+						outbound.Hints.IP |= IPHintIPv4
+					case sharedTunnel.Protocol == Protocol6in4 || sharedTunnel.Protocol == Protocol6to4:
+						outbound.Hints.IP |= IPHintIPv6
+					case sharedTunnel.Protocol == ProtocolConnectIP:
+						outbound.Hints.IP |= sharedTunnel.Hints.IP & (IPHintIPv4 | IPHintIPv6)
+					}
+				} else {
+					outbound.Hints.IP |= IPHintIPv4
+				}
+			}
+
+			outboundsMap[cfg.Name] = outbound
+			return outbound
+		}
+
+		for _, cfg := range deferredRef {
+			resolveRef(cfg)
+		}
+	}
+
+	// Pass 3: wire Fallback references (order-independent across concrete and @device outbounds).
+	for _, cfg := range outbounds {
+		if cfg.Fallback == "" {
+			continue
+		}
+		ob, ok := outboundsMap[cfg.Name]
+		if !ok || ob == nil {
+			continue
+		}
+		if fallback, ok := outboundsMap[cfg.Fallback]; ok && fallback != ob {
+			ob.Fallback = fallback
 		}
 	}
 
