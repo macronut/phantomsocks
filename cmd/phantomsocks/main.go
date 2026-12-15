@@ -272,8 +272,10 @@ func startService() {
 
 	sysproxy.SetProxyForDevices(devices, proxyConfig.SystemProxy, true)
 
-	if proxyConfig.VirtualAddrPrefix != 0 {
-		dns.VirtualAddrPrefix = byte(proxyConfig.VirtualAddrPrefix)
+	if proxyConfig.VirtualAddrPrefix != "" {
+		if err := dns.SetVirtualAddrPrefix(proxyConfig.VirtualAddrPrefix); err != nil {
+			slog.Error("invalid vaddrprefix", "value", proxyConfig.VirtualAddrPrefix, "err", err)
+		}
 	}
 
 	c := make(chan os.Signal, 1)

@@ -193,7 +193,7 @@ func TestTunnelOutboundConfig(t *testing.T) {
 
 	raw := `[
 		{
-			"name": "he-6in4",
+			"name": "6in4",
 			"protocol": "6in4",
 			"device": "eth0",
 			"address": "203.0.113.26",
@@ -223,7 +223,7 @@ func TestTunnelOutboundConfig(t *testing.T) {
 	}
 
 	ConfigureOutbounds(cfgs)
-	ob6in4 := GetOutboundByName("he-6in4")
+	ob6in4 := GetOutboundByName("6in4")
 	if ob6in4 == nil || ob6in4.Protocol != Protocol6in4 {
 		t.Fatalf("unexpected 6in4 outbound: %+v", ob6in4)
 	}
@@ -444,5 +444,346 @@ func TestHTTP3AndConnectIPOutboundConfig(t *testing.T) {
 	obV6 := GetOutboundByName("cip-v6")
 	if obV6 == nil || obV6.Hints.IP != IPHintIPv6 {
 		t.Fatalf("cip-v6 IP hints = %#x, want IPHintIPv6", obV6.Hints.IP)
+	}
+}
+
+func TestDeviceOutboundReference(t *testing.T) {
+	prevProfile := DefaultProfile
+	prevOutbound := DefaultOutbound
+	prevOutbounds := outboundsMap
+	prevDNS := dnsMap
+	t.Cleanup(func() {
+		CloseOutbounds()
+		DefaultProfile = prevProfile
+		DefaultOutbound = prevOutbound
+		outboundsMap = prevOutbounds
+		dnsMap = prevDNS
+	})
+
+	CreateDNS([]DNSConfig{
+		{Name: "doh", Address: "https://1.1.1.1/dns-query"},
+		{Name: "alt", Address: "udp://8.8.8.8:53"},
+	})
+
+	// Deliberately place @6in4 references both before and after 6in4,
+	// including a chained @6in4-ttl -> @6in4 reference and forward Fallback.
+	devices := ConfigureOutbounds([]OutboundConfig{
+		{
+			Name:     "6in4-tfo",
+			Device:   "@6in4",
+			Hint:     "tfo,quic",
+			Fallback: "6in4-ttl",
+		},
+		{
+			Name:   "6in4-chain",
+			Device: "@6in4-ttl",
+			Hint:   "w-csum,tls-frag",
+			DNS:    "alt",
+		},
+		{
+			Name:    "default",
+			DNS:     "doh",
+			Address: "",
+		},
+		{
+			Name:     "6in4",
+			Protocol: "6in4",
+			Device:   "eth0",
+			Address:  "203.0.113.26",
+			DNS:      "doh",
+			MTU:      1280,
+			Tunnel: &TunnelConfig{
+				IP6Addr: "2001:db8:1::2/64",
+			},
+		},
+		{
+			Name:   "6in4-ttl",
+			Device: "@6in4",
+			Hint:   "ttl,tcp-frag,quic-ttl",
+			TTL:    3,
+		},
+		{
+			Name:     "6in4-nat64",
+			Protocol: "nat64",
+			Device:   "@6in4",
+			Address:  "64:ff9b::",
+			Hint:     "ttl",
+			TTL:      4,
+		},
+		{
+			Name:     "6in4-socks4",
+			Protocol: "socks4",
+			Device:   "@6in4",
+			Address:  "[2001:db8:9::1]:1080",
+		},
+		{
+			Name:     "6in4-socks5",
+			Protocol: "socks5",
+			Device:   "@6in4",
+			Address:  "[2001:db8:9::1]:1080",
+			Hint:     "ttl",
+			TTL:      5,
+		},
+		{
+			Name:     "6in4-socks5-dns",
+			Protocol: "socks5",
+			Device:   "@6in4",
+			Address:  "[2001:db8:9::1]:1080",
+			DNS:      "alt",
+		},
+		{
+			Name:     "6in4-https",
+			Protocol: "https",
+			Device:   "@6in4",
+			Address:  "[2001:db8:9::2]:443",
+		},
+		{
+			Name:     "6in4-h2",
+			Protocol: "h2",
+			Device:   "@6in4",
+			Address:  "[2001:db8:9::2]:443",
+			Hint:     "ttl,tcp-frag",
+		},
+		{
+			Name:     "6in4-h3",
+			Protocol: "http",
+			Device:   "@6in4",
+			Address:  "[2001:db8:9::2]:443",
+			Hint:     "h3,quic-frag",
+		},
+		{
+			Name:     "6in4-cip-h2",
+			Protocol: "connect-ip",
+			Device:   "@6in4",
+			Address:  "https://masque.example.com/.well-known/masque/ip/{target}/{ipproto}/",
+			Hint:     "h2,ttl,tcp-frag",
+			TTL:      4,
+		},
+		{
+			Name:     "6in4-cip-h3",
+			Protocol: "connect-ip",
+			Device:   "@6in4",
+			Address:  "https://masque.example.com/.well-known/masque/ip/{target}/{ipproto}/",
+			Hint:     "h3,quic-frag",
+		},
+		{
+			Name:     "http-proxy",
+			Protocol: "http",
+			Address:  "198.51.100.10:8080",
+		},
+		{
+			Name:     "socks4-proxy",
+			Protocol: "socks4",
+			Address:  "198.51.100.11:1080",
+		},
+		{
+			Name:     "socks5-proxy",
+			Protocol: "socks5",
+			Address:  "198.51.100.12:1080",
+		},
+		{
+			Name:     "cip-h2-over-http",
+			Protocol: "connect-ip",
+			Device:   "@http-proxy",
+			Address:  "https://masque.example.com/.well-known/masque/ip/{target}/{ipproto}/",
+			Hint:     "h2,ttl,tcp-frag,tls-frag,insecure",
+		},
+		{
+			Name:     "cip-h2-over-socks4",
+			Protocol: "connect-ip",
+			Device:   "@socks4-proxy",
+			Address:  "https://masque.example.com/.well-known/masque/ip/{target}/{ipproto}/",
+			Hint:     "h2,ttl,w-csum",
+		},
+		{
+			Name:     "cip-h2-over-socks5",
+			Protocol: "connect-ip",
+			Device:   "@socks5-proxy",
+			Address:  "https://masque.example.com/.well-known/masque/ip/{target}/{ipproto}/",
+			Hint:     "h2,ttl,tfo",
+		},
+		{
+			Name:     "cip-h3-over-socks5",
+			Protocol: "connect-ip",
+			Device:   "@socks5-proxy",
+			Address:  "https://masque.example.com/.well-known/masque/ip/{target}/{ipproto}/",
+			Hint:     "h3,quic-frag,quic-ttl,insecure",
+		},
+		{
+			Name:     "socks5-chain",
+			Protocol: "socks5",
+			Device:   "@6in4-socks5",
+			Address:  "198.51.100.20:1080",
+			Hint:     "ttl,tcp-frag",
+		},
+		{
+			Name:     "cip-dual",
+			Protocol: "connect-ip",
+			Address:  "https://masque.example.com/.well-known/masque/ip/{target}/{ipproto}/",
+			DNS:      "doh",
+		},
+		{
+			Name:   "cip-frag",
+			Device: "@cip-dual",
+			Hint:   "tcp-frag,tls-frag",
+		},
+		// Invalid references must be rejected without crashing.
+		{Name: "bad-missing", Device: "@does-not-exist"},
+		{Name: "bad-direct", Device: "@default"},
+		{Name: "bad-h3-over-socks4", Protocol: "h3", Device: "@socks4-proxy", Address: "proxy.example.com:443"},
+		{Name: "bad-cip-h3-over-http", Protocol: "connect-ip", Device: "@http-proxy", Address: "https://masque.example.com/.well-known/masque/ip/{target}/{ipproto}/", Hint: "h3"},
+		{Name: "bad-nested-tun", Protocol: "6in4", Device: "@6in4", Address: "203.0.113.26"},
+		{Name: "cycle-a", Device: "@cycle-b"},
+		{Name: "cycle-b", Device: "@cycle-a"},
+	})
+
+	// Virtual @outbound devices must never be registered with the host packet monitor.
+	for _, dev := range devices {
+		if strings.HasPrefix(dev, "@") {
+			t.Fatalf("host monitor devices must not contain virtual @device: %v", devices)
+		}
+	}
+
+	base := GetOutboundByName("6in4")
+	doh := GetDNS("doh")
+	alt := GetDNS("alt")
+
+	tfoOb := GetOutboundByName("6in4-tfo")
+	if tfoOb == nil || !tfoOb.UsesProto41Tunnel() || tfoOb.TunnelBase() != base {
+		t.Fatalf("unexpected 6in4-tfo: %+v", tfoOb)
+	}
+	if tfoOb.PhysicalDevice() != "" {
+		t.Fatalf("6in4-tfo PhysicalDevice() = %q, want empty", tfoOb.PhysicalDevice())
+	}
+	if tfoOb.DNS != doh {
+		t.Fatalf("6in4-tfo should inherit DNS from @6in4, got %v want %v", tfoOb.DNS, doh)
+	}
+	if tfoOb.Hints.IP != IPHintIPv6 || tfoOb.Hints.TCP != TCPHintTFO || tfoOb.Hints.UDP != UDPHintQUIC {
+		t.Fatalf("unexpected 6in4-tfo hints: %+v", tfoOb.Hints)
+	}
+
+	ttlOb := GetOutboundByName("6in4-ttl")
+	if ttlOb == nil || tfoOb.Fallback != ttlOb {
+		t.Fatalf("expected 6in4-tfo Fallback -> 6in4-ttl, got %v", tfoOb.Fallback)
+	}
+	if ttlOb.TTL != 3 || ttlOb.Hints.TCP != (TCPHintTTL|TCPHintFrag) || ttlOb.Hints.QUIC != (QUICHintFrag|QUICHintTTL) {
+		t.Fatalf("unexpected 6in4-ttl settings: ttl=%d hints=%+v", ttlOb.TTL, ttlOb.Hints)
+	}
+
+	chainOb := GetOutboundByName("6in4-chain")
+	if chainOb == nil || chainOb.TunnelBase() != base || chainOb.DNS != alt {
+		t.Fatalf("unexpected 6in4-chain: base=%v dns=%v", chainOb.TunnelBase(), chainOb.DNS)
+	}
+	if chainOb.Hints.TCP != TCPHintWCSUM || chainOb.Hints.TLS != TLSHintFrag {
+		t.Fatalf("unexpected 6in4-chain hints: %+v", chainOb.Hints)
+	}
+
+	nat64Ob := GetOutboundByName("6in4-nat64")
+	if nat64Ob == nil || nat64Ob.Protocol != ProtocolNAT64 || !nat64Ob.UsesProto41Tunnel() || nat64Ob.Hints.IP != IPHintIPv4 {
+		t.Fatalf("unexpected 6in4-nat64: %+v", nat64Ob)
+	}
+
+	socks4Ob := GetOutboundByName("6in4-socks4")
+	if socks4Ob == nil || socks4Ob.Protocol != ProtocolSOCKS4 || !socks4Ob.UsesProto41Tunnel() || !socks4Ob.IsProxyProtocol() {
+		t.Fatalf("unexpected 6in4-socks4: %+v", socks4Ob)
+	}
+	if socks4Ob.DNS != nil {
+		t.Fatalf("6in4-socks4 without dns should keep DNS nil for remote resolution, got %v", socks4Ob.DNS)
+	}
+
+	socks5Ob := GetOutboundByName("6in4-socks5")
+	if socks5Ob == nil || socks5Ob.Protocol != ProtocolSOCKS5 || !socks5Ob.UsesProto41Tunnel() || !socks5Ob.IsProxyProtocol() {
+		t.Fatalf("unexpected 6in4-socks5: %+v", socks5Ob)
+	}
+	if socks5Ob.DNS != nil {
+		t.Fatalf("6in4-socks5 without dns should keep DNS nil for remote resolution, got %v", socks5Ob.DNS)
+	}
+
+	socks5DNSOb := GetOutboundByName("6in4-socks5-dns")
+	if socks5DNSOb == nil || socks5DNSOb.DNS != alt {
+		t.Fatalf("6in4-socks5-dns with explicit dns should use alt, got %+v", socks5DNSOb)
+	}
+
+	httpsOb := GetOutboundByName("6in4-https")
+	if httpsOb == nil || !httpsOb.IsHTTPSProxy() || !httpsOb.UsesProto41Tunnel() {
+		t.Fatalf("unexpected 6in4-https: %+v", httpsOb)
+	}
+
+	h2Over6in4 := GetOutboundByName("6in4-h2")
+	if h2Over6in4 == nil || !h2Over6in4.IsHTTP2Proxy() || h2Over6in4.DeviceOutbound != base || h2Over6in4.TunnelBase() != nil {
+		t.Fatalf("unexpected 6in4-h2: %+v", h2Over6in4)
+	}
+	if h2Over6in4.Hints.TCP != (TCPHintTTL | TCPHintFrag) {
+		t.Fatalf("6in4-h2 over tunnel should keep TCP hints, got %#x", h2Over6in4.Hints.TCP)
+	}
+
+	h3Over6in4 := GetOutboundByName("6in4-h3")
+	if h3Over6in4 == nil || !h3Over6in4.IsHTTP3Proxy() || h3Over6in4.DeviceOutbound != base || h3Over6in4.TunnelBase() != nil {
+		t.Fatalf("unexpected 6in4-h3: %+v", h3Over6in4)
+	}
+	if h3Over6in4.Hints.QUIC != QUICHintFrag {
+		t.Fatalf("6in4-h3 over tunnel should keep QUIC hints, got %#x", h3Over6in4.Hints.QUIC)
+	}
+
+	cipH2Over6in4 := GetOutboundByName("6in4-cip-h2")
+	if cipH2Over6in4 == nil || cipH2Over6in4.Protocol != ProtocolConnectIP || cipH2Over6in4.TunnelBase() != cipH2Over6in4 || cipH2Over6in4.DeviceOutbound != base {
+		t.Fatalf("unexpected 6in4-cip-h2: %+v", cipH2Over6in4)
+	}
+	if cipH2Over6in4.Hints.TCP != (TCPHintTTL|TCPHintFrag) || cipH2Over6in4.Hints.IP != (IPHintIPv4|IPHintIPv6) {
+		t.Fatalf("unexpected 6in4-cip-h2 hints: %+v", cipH2Over6in4.Hints)
+	}
+
+	cipH3Over6in4 := GetOutboundByName("6in4-cip-h3")
+	if cipH3Over6in4 == nil || cipH3Over6in4.Protocol != ProtocolConnectIP || cipH3Over6in4.DeviceOutbound != base || cipH3Over6in4.Hints.QUIC != QUICHintFrag {
+		t.Fatalf("unexpected 6in4-cip-h3: %+v", cipH3Over6in4)
+	}
+
+	cipOverHTTP := GetOutboundByName("cip-h2-over-http")
+	if cipOverHTTP == nil || !cipOverHTTP.ConnectIPUsesHTTP2() || !cipOverHTTP.UsesProxyDevice() {
+		t.Fatalf("unexpected cip-h2-over-http: %+v", cipOverHTTP)
+	}
+	if cipOverHTTP.Hints.TCP != 0 || cipOverHTTP.Hints.TLS != TLSHintInsecure {
+		t.Fatalf("cip-h2-over-http must strip packet modification hints over app proxy, got %+v", cipOverHTTP.Hints)
+	}
+
+	cipOverSOCKS4 := GetOutboundByName("cip-h2-over-socks4")
+	if cipOverSOCKS4 == nil || !cipOverSOCKS4.ConnectIPUsesHTTP2() || cipOverSOCKS4.Hints.TCP != 0 {
+		t.Fatalf("unexpected cip-h2-over-socks4: %+v", cipOverSOCKS4)
+	}
+
+	cipOverSOCKS5 := GetOutboundByName("cip-h2-over-socks5")
+	if cipOverSOCKS5 == nil || !cipOverSOCKS5.ConnectIPUsesHTTP2() || cipOverSOCKS5.Hints.TCP != 0 {
+		t.Fatalf("unexpected cip-h2-over-socks5: %+v", cipOverSOCKS5)
+	}
+
+	cipH3OverSOCKS5 := GetOutboundByName("cip-h3-over-socks5")
+	if cipH3OverSOCKS5 == nil || cipH3OverSOCKS5.Protocol != ProtocolConnectIP || !cipH3OverSOCKS5.UsesProxyDevice() {
+		t.Fatalf("unexpected cip-h3-over-socks5: %+v", cipH3OverSOCKS5)
+	}
+	if cipH3OverSOCKS5.Hints.QUIC != 0 || cipH3OverSOCKS5.Hints.TLS != TLSHintInsecure {
+		t.Fatalf("cip-h3-over-socks5 must strip QUIC modification hints over app proxy, got %+v", cipH3OverSOCKS5.Hints)
+	}
+
+	socks5Chain := GetOutboundByName("socks5-chain")
+	if socks5Chain == nil || !socks5Chain.UsesProxyDevice() || socks5Chain.TunnelBase() != nil || socks5Chain.DNS != nil {
+		t.Fatalf("unexpected socks5-chain: %+v", socks5Chain)
+	}
+	if socks5Chain.Hints.TCP != 0 {
+		t.Fatalf("socks5-chain over app proxy must strip TCP modification hints, got %#x", socks5Chain.Hints.TCP)
+	}
+
+	cipBase := GetOutboundByName("cip-dual")
+	cipFrag := GetOutboundByName("cip-frag")
+	if cipFrag == nil || !cipFrag.UsesConnectIPTunnel() || cipFrag.TunnelBase() != cipBase || cipFrag.DNS != doh {
+		t.Fatalf("unexpected cip-frag: %+v", cipFrag)
+	}
+	if cipFrag.Hints.IP != (IPHintIPv4|IPHintIPv6) || cipFrag.Hints.TCP != TCPHintFrag || cipFrag.Hints.TLS != TLSHintFrag {
+		t.Fatalf("unexpected cip-frag hints: %+v", cipFrag.Hints)
+	}
+
+	for _, bad := range []string{"bad-missing", "bad-direct", "bad-h3-over-socks4", "bad-cip-h3-over-http", "bad-nested-tun", "cycle-a", "cycle-b"} {
+		if GetOutboundByName(bad) != nil {
+			t.Fatalf("expected invalid outbound %q to be rejected", bad)
+		}
 	}
 }

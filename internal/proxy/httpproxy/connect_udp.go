@@ -3,7 +3,6 @@ package httpproxy
 import (
 	"bufio"
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -52,8 +51,7 @@ func parseConnectUDPTargetPath(rawPath string) (string, int, error) {
 
 func resolveConnectUDPOutbound(host string) (string, *config.Outbound) {
 	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil && ip4[0] == dns.VirtualAddrPrefix {
-			index := int(binary.BigEndian.Uint16(ip4[2:4]))
+		if index, ok := dns.ParseFakeIPIndex(ip); ok {
 			if name, ob, valid := config.GetDNSLie(index); valid {
 				return name, ob
 			}

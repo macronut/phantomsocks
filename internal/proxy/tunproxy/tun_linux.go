@@ -111,6 +111,43 @@ func Start(opts Options) (*Server, error) {
 	return srv, nil
 }
 
+// StartFromFD attaches a gVisor netstack to an already-open TUN file descriptor
+// (for example, one obtained from Android VpnService.Builder.establish().detachFd()).
+// Ownership of fd transfers to the returned Server on success; on error, fd is
+// not closed so the caller retains responsibility for it.
+func StartFromFD(fd int, mtu int, cfg StackConfig) (*Server, error) {
+	if fd < 0 {
+		return nil, fmt.Errorf("invalid TUN file descriptor %d", fd)
+	}
+	if mtu == 0 {
+		mtu = DefaultMTU
+	}
+	if mtu < MinMTU || mtu > MaxMTU {
+		return nil, fmt.Errorf("TUN MTU %d out of range [%d, %d]", mtu, MinMTU, MaxMTU)
+	}
+
+	ep, err := fdbased.New(&fdbased.Options{
+		FDs:                []int{fd},
+		MTU:                uint32(mtu),
+		EthernetHeader:     false,
+		PacketDispatchMode: fdbased.Readv,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create gVisor fdbased endpoint: %w", err)
+	}
+
+	st, err := NewStack(ep, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Server{
+		name:  fmt.Sprintf("fd:%d", fd),
+		fds:   []int{fd},
+		stack: st,
+	}, nil
+}
+
 func openLinuxTUN(opts Options) (string, []int, error) {
 	queues := 1
 	if opts.MultiQueue {

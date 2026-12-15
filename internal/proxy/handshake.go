@@ -101,13 +101,14 @@ func DialStrip(outbound *config.Outbound, host, fronting string) (*tls.Conn, err
 		return nil, err
 	}
 
-	if isTunnelOutbound(outbound) {
-		if outbound.Tunnel == nil {
+	if outbound.UsesTunnel() {
+		ep := outbound.TunnelEndpoint()
+		if ep == nil {
 			return nil, errors.New("tunnel outbound not initialized")
 		}
 		ap := netutil.TCPAddrPort(addr)
-		if !ap.IsValid() || !tunnelAcceptsAddr(outbound, ap.Addr()) {
-			if outbound.Protocol == config.ProtocolConnectIP {
+		if !ap.IsValid() || !outbound.TunnelAcceptsAddr(ap.Addr()) {
+			if outbound.UsesConnectIPTunnel() {
 				return nil, errors.New("connect-ip tunnel has no matching destination address")
 			}
 			return nil, errors.New("tunnel requires an IPv6 destination")
@@ -118,7 +119,7 @@ func DialStrip(outbound *config.Outbound, host, fronting string) (*tls.Conn, err
 			ctx, cancel = context.WithTimeout(ctx, time.Millisecond*time.Duration(outbound.Timeout))
 			defer cancel()
 		}
-		rawConn, err := outbound.Tunnel.DialTCP(ctx, ap)
+		rawConn, err := ep.DialTCP(ctx, ap)
 		if err != nil {
 			return nil, err
 		}
@@ -145,7 +146,7 @@ func buildConnectRequest(outbound *config.Outbound, host string, port int) []byt
 }
 
 // Handshake performs the upstream HTTP/HTTPS/SOCKS4/SOCKS5 handshake over conn.
-func Handshake(outbound *config.Outbound, conn net.Conn, synPacket *packet.ConnectionInfo, host string, port int) (net.Conn, error) {
+func Handshake(outbound *config.Outbound, conn net.Conn, sender packet.PacketSender, host string, port int) (net.Conn, error) {
 	tcpHint := outbound.Hints.TCP & config.TCPHintModify
 	var (
 		proxySeq uint32
@@ -158,30 +159,30 @@ func Handshake(outbound *config.Outbound, conn net.Conn, synPacket *packet.Conne
 		if outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy() {
 			// Multiplexed HTTP/2 and HTTP/3 CONNECT are handled directly by DialTCP.
 		} else if outbound.IsHTTPSProxy() {
-			conn, err = handshakeHTTPS(outbound, conn, synPacket, host, port, tcpHint)
+			conn, err = handshakeHTTPS(outbound, conn, sender, host, port, tcpHint)
 		} else {
-			proxySeq, err = handshakeHTTP(outbound, conn, synPacket, host, port, tcpHint)
+			proxySeq, err = handshakeHTTP(outbound, conn, sender, host, port, tcpHint)
 		}
 	case config.ProtocolSOCKS4:
-		proxySeq, err = handshakeSOCKS4(outbound, conn, synPacket, host, port, tcpHint)
+		proxySeq, err = handshakeSOCKS4(outbound, conn, sender, host, port, tcpHint)
 	case config.ProtocolSOCKS5:
-		conn, proxySeq, err = handshakeSOCKS5(outbound, conn, synPacket, host, port, tcpHint)
+		conn, proxySeq, err = handshakeSOCKS5(outbound, conn, sender, host, port, tcpHint)
 	}
 	if err != nil {
 		return conn, err
 	}
 
-	if synPacket != nil {
-		synPacket.AddTCPSeq(proxySeq)
+	if sender != nil {
+		sender.AddTCPSeq(proxySeq)
 	}
 	return conn, nil
 }
 
-func handshakeHTTP(outbound *config.Outbound, conn net.Conn, synPacket *packet.ConnectionInfo, host string, port int, tcpHint uint32) (uint32, error) {
+func handshakeHTTP(outbound *config.Outbound, conn net.Conn, sender packet.PacketSender, host string, port int, tcpHint uint32) (uint32, error) {
 	request := buildConnectRequest(outbound, host, port)
 	var proxySeq uint32
 
-	if synPacket != nil {
+	if sender != nil {
 		var n int
 		var err error
 		if tcpHint&config.TCPHintFrag != 0 {
@@ -195,7 +196,7 @@ func handshakeHTTP(outbound *config.Outbound, conn net.Conn, synPacket *packet.C
 		proxySeq += uint32(n)
 
 		fakePayload := make([]byte, len(request))
-		if err = packet.Current().ModifyAndSendPacket(synPacket, fakePayload, tcpHint, outbound.TTL, 2); err != nil {
+		if err = sender.SendModifiedPacket(fakePayload, tcpHint, outbound.TTL, 2); err != nil {
 			return 0, err
 		}
 
@@ -226,10 +227,10 @@ func handshakeHTTP(outbound *config.Outbound, conn net.Conn, synPacket *packet.C
 	return proxySeq, nil
 }
 
-func handshakeHTTPS(outbound *config.Outbound, conn net.Conn, synPacket *packet.ConnectionInfo, host string, port int, tcpHint uint32) (net.Conn, error) {
-	if synPacket != nil {
+func handshakeHTTPS(outbound *config.Outbound, conn net.Conn, sender packet.PacketSender, host string, port int, tcpHint uint32) (net.Conn, error) {
+	if sender != nil {
 		var b [264]byte
-		if err := packet.Current().ModifyAndSendPacket(synPacket, b[:], tcpHint, outbound.TTL, 2); err != nil {
+		if err := sender.SendModifiedPacket(b[:], tcpHint, outbound.TTL, 2); err != nil {
 			return conn, err
 		}
 	}
@@ -249,10 +250,10 @@ func handshakeHTTPS(outbound *config.Outbound, conn net.Conn, synPacket *packet.
 	return conn, nil
 }
 
-func handshakeSOCKS4(outbound *config.Outbound, conn net.Conn, synPacket *packet.ConnectionInfo, host string, port int, tcpHint uint32) (uint32, error) {
-	if synPacket != nil {
+func handshakeSOCKS4(outbound *config.Outbound, conn net.Conn, sender packet.PacketSender, host string, port int, tcpHint uint32) (uint32, error) {
+	if sender != nil {
 		var b [264]byte
-		if err := packet.Current().ModifyAndSendPacket(synPacket, b[:], tcpHint, outbound.TTL, 2); err != nil {
+		if err := sender.SendModifiedPacket(b[:], tcpHint, outbound.TTL, 2); err != nil {
 			return 0, err
 		}
 	}
@@ -285,10 +286,10 @@ func handshakeSOCKS4(outbound *config.Outbound, conn net.Conn, synPacket *packet
 	return proxySeq, nil
 }
 
-func handshakeSOCKS5(outbound *config.Outbound, conn net.Conn, synPacket *packet.ConnectionInfo, host string, port int, tcpHint uint32) (net.Conn, uint32, error) {
+func handshakeSOCKS5(outbound *config.Outbound, conn net.Conn, sender packet.PacketSender, host string, port int, tcpHint uint32) (net.Conn, uint32, error) {
 	var b [264]byte
-	if synPacket != nil {
-		if err := packet.Current().ModifyAndSendPacket(synPacket, b[:], tcpHint, outbound.TTL, 2); err != nil {
+	if sender != nil {
+		if err := sender.SendModifiedPacket(b[:], tcpHint, outbound.TTL, 2); err != nil {
 			return conn, 0, err
 		}
 	}
@@ -347,6 +348,33 @@ func DialUDP(outbound *config.Outbound, host string, port int) (net.Conn, error)
 	return DialUDPWithDeadline(outbound, host, port, time.Time{})
 }
 
+func dialTunnelUDP(outbound *config.Outbound, raddrs []*net.TCPAddr) (net.Conn, error) {
+	ep := outbound.TunnelEndpoint()
+	if ep == nil {
+		return nil, errors.New("tunnel outbound not initialized")
+	}
+	var lastErr error
+	start := rand.IntN(len(raddrs))
+	for i := range len(raddrs) {
+		ap := netutil.TCPAddrPort(raddrs[(i+start)%len(raddrs)])
+		if !ap.IsValid() || !outbound.TunnelAcceptsAddr(ap.Addr()) {
+			continue
+		}
+		conn, err := ep.DialUDP(ap)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	if outbound.UsesConnectIPTunnel() {
+		return nil, errors.New("connect-ip tunnel has no matching destination address")
+	}
+	return nil, errors.New("tunnel requires an IPv6 destination")
+}
+
 // DialUDPWithDeadline opens a direct, tunnel, HTTP CONNECT-UDP (RFC 9298), or SOCKS5-relayed UDP connection with an optional setup deadline.
 func DialUDPWithDeadline(outbound *config.Outbound, host string, port int, deadline time.Time) (net.Conn, error) {
 	if outbound.Protocol == config.ProtocolHTTP {
@@ -363,6 +391,21 @@ func DialUDPWithDeadline(outbound *config.Outbound, host string, port int, deadl
 		}
 	}
 
+	if outbound.Protocol == config.ProtocolSOCKS5 && outbound.UsesProxyDevice() {
+		if host == "" {
+			return nil, errInvalidProxy
+		}
+		proxyHost, proxyPort, err := parseProxyHostPort(outbound)
+		if err != nil {
+			return nil, err
+		}
+		tcpConn, _, err := DialTCP(outbound.DeviceOutbound, proxyHost, proxyPort, nil, 0, 0)
+		if err != nil {
+			return nil, err
+		}
+		return completeSOCKS5UDPAssociate(outbound, tcpConn, nil, 0, nil, proxyHost, host, port, deadline)
+	}
+
 	raddrs, err := resolver.GetRemoteAddresses(outbound, host, port)
 	if err != nil {
 		return nil, err
@@ -374,9 +417,12 @@ func DialUDPWithDeadline(outbound *config.Outbound, host string, port int, deadl
 
 	switch outbound.Protocol {
 	case config.ProtocolDirect, config.ProtocolRedirect, config.ProtocolNAT64:
+		if outbound.UsesTunnel() {
+			return dialTunnelUDP(outbound, raddrs)
+		}
 		var laddr *net.UDPAddr
-		if outbound.Device != "" {
-			localTCP, err := netutil.GetLocalTCPAddr(outbound.Device, raddr.IP.To4() == nil)
+		if dev := outbound.PhysicalDevice(); dev != "" {
+			localTCP, err := netutil.GetLocalTCPAddr(dev, raddr.IP.To4() == nil)
 			if err != nil {
 				return nil, err
 			}
@@ -384,150 +430,206 @@ func DialUDPWithDeadline(outbound *config.Outbound, host string, port int, deadl
 		}
 		return net.DialUDP("udp", laddr, &net.UDPAddr{IP: raddr.IP, Port: raddr.Port})
 	case config.Protocol6in4, config.Protocol6to4, config.ProtocolConnectIP:
-		if outbound.Tunnel == nil {
-			return nil, errors.New("tunnel outbound not initialized")
-		}
-		var lastErr error
-		start := rand.IntN(len(raddrs))
-		for i := range len(raddrs) {
-			ap := netutil.TCPAddrPort(raddrs[(i+start)%len(raddrs)])
-			if !ap.IsValid() || !tunnelAcceptsAddr(outbound, ap.Addr()) {
-				continue
-			}
-			conn, err := outbound.Tunnel.DialUDP(ap)
-			if err == nil {
-				return conn, nil
-			}
-			lastErr = err
-		}
-		if lastErr != nil {
-			return nil, lastErr
-		}
-		if outbound.Protocol == config.ProtocolConnectIP {
-			return nil, errors.New("connect-ip tunnel has no matching destination address")
-		}
-		return nil, errors.New("tunnel requires an IPv6 destination")
+		return dialTunnelUDP(outbound, raddrs)
 	case config.ProtocolSOCKS5:
 		if host == "" {
 			return nil, errInvalidProxy
 		}
 
-		var synPacket *packet.ConnectionInfo
-		laddr, err := netutil.GetLocalTCPAddr(outbound.Device, raddr.IP.To4() == nil)
-		if err != nil {
-			return nil, err
-		}
-
+		var (
+			sender packet.PacketSender
+			laddr  *net.TCPAddr
+		)
 		tcpHint := outbound.Hints.TCP & config.TCPHintModify
-		if tcpHint != 0 {
-			tcpConn, synPacket, err = packet.Current().DialConnInfo(laddr, raddr, outbound.DialConfig(), nil)
-			if err != nil {
-				return nil, err
+		if outbound.UsesTunnel() {
+			ep := outbound.TunnelEndpoint()
+			if ep == nil {
+				return nil, errors.New("tunnel outbound not initialized")
 			}
-			if synPacket == nil {
-				if tcpConn != nil {
-					tcpConn.Close()
+			ctx := context.Background()
+			var cancel context.CancelFunc
+			if !deadline.IsZero() {
+				ctx, cancel = context.WithDeadline(ctx, deadline)
+			} else if outbound.Timeout > 0 {
+				ctx, cancel = context.WithTimeout(ctx, time.Millisecond*time.Duration(outbound.Timeout))
+			}
+			var dialedRAddr *net.TCPAddr
+			var lastErr error
+			start := rand.IntN(len(raddrs))
+			for i := range len(raddrs) {
+				cand := raddrs[(i+start)%len(raddrs)]
+				ap := netutil.TCPAddrPort(cand)
+				if !ap.IsValid() || !outbound.TunnelAcceptsAddr(ap.Addr()) {
+					continue
 				}
-				return nil, errors.New("connection does not exist")
+				if tcpHint != 0 && !outbound.UsesConnectIPTunnel() {
+					tcpConn, sender, lastErr = ep.DialTCPWithSender(ctx, ap, outbound.DialConfig())
+				} else {
+					tcpConn, lastErr = ep.DialTCP(ctx, ap)
+				}
+				if lastErr == nil {
+					dialedRAddr = cand
+					break
+				}
 			}
-			synPacket.AddTCPSeq(1)
+			if cancel != nil {
+				cancel()
+			}
+			if tcpConn == nil {
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, errors.New("tunnel has no matching SOCKS5 proxy address")
+			}
+			raddr = dialedRAddr
 		} else {
-			dialer := net.Dialer{Deadline: deadline}
-			conn, err := dialer.DialTCP(context.Background(), "tcp", netutil.TCPAddrPort(laddr), netutil.TCPAddrPort(raddr))
+			laddr, err = netutil.GetLocalTCPAddr(outbound.PhysicalDevice(), raddr.IP.To4() == nil)
 			if err != nil {
 				return nil, err
 			}
-			tcpConn = conn
-		}
-		if !deadline.IsZero() {
-			if err = tcpConn.SetDeadline(deadline); err != nil {
-				tcpConn.Close()
-				return nil, err
+			if tcpHint != 0 {
+				var synPacket *packet.ConnectionInfo
+				tcpConn, synPacket, err = packet.Current().DialConnInfo(laddr, raddr, outbound.DialConfig(), nil)
+				if err != nil {
+					return nil, err
+				}
+				if synPacket == nil {
+					if tcpConn != nil {
+						tcpConn.Close()
+					}
+					return nil, errors.New("connection does not exist")
+				}
+				synPacket.AddTCPSeq(1)
+				sender = packet.NewBackendSender(packet.Current(), synPacket)
+			} else {
+				dialer := net.Dialer{Deadline: deadline}
+				conn, err := dialer.DialTCP(context.Background(), "tcp", netutil.TCPAddrPort(laddr), netutil.TCPAddrPort(raddr))
+				if err != nil {
+					return nil, err
+				}
+				tcpConn = conn
 			}
 		}
+		return completeSOCKS5UDPAssociate(outbound, tcpConn, sender, tcpHint, laddr, raddr.IP.String(), host, port, deadline)
+	}
 
-		var b [264]byte
-		if tcpHint != 0 {
-			if err := packet.Current().ModifyAndSendPacket(synPacket, b[:], tcpHint, outbound.TTL, 2); err != nil {
-				tcpConn.Close()
-				return nil, err
-			}
-		}
+	return nil, errInvalidProxy
+}
 
-		if _, err = socks5.NegotiateAuth(tcpConn, outbound.Authorization); err != nil {
-			tcpConn.Close()
-			return nil, errInvalidProxy
-		}
-
-		// the client may send from any address, so the request carries 0.0.0.0:0
-		if _, err = tcpConn.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+func completeSOCKS5UDPAssociate(
+	outbound *config.Outbound,
+	tcpConn net.Conn,
+	sender packet.PacketSender,
+	tcpHint uint32,
+	laddr *net.TCPAddr,
+	fallbackRelayHost string,
+	host string,
+	port int,
+	deadline time.Time,
+) (net.Conn, error) {
+	if !deadline.IsZero() {
+		if err := tcpConn.SetDeadline(deadline); err != nil {
 			tcpConn.Close()
 			return nil, err
 		}
-		if _, err = io.ReadFull(tcpConn, b[:4]); err != nil {
+	}
+
+	var b [264]byte
+	if sender != nil && tcpHint != 0 {
+		if err := sender.SendModifiedPacket(b[:], tcpHint, outbound.TTL, 2); err != nil {
 			tcpConn.Close()
 			return nil, err
 		}
-		if b[0] != 0x05 || b[1] != 0x00 {
+	}
+
+	if _, err := socks5.NegotiateAuth(tcpConn, outbound.Authorization); err != nil {
+		tcpConn.Close()
+		return nil, errInvalidProxy
+	}
+
+	// the client may send from any address, so the request carries 0.0.0.0:0
+	if _, err := tcpConn.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		tcpConn.Close()
+		return nil, err
+	}
+	if _, err := io.ReadFull(tcpConn, b[:4]); err != nil {
+		tcpConn.Close()
+		return nil, err
+	}
+	if b[0] != 0x05 || b[1] != 0x00 {
+		tcpConn.Close()
+		return nil, errInvalidProxy
+	}
+
+	var udpAddr net.UDPAddr
+	switch b[3] {
+	case 0x01:
+		if _, err := io.ReadFull(tcpConn, b[4:10]); err != nil {
 			tcpConn.Close()
-			return nil, errInvalidProxy
+			return nil, err
 		}
-
-		var udpAddr net.UDPAddr
-		switch b[3] {
-		case 0x01:
-			if _, err = io.ReadFull(tcpConn, b[4:10]); err != nil {
-				tcpConn.Close()
-				return nil, err
-			}
-			udpAddr.IP = net.IP(b[4:8])
-			udpAddr.Port = int(binary.BigEndian.Uint16(b[8:10]))
-		case 0x03:
-			if _, err = io.ReadFull(tcpConn, b[4:5]); err != nil {
-				tcpConn.Close()
-				return nil, err
-			}
-			hostLen := int(b[4])
-			if _, err = io.ReadFull(tcpConn, b[5:7+hostLen]); err != nil {
-				tcpConn.Close()
-				return nil, err
-			}
-			udpAddr.IP = net.ParseIP(string(b[5 : 5+hostLen]))
-			udpAddr.Port = int(binary.BigEndian.Uint16(b[5+hostLen:]))
-		case 0x04:
-			if _, err = io.ReadFull(tcpConn, b[4:22]); err != nil {
-				tcpConn.Close()
-				return nil, err
-			}
-			udpAddr.IP = net.IP(b[4:20])
-			udpAddr.Port = int(binary.BigEndian.Uint16(b[20:22]))
-		default:
+		udpAddr.IP = net.IP(b[4:8])
+		udpAddr.Port = int(binary.BigEndian.Uint16(b[8:10]))
+	case 0x03:
+		if _, err := io.ReadFull(tcpConn, b[4:5]); err != nil {
 			tcpConn.Close()
-			return nil, errInvalidProxy
+			return nil, err
 		}
-
-		// a proxy behind NAT may reply with an unspecified address
-		if udpAddr.IP == nil || udpAddr.IP.IsUnspecified() {
-			udpAddr.IP = raddr.IP
+		hostLen := int(b[4])
+		if _, err := io.ReadFull(tcpConn, b[5:7+hostLen]); err != nil {
+			tcpConn.Close()
+			return nil, err
 		}
+		udpAddr.IP = net.ParseIP(string(b[5 : 5+hostLen]))
+		udpAddr.Port = int(binary.BigEndian.Uint16(b[5+hostLen:]))
+	case 0x04:
+		if _, err := io.ReadFull(tcpConn, b[4:22]); err != nil {
+			tcpConn.Close()
+			return nil, err
+		}
+		udpAddr.IP = net.IP(b[4:20])
+		udpAddr.Port = int(binary.BigEndian.Uint16(b[20:22]))
+	default:
+		tcpConn.Close()
+		return nil, errInvalidProxy
+	}
 
+	relayHost := fallbackRelayHost
+	if udpAddr.IP != nil && !udpAddr.IP.IsUnspecified() {
+		relayHost = udpAddr.IP.String()
+	} else if parsed := net.ParseIP(fallbackRelayHost); parsed != nil {
+		udpAddr.IP = parsed
+	}
+
+	var (
+		udpConn net.Conn
+		err     error
+	)
+	if outbound.UsesProxyDevice() {
+		udpConn, err = DialUDPWithDeadline(outbound.DeviceOutbound, relayHost, udpAddr.Port, deadline)
+	} else if outbound.UsesTunnel() {
+		ap := netutil.TCPAddrPort(&net.TCPAddr{IP: udpAddr.IP, Port: udpAddr.Port})
+		if !ap.IsValid() || !outbound.TunnelAcceptsAddr(ap.Addr()) {
+			tcpConn.Close()
+			return nil, errors.New("tunnel cannot reach SOCKS5 UDP relay address")
+		}
+		udpConn, err = outbound.TunnelEndpoint().DialUDP(ap)
+	} else {
 		var uladdr *net.UDPAddr
 		if laddr != nil {
 			uladdr = &net.UDPAddr{IP: laddr.IP}
 		}
-		udpConn, err := net.DialUDP("udp", uladdr, &udpAddr)
-		if err != nil {
-			tcpConn.Close()
-			return nil, err
-		}
-
-		if err = tcpConn.SetDeadline(time.Time{}); err != nil {
-			udpConn.Close()
-			tcpConn.Close()
-			return nil, err
-		}
-		return socks5.NewUDPConn(udpConn, tcpConn, host, port), nil
+		udpConn, err = net.DialUDP("udp", uladdr, &udpAddr)
+	}
+	if err != nil {
+		tcpConn.Close()
+		return nil, err
 	}
 
-	return nil, errInvalidProxy
+	if err = tcpConn.SetDeadline(time.Time{}); err != nil {
+		udpConn.Close()
+		tcpConn.Close()
+		return nil, err
+	}
+	return socks5.NewUDPConn(udpConn, tcpConn, host, port), nil
 }

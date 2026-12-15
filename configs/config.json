@@ -1,6 +1,6 @@
 {
     "profiles": ["default.conf"],
-    "vaddrprefix": 6,
+    "vaddrprefix": "198.18.0.0/16",
     "dns": [
         {
             "name": "default",

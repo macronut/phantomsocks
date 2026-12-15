@@ -468,12 +468,12 @@ func TestAllDNSProtocolsOver6in4Tunnel(t *testing.T) {
 
 	loadTestProfile(t, []config.OutboundConfig{
 		{Name: "default", DNS: "udp://127.0.0.1:53"},
-		{Name: "he-6in4", Protocol: "6in4", Hint: "quic-frag"},
+		{Name: "6in4-tun", Protocol: "6in4", Hint: "quic-frag"},
 	}, `
-[he-6in4]
+[6in4-tun]
 2001:db8::/32
 `)
-	ob := config.GetOutboundByName("he-6in4")
+	ob := config.GetOutboundByName("6in4-tun")
 	ob.Tunnel = mockTun
 
 	for _, tc := range []struct {
@@ -565,12 +565,12 @@ func TestDoTAndDoHStreamHintsOver6in4Tunnel(t *testing.T) {
 
 	loadTestProfile(t, []config.OutboundConfig{
 		{Name: "default", DNS: "udp://127.0.0.1:53"},
-		{Name: "he-6in4", Protocol: "6in4", Hint: "tls-frag,tcp-frag"},
+		{Name: "6in4-tun", Protocol: "6in4", Hint: "tls-frag,tcp-frag"},
 	}, `
-[he-6in4]
+[6in4-tun]
 2001:db8::/32
 `)
-	ob := config.GetOutboundByName("he-6in4")
+	ob := config.GetOutboundByName("6in4-tun")
 	ob.Tunnel = mockTun
 
 	prevTCPDialer := TCPDialer

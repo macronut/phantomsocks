@@ -293,3 +293,90 @@ func TestStackUDPDisallowedDropsWithoutDial(t *testing.T) {
 		t.Fatalf("expected 0 dials for disallowed UDP, got %d", dialed.Load())
 	}
 }
+
+func TestStackVirtualDNSInterception(t *testing.T) {
+	dnsAddr := netip.MustParseAddr("198.19.0.2")
+	var udpProxyDialed atomic.Int32
+	var tcpProxyCalled atomic.Int32
+
+	h := newTestHarness(t, StackConfig{
+		DNSAddr: dnsAddr,
+		DNSUDPHandler: func(req []byte) []byte {
+			return append([]byte("udp-dns:"), req...)
+		},
+		DNSTCPHandler: func(conn net.Conn) {
+			defer conn.Close()
+			buf := make([]byte, 64)
+			n, err := conn.Read(buf)
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write(append([]byte("tcp-dns:"), buf[:n]...))
+		},
+		TCPHandler: func(conn net.Conn, _ *net.TCPAddr) {
+			defer conn.Close()
+			tcpProxyCalled.Add(1)
+		},
+		UDPTargetResolver: func(dst *net.UDPAddr) (string, *config.Outbound) {
+			return dst.IP.String(), &config.Outbound{Hints: config.Hints{UDP: config.UDPHintUDP}}
+		},
+		UDPDialer: func(_ *config.Outbound, _ string, _ int, _ time.Time) (net.Conn, error) {
+			udpProxyDialed.Add(1)
+			c1, _ := net.Pipe()
+			return c1, nil
+		},
+	})
+
+	t.Run("UDP53", func(t *testing.T) {
+		dst := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(dnsAddr.As4()), Port: 53}
+		conn, err := gonet.DialUDP(h.clientStack, nil, &dst, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("DialUDP: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		if _, err := conn.Write([]byte("query1")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		buf := make([]byte, 128)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if got, want := string(buf[:n]), "udp-dns:query1"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if udpProxyDialed.Load() != 0 {
+			t.Fatalf("expected virtual DNS UDP not to dial outbound, got %d dials", udpProxyDialed.Load())
+		}
+	})
+
+	t.Run("TCP53", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		dst := tcpip.FullAddress{NIC: 1, Addr: tcpip.AddrFrom4(dnsAddr.As4()), Port: 53}
+		conn, err := gonet.DialContextTCP(ctx, h.clientStack, dst, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatalf("DialContextTCP: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		if _, err := conn.Write([]byte("query2")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		buf := make([]byte, 128)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if got, want := string(buf[:n]), "tcp-dns:query2"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+		if tcpProxyCalled.Load() != 0 {
+			t.Fatalf("expected virtual DNS TCP not to hit TCPHandler, got %d calls", tcpProxyCalled.Load())
+		}
+	})
+}

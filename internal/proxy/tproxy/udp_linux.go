@@ -2,7 +2,6 @@ package tproxy
 
 import (
 	"bytes"
-	"encoding/binary"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -393,8 +392,7 @@ func (session *udpSession) relayReplies() {
 
 func getUDPTarget(dstAddr *net.UDPAddr) (string, *config.Outbound) {
 	ip := dstAddr.IP
-	if ip4 := ip.To4(); ip4 != nil && ip4[0] == dns.VirtualAddrPrefix {
-		index := int(binary.BigEndian.Uint16(ip4[2:4]))
+	if index, ok := dns.ParseFakeIPIndex(ip); ok {
 		name, ob, ok := config.GetDNSLie(index)
 		if !ok {
 			return "", nil

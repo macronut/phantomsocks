@@ -19,6 +19,114 @@ import (
 
 const maxProfileLineBytes = 1024 * 1024
 
+// ValidateProfile checks profile syntax against currently configured outbounds
+// (or any syntactically valid section name when no outbounds are configured yet).
+func ValidateProfile(content string) error {
+	var names []string
+	for name := range outboundsMap {
+		names = append(names, name)
+	}
+	return ValidateProfileWithOutbounds(content, names)
+}
+
+// ValidateProfileWithOutbounds checks profile text syntax without mutating
+// active routing or DNS state. When outboundNames is non-empty, every [section]
+// header must match one of the declared outbound names.
+func ValidateProfileWithOutbounds(content string, outboundNames []string) error {
+	var allowed map[string]struct{}
+	if len(outboundNames) > 0 {
+		allowed = make(map[string]struct{}, len(outboundNames))
+		for _, name := range outboundNames {
+			allowed[name] = struct{}{}
+		}
+	}
+
+	scanner := bufio.NewScanner(strings.NewReader(content))
+	scanner.Buffer(make([]byte, 0, 64*1024), maxProfileLineBytes)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		if len(line) == 0 || line[0] == '#' {
+			continue
+		}
+
+		l, _, _ := strings.Cut(line, "#")
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+
+		key, val, hasEq := strings.Cut(l, "=")
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+
+		if !hasEq {
+			if section, ok := strings.CutPrefix(key, "["); ok {
+				if !strings.HasSuffix(section, "]") {
+					return fmt.Errorf("line %d: unclosed section header %q", lineNo, key)
+				}
+				name := strings.TrimSpace(strings.TrimSuffix(section, "]"))
+				if name == "" {
+					return fmt.Errorf("line %d: empty section name", lineNo)
+				}
+				if allowed != nil {
+					if _, exists := allowed[name]; !exists {
+						return fmt.Errorf("line %d: unknown outbound %q", lineNo, name)
+					}
+				}
+				continue
+			}
+			if len(key) > domainRuleLimit(key) {
+				return fmt.Errorf("line %d: domain rule %q exceeds %d bytes", lineNo, key, domainRuleLimit(key))
+			}
+			continue
+		}
+
+		switch {
+		case key == "dns-min-ttl":
+			ttl, err := strconv.Atoi(val)
+			if err != nil || ttl < 0 {
+				return fmt.Errorf("line %d: invalid dns-min-ttl %q", lineNo, val)
+			}
+		case key == "subdomain":
+			continue
+		case strings.HasSuffix(key, "]"):
+			domain, kind, ok := strings.Cut(strings.TrimSuffix(key, "]"), "[")
+			if !ok || domain == "" {
+				return fmt.Errorf("line %d: invalid record directive %q", lineNo, key)
+			}
+			if len(domain) > domainRuleLimit(domain) {
+				return fmt.Errorf("line %d: domain rule %q exceeds %d bytes", lineNo, domain, domainRuleLimit(domain))
+			}
+			switch kind {
+			case "cname":
+				if val == "" {
+					return fmt.Errorf("line %d: empty cname value for %q", lineNo, domain)
+				}
+			case "ech":
+				if _, err := base64.StdEncoding.DecodeString(val); err != nil {
+					return fmt.Errorf("line %d: invalid base64 ech for %q: %w", lineNo, domain, err)
+				}
+			default:
+				return fmt.Errorf("line %d: unsupported record directive %q", lineNo, kind)
+			}
+		default:
+			if key == "" {
+				return fmt.Errorf("line %d: missing domain before '='", lineNo)
+			}
+			if len(key) > domainRuleLimit(key) {
+				return fmt.Errorf("line %d: domain rule %q exceeds %d bytes", lineNo, key, domainRuleLimit(key))
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("scan profile: %w", err)
+	}
+	return nil
+}
+
 // LoadProfile reads routing rules from a profile file into DefaultProfile.
 func LoadProfile(filename string) error {
 	conf, err := os.Open(filename)
@@ -106,14 +214,16 @@ func applyProfileAssignment(line, entry, key, val string, currentOutbound *Outbo
 		return nil // Ignore the retired setting in existing profiles.
 	case strings.HasSuffix(key, "]"):
 		if domain, kind, ok := strings.Cut(strings.TrimSuffix(key, "]"), "["); ok {
-			if records, ok := dns.Cache[domain]; ok {
+			if records := dns.LoadCache(domain); records != nil {
 				var err error
+				dns.RecordMutex.Lock()
 				switch kind {
 				case "cname":
 					records.CNAME = val
 				case "ech":
 					records.ECH, err = base64.StdEncoding.DecodeString(val)
 				}
+				dns.RecordMutex.Unlock()
 				if err != nil {
 					slog.Error("profile entry decode failed", "entry", entry, "err", err)
 				}
@@ -121,8 +231,8 @@ func applyProfileAssignment(line, entry, key, val string, currentOutbound *Outbo
 		}
 	case strings.HasPrefix(val, "["):
 		quote := strings.TrimSuffix(strings.TrimPrefix(val, "["), "]")
-		if records, ok := dns.Cache[quote]; ok {
-			dns.Cache[key] = records
+		if records := dns.LoadCache(quote); records != nil {
+			dns.StoreCache(key, records)
 		}
 		if outbound, ok := DefaultProfile.domainMap[quote]; ok {
 			DefaultProfile.setDomain(key, outbound)
@@ -144,7 +254,8 @@ func addProfileRecords(key, val string, currentOutbound *Outbound) {
 	for rawAddr := range strings.SplitSeq(val, ",") {
 		parsedIP := net.ParseIP(rawAddr)
 		if parsedIP == nil {
-			if result, ok := dns.Cache[rawAddr]; ok {
+			if result := dns.LoadCache(rawAddr); result != nil {
+				dns.RecordMutex.RLock()
 				if result.IPv4Hint != nil {
 					if records.IPv4Hint == nil {
 						records.IPv4Hint = new(dns.RecordAddresses)
@@ -157,6 +268,7 @@ func addProfileRecords(key, val string, currentOutbound *Outbound) {
 					}
 					records.IPv6Hint.Addresses = append(records.IPv6Hint.Addresses, result.IPv6Hint.Addresses...)
 				}
+				dns.RecordMutex.RUnlock()
 			} else {
 				records.CNAME = rawAddr
 			}
@@ -181,7 +293,7 @@ func addProfileRecords(key, val string, currentOutbound *Outbound) {
 		target = ip.String()
 	}
 	DefaultProfile.setDomain(target, currentOutbound)
-	dns.Cache[target] = records
+	dns.StoreCache(target, records)
 }
 
 func addProfileRoute(key string, currentOutbound *Outbound) {
@@ -214,9 +326,9 @@ func addProfileRoute(key string, currentOutbound *Outbound) {
 		return
 	}
 
-	if currentOutbound.DNS != nil || currentOutbound.Protocol != 0 {
+	if currentOutbound.DNS != nil || currentOutbound.Protocol != 0 || currentOutbound.UsesTunnel() {
 		DefaultProfile.setDomain(key, currentOutbound)
-		dns.Cache[key] = new(dns.Records)
+		dns.StoreCache(key, new(dns.Records))
 	} else {
 		DefaultProfile.setDomain(key, nil)
 	}
@@ -243,14 +355,15 @@ func LoadHosts(filename string) error {
 			continue
 		}
 
-		var records *dns.Records
-		if _, ok := dns.Cache[name]; ok {
+		if dns.LoadCache(name) != nil {
 			continue
 		}
 
-		records = new(dns.Records)
+		records := new(dns.Records)
 		if parent := dns.LoadParentCache(name); parent != nil {
+			dns.RecordMutex.RLock()
 			*records = *parent
+			dns.RecordMutex.RUnlock()
 		}
 
 		outbound, _ := DefaultProfile.GetOutbound(name)
@@ -269,7 +382,7 @@ func LoadHosts(filename string) error {
 		} else {
 			records.IPv6Hint = &dns.RecordAddresses{TTL: 0x7FFFFFFFFFFFFFFF, Addresses: []net.IP{ip}}
 		}
-		dns.Cache[name] = records
+		dns.StoreCache(name, records)
 	}
 	if err := scanner.Err(); err != nil {
 		slog.Error("read hosts failed", "file", filename, "err", err)

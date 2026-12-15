@@ -2,7 +2,9 @@ package dns
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 )
@@ -13,9 +15,12 @@ type Lie struct {
 	Target any
 }
 
+// DefaultVirtualAddrPrefix is the default IPv4 CIDR used for synthetic FakeIP addresses.
+var DefaultVirtualAddrPrefix = netip.MustParsePrefix("198.18.0.0/16")
+
 var (
-	// VirtualAddrPrefix is the leading IPv4 octet used for synthetic FakeIP addresses.
-	VirtualAddrPrefix byte = 255
+	// VirtualAddrPrefix is the IPv4 CIDR used for synthetic FakeIP addresses.
+	VirtualAddrPrefix = DefaultVirtualAddrPrefix
 	// MinTTL is the minimum TTL floor applied to parsed DNS answer records.
 	MinTTL uint32
 
@@ -30,17 +35,74 @@ var (
 	liesLock sync.Mutex
 )
 
+// SetVirtualAddrPrefix parses and sets the IPv4 CIDR used for synthetic FakeIP addresses.
+func SetVirtualAddrPrefix(cidr string) error {
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(cidr))
+	if err != nil {
+		return fmt.Errorf("parse virtual address CIDR %q: %w", cidr, err)
+	}
+	addr := prefix.Addr()
+	if addr.Zone() != "" {
+		return fmt.Errorf("virtual address CIDR %q must not have a zone", cidr)
+	}
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+		bits := prefix.Bits() - 96
+		if bits < 0 {
+			return fmt.Errorf("virtual address CIDR %q has invalid IPv4-mapped prefix length", cidr)
+		}
+		prefix = netip.PrefixFrom(addr, bits)
+	}
+	if !prefix.Addr().Is4() {
+		return fmt.Errorf("virtual address CIDR %q must be an IPv4 prefix", cidr)
+	}
+	if prefix.Bits() < 1 || prefix.Bits() > 30 {
+		return fmt.Errorf("virtual address CIDR %q prefix length must be between /1 and /30", cidr)
+	}
+	VirtualAddrPrefix = prefix.Masked()
+	return nil
+}
+
+// FakeIPv4 encodes a FakeIP table index into an IPv4 address within VirtualAddrPrefix.
+func FakeIPv4(index uint32) [4]byte {
+	prefix := VirtualAddrPrefix.Masked()
+	if !prefix.IsValid() || !prefix.Addr().Is4() {
+		prefix = DefaultVirtualAddrPrefix
+	}
+	base := binary.BigEndian.Uint32(prefix.Addr().AsSlice())
+	hostBits := 32 - prefix.Bits()
+	hostMask := uint32((uint64(1) << hostBits) - 1)
+	var out [4]byte
+	binary.BigEndian.PutUint32(out[:], base|(index&hostMask))
+	return out
+}
+
+// IsFakeIP reports whether ip falls within the configured FakeIP range.
+func IsFakeIP(ip net.IP) bool {
+	_, ok := ParseFakeIPIndex(ip)
+	return ok
+}
+
 // ParseFakeIPIndex extracts the FakeIP table index from ip if it belongs to the FakeIP range.
 func ParseFakeIPIndex(ip net.IP) (int, bool) {
-	switch ip[0] {
-	case 0:
-		if len(ip) == net.IPv6len {
-			return int(binary.BigEndian.Uint16(ip[14:16])), true
+	if len(ip) == 0 {
+		return 0, false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		addr, ok := netip.AddrFromSlice(ip4)
+		if !ok {
+			return 0, false
 		}
-	case VirtualAddrPrefix:
-		if len(ip) == net.IPv4len {
-			return int(binary.BigEndian.Uint16(ip[2:4])), true
+		prefix := VirtualAddrPrefix.Masked()
+		if !prefix.IsValid() || !prefix.Contains(addr) {
+			return 0, false
 		}
+		hostBits := 32 - prefix.Bits()
+		hostMask := uint32((uint64(1) << hostBits) - 1)
+		return int(binary.BigEndian.Uint32(ip4) & hostMask), true
+	}
+	if len(ip) == net.IPv6len && ip[0] == 0 {
+		return int(binary.BigEndian.Uint16(ip[14:16])), true
 	}
 
 	return 0, false
@@ -148,4 +210,17 @@ func GetLie(index int) (Lie, bool) {
 		return Lie{}, false
 	}
 	return lies[index], true
+}
+
+// Reset clears the in-memory DNS cache, FakeIP mapping table, and minimum TTL floor.
+func Reset() {
+	CacheMutex.Lock()
+	Cache = make(map[string]*Records)
+	CacheMutex.Unlock()
+
+	liesLock.Lock()
+	lies = []Lie{{Name: "phantom.socks"}}
+	liesLock.Unlock()
+
+	MinTTL = 0
 }

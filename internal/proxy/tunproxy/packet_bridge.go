@@ -1,0 +1,136 @@
+//go:build tunnel
+
+package tunproxy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+
+	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+)
+
+const packetBridgeQueueSize = 256
+
+// PacketBridge connects an external packet source/sink (such as Apple's
+// NEPacketTunnelFlow or a Darwin utun socket) to a gVisor tunproxy.Stack.
+type PacketBridge struct {
+	ep     *channel.Endpoint
+	stack  *Stack
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu        sync.RWMutex
+	closed    bool
+	closeOnce sync.Once
+}
+
+// NewPacketBridge creates a gVisor netstack backed by an in-memory channel
+// endpoint. Outbound L3 packets produced by the stack are delivered to
+// onOutbound with family equal to 4 (IPv4) or 6 (IPv6).
+func NewPacketBridge(mtu int, cfg StackConfig, onOutbound func(packet []byte, family int)) (*PacketBridge, error) {
+	if mtu == 0 {
+		mtu = DefaultMTU
+	}
+	if mtu < MinMTU || mtu > MaxMTU {
+		return nil, fmt.Errorf("TUN MTU %d out of range [%d, %d]", mtu, MinMTU, MaxMTU)
+	}
+	if onOutbound == nil {
+		return nil, errors.New("outbound packet callback is required")
+	}
+
+	ep := channel.New(packetBridgeQueueSize, uint32(mtu), "")
+	st, err := NewStack(ep, cfg)
+	if err != nil {
+		ep.Close()
+		return nil, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	b := &PacketBridge{
+		ep:     ep,
+		stack:  st,
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+
+	go b.pumpOutbound(ctx, onOutbound)
+	return b, nil
+}
+
+func (b *PacketBridge) pumpOutbound(ctx context.Context, onOutbound func(packet []byte, family int)) {
+	defer close(b.done)
+	for {
+		pkt := b.ep.ReadContext(ctx)
+		if pkt == nil {
+			return
+		}
+		var family int
+		switch pkt.NetworkProtocolNumber {
+		case ipv4.ProtocolNumber:
+			family = 4
+		case ipv6.ProtocolNumber:
+			family = 6
+		}
+		view := pkt.ToView()
+		data := view.AsSlice()
+		pkt.DecRef()
+		if family != 0 && len(data) > 0 {
+			out := make([]byte, len(data))
+			copy(out, data)
+			onOutbound(out, family)
+		}
+		view.Release()
+	}
+}
+
+// InjectInbound feeds a single raw L3 IPv4/IPv6 packet into the gVisor stack.
+func (b *PacketBridge) InjectInbound(packet []byte) error {
+	if len(packet) == 0 {
+		return nil
+	}
+	var proto tcpip.NetworkProtocolNumber
+	switch packet[0] >> 4 {
+	case 4:
+		proto = ipv4.ProtocolNumber
+	case 6:
+		proto = ipv6.ProtocolNumber
+	default:
+		return fmt.Errorf("unsupported IP version %d", packet[0]>>4)
+	}
+
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.closed {
+		return errors.New("packet bridge is closed")
+	}
+	b.ep.InjectInbound(proto, stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(packet),
+	}))
+	return nil
+}
+
+// Close shuts down the gVisor stack and stops outbound packet delivery.
+func (b *PacketBridge) Close() error {
+	if b == nil {
+		return nil
+	}
+	var closeErr error
+	b.closeOnce.Do(func() {
+		b.mu.Lock()
+		b.closed = true
+		b.mu.Unlock()
+
+		b.cancel()
+		b.ep.Close()
+		<-b.done
+		closeErr = b.stack.Close()
+	})
+	return closeErr
+}

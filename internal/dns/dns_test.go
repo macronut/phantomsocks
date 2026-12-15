@@ -78,10 +78,33 @@ func TestDNSResponseAddresses(t *testing.T) {
 }
 
 func TestDNSFakeIPAndNegativeResponses(t *testing.T) {
+	origPrefix := VirtualAddrPrefix
+	t.Cleanup(func() { VirtualAddrPrefix = origPrefix })
+
 	request := PackRequest("example.com", 1, 123, "", 0)
 	response := (&Records{Index: 0x1234}).BuildResponse(request, 1, 60)
-	if !bytes.Equal(response[len(response)-4:], []byte{VirtualAddrPrefix, 0, 0x12, 0x34}) {
-		t.Fatalf("bad fake IP: %x", response)
+	wantFakeIP := FakeIPv4(0x1234)
+	if !bytes.Equal(response[len(response)-4:], wantFakeIP[:]) {
+		t.Fatalf("bad fake IP: %x (want %x)", response, wantFakeIP)
+	}
+	if err := SetVirtualAddrPrefix("10.10.0.0/16"); err != nil {
+		t.Fatalf("SetVirtualAddrPrefix: %v", err)
+	}
+	response = (&Records{Index: 0x0102}).BuildResponse(request, 1, 60)
+	if !bytes.Equal(response[len(response)-4:], []byte{10, 10, 1, 2}) {
+		t.Fatalf("bad custom CIDR fake IP: %x", response)
+	}
+	if idx, ok := ParseFakeIPIndex(net.IPv4(10, 10, 1, 2)); !ok || idx != 0x0102 {
+		t.Fatalf("ParseFakeIPIndex(10.10.1.2) = (%d, %v), want (%d, true)", idx, ok, 0x0102)
+	}
+	if _, ok := ParseFakeIPIndex(net.IPv4(10, 11, 1, 2)); ok {
+		t.Fatal("10.11.1.2 must not match 10.10.0.0/16")
+	}
+	if err := SetVirtualAddrPrefix("2001:db8::/64"); err == nil {
+		t.Fatal("expected error for IPv6 CIDR")
+	}
+	if err := SetVirtualAddrPrefix("198.18.0.0/32"); err == nil {
+		t.Fatal("expected error for /32 CIDR")
 	}
 	for _, tt := range []struct {
 		name  string
