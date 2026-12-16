@@ -1,7 +1,6 @@
 package packet
 
 import (
-	"context"
 	"fmt"
 	"log/slog"
 	"net"
@@ -10,8 +9,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/macronut/phantomsocks/internal/netutil"
 )
 
 const (
@@ -24,34 +21,13 @@ const (
 
 // DialWithOption opens a TCP connection on Linux with optional MSS, TFO, TTL, and keep-alive socket options.
 func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepalive bool, timeout time.Duration) (net.Conn, error) {
-	d := net.Dialer{
-		Timeout: timeout,
-		Control: func(network, address string, c syscall.RawConn) error {
-			return c.Control(func(fd uintptr) {
-				if mss > 0 {
-					syscall.SetsockoptInt(int(fd), syscall.SOL_TCP, syscall.TCP_MAXSEG, mss)
-				}
-				if tcpFastOpen {
-					// #define TCP_FASTOPEN_CONNECT 30
-					syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, 30, 1)
-				}
-				if ttl > 0 {
-					syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TTL, ttl)
-				}
-				if keepalive {
-					syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE, 1)
-				}
-
-				syscall.SetNonblock(int(fd), true)
-			})
-		},
-	}
-
-	conn, err := d.DialTCP(context.Background(), "tcp", netutil.TCPAddrPort(laddr), netutil.TCPAddrPort(raddr))
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
+	return dialUnixWithOption(laddr, raddr, ttl, mss, keepalive, timeout, func(fd int) {
+		if tcpFastOpen {
+			// #define TCP_FASTOPEN_CONNECT 30
+			_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, 30, 1)
+		}
+		_ = unix.SetNonblock(fd, true)
+	})
 }
 
 // GetOriginalDST queries SO_ORIGINAL_DST / IP6T_SO_ORIGINAL_DST for a transparently redirected Linux socket.
@@ -108,121 +84,6 @@ func GetOriginalDST(conn *net.TCPConn) (*net.TCPAddr, error) {
 		return nil, sockErr
 	}
 	return tcpAddr, nil
-}
-
-func sendOOB(rawConn syscall.RawConn, data []byte) error {
-	var sendErr error
-	if err := rawConn.Write(func(fd uintptr) bool {
-		err := syscall.Sendto(int(fd), data, syscall.MSG_OOB, nil)
-		if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
-			return false
-		}
-		sendErr = err
-		return true
-	}); err != nil {
-		return err
-	}
-	return sendErr
-}
-
-// SendWithOption temporarily applies TOS/TTL socket options and sends payload (optionally with MSG_OOB).
-func SendWithOption(conn net.Conn, payload, oob []byte, tos, ttl int) error {
-	tcpConn, ok := conn.(*net.TCPConn)
-	if !ok {
-		if oob == nil {
-			_, err := conn.Write(payload)
-			return err
-		}
-		return nil
-	}
-	rawConn, err := tcpConn.SyscallConn()
-	if err != nil {
-		return err
-	}
-
-	var (
-		opt, ttlOpt, tosOpt int
-		sockErr             error
-	)
-	if err := rawConn.Control(func(rawFD uintptr) {
-		fd := int(rawFD)
-		sa, err := syscall.Getsockname(fd)
-		if err != nil {
-			sockErr = err
-			return
-		}
-		switch sa.(type) {
-		case *syscall.SockaddrInet4:
-			opt = syscall.IPPROTO_IP
-			ttlOpt = syscall.IP_TTL
-			tosOpt = syscall.IP_TOS
-		case *syscall.SockaddrInet6:
-			opt = syscall.IPPROTO_IPV6
-			ttlOpt = syscall.IPV6_UNICAST_HOPS
-			tosOpt = syscall.IPV6_TCLASS
-		}
-		if tos != 0 {
-			if err := syscall.SetsockoptInt(fd, opt, tosOpt, tos); err != nil {
-				sockErr = err
-				return
-			}
-		}
-		if ttl != 0 {
-			if err := syscall.SetsockoptInt(fd, opt, ttlOpt, ttl); err != nil {
-				sockErr = err
-				return
-			}
-		}
-	}); err != nil {
-		return err
-	}
-	if sockErr != nil {
-		return sockErr
-	}
-
-	restoreOptions := func() error {
-		if tos == 0 && ttl == 0 {
-			return nil
-		}
-		var restoreErr error
-		if err := rawConn.Control(func(rawFD uintptr) {
-			fd := int(rawFD)
-			if tos != 0 {
-				if err := syscall.SetsockoptInt(fd, opt, tosOpt, 0); err != nil {
-					restoreErr = err
-					return
-				}
-			}
-			if ttl != 0 {
-				if err := syscall.SetsockoptInt(fd, opt, ttlOpt, 64); err != nil {
-					restoreErr = err
-					return
-				}
-			}
-		}); err != nil {
-			return err
-		}
-		return restoreErr
-	}
-
-	var writeErr error
-	if oob != nil {
-		buf := make([]byte, len(payload)+1)
-		copy(buf, payload)
-		buf[len(payload)] = oob[0]
-		writeErr = sendOOB(rawConn, buf)
-		if writeErr == nil && len(oob) > 1 {
-			writeErr = sendOOB(rawConn, oob[1:2])
-		}
-	} else {
-		_, writeErr = conn.Write(payload)
-	}
-
-	restoreErr := restoreOptions()
-	if writeErr != nil {
-		return writeErr
-	}
-	return restoreErr
 }
 
 // GetTCPState returns the Linux TCP_INFO state byte for conn without switching conn to blocking mode.

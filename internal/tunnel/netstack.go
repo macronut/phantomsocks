@@ -190,7 +190,7 @@ func (t *Stack) dialTCP(ctx context.Context, addr netip.AddrPort, cfg packet.Dia
 	if cfg.TCPHint&packet.TCPHintKeepAlive != 0 {
 		ep.SocketOptions().SetKeepAlive(true)
 	}
-	if cfg.TCPHint&(packet.TCPHintFrag|packet.TCPHintFake|packet.TCPHintReverse) != 0 {
+	if cfg.TCPHint&(packet.TCPHintFrag|packet.TCPHintInject|packet.TCPHintReverse) != 0 {
 		// Disable Nagle's algorithm so fragmented writes leave as distinct TCP segments.
 		ep.SocketOptions().SetDelayOption(false)
 	}

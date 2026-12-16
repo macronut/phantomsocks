@@ -1,25 +1,17 @@
-//go:build !linux && !windows && !darwin
+//go:build unix && !linux && !darwin
 
 package packet
 
 import (
-	"context"
 	"net"
 	"time"
-
-	"github.com/macronut/phantomsocks/internal/netutil"
 )
 
 const tcpStateEstablished uint8 = 1
 
-// DialWithOption opens a TCP connection with optional local address and timeout.
+// DialWithOption opens a TCP connection with optional local address, MSS, TTL, keep-alive, and timeout.
 func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepalive bool, timeout time.Duration) (net.Conn, error) {
-	d := net.Dialer{Timeout: timeout}
-	conn, err := d.DialTCP(context.Background(), "tcp", netutil.TCPAddrPort(laddr), netutil.TCPAddrPort(raddr))
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
+	return dialUnixWithOption(laddr, raddr, ttl, mss, keepalive, timeout, nil)
 }
 
 // GetOriginalDST returns the local TCP address of conn on non-Linux/non-Windows platforms.
@@ -31,15 +23,6 @@ func GetOriginalDST(conn *net.TCPConn) (*net.TCPAddr, error) {
 	}
 
 	return localTCPAddr, nil
-}
-
-// SendWithOption writes payload directly when oob is nil; OOB/TOS/TTL options are no-ops on non-Linux platforms.
-func SendWithOption(conn net.Conn, payload, oob []byte, tos, ttl int) error {
-	if oob == nil {
-		_, err := conn.Write(payload)
-		return err
-	}
-	return nil
 }
 
 // SendWithFakePayload is a no-op on platforms without Linux splice support.
