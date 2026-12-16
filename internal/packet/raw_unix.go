@@ -29,9 +29,9 @@ var rawHintMap = selectHints(
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
+	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
 	"tfo", "udp", "quic", "no-tcp", "delay",
-	"reverse", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "zero",
+	"reverse", "ofo", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 
@@ -247,11 +247,14 @@ func monitorBPFDevice(device string) {
 }
 
 func parseBPFBuffer(buf []byte, onFrame func(frame []byte)) {
+	// On macOS (XNU), SIZEOF_BPF_HDR is 18 bytes (excluding 2-byte struct tail padding),
+	// so DLT_EN10MB sets bh_hdrlen = BPF_WORDALIGN(18+14)-14 = 18 < unix.SizeofBpfHdr (20).
+	const minBpfHdrLen = int(unsafe.Offsetof(unix.BpfHdr{}.Hdrlen) + unsafe.Sizeof(unix.BpfHdr{}.Hdrlen))
 	for offset := 0; offset+unix.SizeofBpfHdr <= len(buf); {
 		hdr := (*unix.BpfHdr)(unsafe.Pointer(&buf[offset]))
 		hdrLen := int(hdr.Hdrlen)
 		capLen := int(hdr.Caplen)
-		if hdrLen < unix.SizeofBpfHdr || capLen < 0 || offset+hdrLen+capLen > len(buf) {
+		if hdrLen < minBpfHdrLen || capLen < 0 || offset+hdrLen+capLen > len(buf) {
 			break
 		}
 		onFrame(buf[offset+hdrLen : offset+hdrLen+capLen])

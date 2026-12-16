@@ -579,7 +579,7 @@ func (t *Stack) DialTCPFastOpen(ctx context.Context, addr netip.AddrPort, cfg pa
 		}
 	}
 
-	captureHandshake := cfg.TCPHint&packet.TCPHintFake != 0
+	captureHandshake := cfg.TCPHint&packet.TCPHintInject != 0
 	for attempt := range 2 {
 		maxSynPayload := t.maxTFOSynPayload(entry.peerMSS)
 		if maxSynPayload <= 0 {
@@ -667,7 +667,7 @@ func (t *Stack) dialTFOAttempt(
 	if cfg.TCPHint&packet.TCPHintKeepAlive != 0 {
 		ep.SocketOptions().SetKeepAlive(true)
 	}
-	if cfg.TCPHint&(packet.TCPHintFrag|packet.TCPHintFake|packet.TCPHintReverse) != 0 {
+	if cfg.TCPHint&(packet.TCPHintFrag|packet.TCPHintInject|packet.TCPHintReverse) != 0 {
 		ep.SocketOptions().SetDelayOption(false)
 	}
 

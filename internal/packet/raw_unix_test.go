@@ -227,9 +227,10 @@ func appendBPFRecord(buf []byte, hdrLen int, payload []byte) []byte {
 func TestParseBPFBuffer(t *testing.T) {
 	first := []byte("first-frame-123")
 	second := []byte("second-frame")
+	minHdrLen := int(unsafe.Offsetof(unix.BpfHdr{}.Hdrlen) + unsafe.Sizeof(unix.BpfHdr{}.Hdrlen))
 
 	var buf []byte
-	buf = appendBPFRecord(buf, unix.SizeofBpfHdr+2, first)
+	buf = appendBPFRecord(buf, minHdrLen, first)
 	buf = appendBPFRecord(buf, unix.SizeofBpfHdr, second)
 
 	var got [][]byte

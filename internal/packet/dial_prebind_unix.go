@@ -70,19 +70,7 @@ func dialTCPPreBind(ctx context.Context, laddr, raddr *net.TCPAddr, cfg DialConf
 			var ctrlErr error
 			if err := c.Control(func(rawFD uintptr) {
 				fd := int(rawFD)
-				if cfg.MTU > 0 {
-					_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_MAXSEG, int(cfg.MTU))
-				}
-				if cfg.MaxTTL > 0 {
-					if ipv6 {
-						_ = unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, int(cfg.MaxTTL))
-					} else {
-						_ = unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_TTL, int(cfg.MaxTTL))
-					}
-				}
-				if cfg.TCPHint&TCPHintKeepAlive != 0 {
-					_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1)
-				}
+				applyUnixTCPSockopts(fd, ipv6, int(cfg.MaxTTL), int(cfg.MTU), cfg.TCPHint&TCPHintKeepAlive != 0)
 				if err := unix.Bind(fd, bindSA); err != nil {
 					ctrlErr = err
 					return

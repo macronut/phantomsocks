@@ -3,7 +3,6 @@
 package packet
 
 import (
-	"context"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -16,8 +15,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
-
-	"github.com/macronut/phantomsocks/internal/netutil"
 )
 
 const (
@@ -222,19 +219,7 @@ func openDarwinTCPSocket(family, ttl, mss int, keepalive bool) (int, error) {
 		return -1, err
 	}
 	_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
-	if mss > 0 {
-		_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_MAXSEG, mss)
-	}
-	if ttl > 0 {
-		if family == unix.AF_INET6 {
-			_ = unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, ttl)
-		} else {
-			_ = unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_TTL, ttl)
-		}
-	}
-	if keepalive {
-		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1)
-	}
+	applyUnixTCPSockopts(fd, family == unix.AF_INET6, ttl, mss, keepalive)
 	return fd, nil
 }
 
@@ -421,34 +406,7 @@ func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepal
 	if tcpFastOpen {
 		return dialDarwinFastOpen(laddr, raddr, ttl, mss, keepalive, timeout)
 	}
-
-	d := net.Dialer{
-		Timeout: timeout,
-		Control: func(network, address string, c syscall.RawConn) error {
-			return c.Control(func(rawFD uintptr) {
-				fd := int(rawFD)
-				if mss > 0 {
-					_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_MAXSEG, mss)
-				}
-				if ttl > 0 {
-					if raddr != nil && raddr.IP.To4() == nil {
-						_ = unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, ttl)
-					} else {
-						_ = unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_TTL, ttl)
-					}
-				}
-				if keepalive {
-					_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1)
-				}
-			})
-		},
-	}
-
-	conn, err := d.DialTCP(context.Background(), "tcp", netutil.TCPAddrPort(laddr), netutil.TCPAddrPort(raddr))
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
+	return dialUnixWithOption(laddr, raddr, ttl, mss, keepalive, timeout, nil)
 }
 
 // GetOriginalDST returns the local TCP address of conn on macOS.
@@ -459,15 +417,6 @@ func GetOriginalDST(conn *net.TCPConn) (*net.TCPAddr, error) {
 		return nil, err
 	}
 	return localTCPAddr, nil
-}
-
-// SendWithOption writes payload directly when oob is nil; OOB/TOS/TTL options are no-ops on macOS.
-func SendWithOption(conn net.Conn, payload, oob []byte, tos, ttl int) error {
-	if oob == nil {
-		_, err := conn.Write(payload)
-		return err
-	}
-	return nil
 }
 
 // SendWithFakePayload is a no-op on macOS.
