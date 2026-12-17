@@ -1,4 +1,4 @@
-//go:build tunnel && (darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && rawsocket
+//go:build tunnel && (((darwin || freebsd) && rawsocket) || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf))
 
 package tunnel
 

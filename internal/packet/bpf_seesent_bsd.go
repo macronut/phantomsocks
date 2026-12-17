@@ -1,4 +1,4 @@
-//go:build (darwin || freebsd || netbsd || dragonfly) && rawsocket
+//go:build (darwin || freebsd || netbsd || dragonfly) && bpf
 
 package packet
 

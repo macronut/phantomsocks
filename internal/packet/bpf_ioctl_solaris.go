@@ -1,4 +1,4 @@
-//go:build (solaris || illumos) && rawsocket
+//go:build (solaris || illumos) && bpf
 
 package packet
 

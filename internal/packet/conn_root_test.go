@@ -1,4 +1,4 @@
-//go:build pcap || rawsocket || windivert
+//go:build pcap || rawsocket || windivert || bpf
 
 package packet
 

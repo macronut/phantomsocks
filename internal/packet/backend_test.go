@@ -2,6 +2,7 @@ package packet
 
 import (
 	"net"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -78,6 +79,13 @@ func TestCurrentBackend(t *testing.T) {
 	if b.Name() != "windivert" && b.SupportsTFOInjection() {
 		t.Fatalf("%s backend should report SupportsTFOInjection() == false", b.Name())
 	}
+	if _, ok := TunnelHints()["rand-flow"]; !ok {
+		t.Fatal("expected TunnelHints to include rand-flow")
+	}
+	wantRandFlow := b.Name() == "windivert" || (runtime.GOOS == "linux" && b.Name() == "rawsocket")
+	if _, ok := hints["rand-flow"]; ok != wantRandFlow {
+		t.Fatalf("%s/%s backend rand-flow support = %v, want %v", runtime.GOOS, b.Name(), ok, wantRandFlow)
+	}
 }
 
 func TestEnsureFastOpenNonTCPAndTFOInjected(t *testing.T) {
@@ -125,5 +133,33 @@ func TestHintsMergeAndZero(t *testing.T) {
 	wantQUIC := QUICHintFrag | QUICHintTTL | QUICHintRand | QUICHintReverse | QUICHintBogus | QUICHintACK
 	if h.IP != 0 || h.TCP != TCPHintTTL || h.TLS != wantTLS || h.UDP != UDPHintQUIC || h.QUIC != wantQUIC || h.HTTP != 0 {
 		t.Fatalf("unexpected merged Hints: %+v", h)
+	}
+}
+
+func TestRandFlowTrackerAndHelpers(t *testing.T) {
+	for range 32 {
+		fl := RandomFlowLabel()
+		if fl == 0 || fl > 0xfffff {
+			t.Fatalf("RandomFlowLabel() = %#x, want in [1, 0xfffff]", fl)
+		}
+	}
+
+	hdr := []byte{0x6a, 0xb0, 0x00, 0x00}
+	SetIPv6FlowLabel(hdr, 0x54321)
+	if hdr[0] != 0x6a || hdr[1] != 0xb5 || hdr[2] != 0x43 || hdr[3] != 0x21 {
+		t.Fatalf("SetIPv6FlowLabel = %x, want 6ab54321", hdr)
+	}
+
+	var tracker RandFlowTracker
+	tracker.Add(0xfffffffc, 8) // wraps around to 4
+	if !tracker.Contains(0xfffffffc) || !tracker.Contains(0) || !tracker.Contains(3) {
+		t.Fatal("expected wrapped sequence numbers to match")
+	}
+	if tracker.Contains(0xfffffffb) || tracker.Contains(4) {
+		t.Fatal("expected out-of-range sequence numbers not to match")
+	}
+	tracker.PruneBefore(4)
+	if !tracker.IsEmpty() {
+		t.Fatal("expected tracker to be empty after pruning past range end")
 	}
 }

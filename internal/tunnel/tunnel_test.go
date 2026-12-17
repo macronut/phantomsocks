@@ -735,3 +735,172 @@ func TestTunnelTCPAndUDPInjection(t *testing.T) {
 		t.Fatal("expected valid IPv6 UDP checksum on low-TTL packet")
 	}
 }
+
+func TestTunnelRandFlow(t *testing.T) {
+	rawA, rawB := newPipeLinkPair()
+	defer rawA.Close()
+	defer rawB.Close()
+
+	var (
+		mu         sync.Mutex
+		synFlow    uint32
+		fakeFlows  []uint32
+		realFlows  []uint32
+		afterFlows []uint32
+		helloStart uint32
+		helloEnd   uint32
+		rangeSet   bool
+	)
+	linkA := &filteringPipeLink{
+		pipeLink: rawA,
+		onWrite: func(pkt []byte) bool {
+			if len(pkt) < ipv4Header+header.IPv6MinimumSize+header.TCPMinimumSize {
+				return false
+			}
+			inner := pkt[ipv4Header:]
+			if inner[6] != uint8(header.TCPProtocolNumber) {
+				return false
+			}
+			ip6 := header.IPv6(inner)
+			seg := header.TCP(inner[header.IPv6MinimumSize:])
+			fl := binary.BigEndian.Uint32(inner[0:4]) & 0x000fffff
+			mu.Lock()
+			defer mu.Unlock()
+			if seg.Flags()&header.TCPFlagSyn != 0 {
+				synFlow = fl
+				return false
+			}
+			if ip6.HopLimit() <= 3 {
+				fakeFlows = append(fakeFlows, fl)
+				return true
+			}
+			if rangeSet && len(seg.Payload()) > 0 {
+				seq := seg.SequenceNumber()
+				if int32(seq-helloStart) >= 0 && int32(helloEnd-seq) > 0 {
+					realFlows = append(realFlows, fl)
+				} else if int32(seq-helloEnd) >= 0 {
+					afterFlows = append(afterFlows, fl)
+				}
+			}
+			return false
+		},
+	}
+
+	a4 := netip.MustParseAddr("198.51.100.11")
+	b4 := netip.MustParseAddr("203.0.113.11")
+	a6 := netip.MustParseAddr("2001:db8:3::2")
+	b6 := netip.MustParseAddr("2001:db8:3::1")
+
+	stackA, err := NewStack(a4, b4, a6, 1280, linkA, nil)
+	if err != nil {
+		t.Fatalf("NewStack A: %v", err)
+	}
+	defer stackA.CloseStack()
+	stackB, err := NewStack(b4, a4, b6, 1280, rawB, nil)
+	if err != nil {
+		t.Fatalf("NewStack B: %v", err)
+	}
+	defer stackB.CloseStack()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = stackA.Run(ctx) }()
+	go func() { _ = stackB.Run(ctx) }()
+
+	ln, err := stackB.ListenTCP(9443)
+	if err != nil {
+		t.Fatalf("ListenTCP: %v", err)
+	}
+	defer ln.Close()
+
+	hello := []byte("HELLO_FRAGMENT_PAYLOAD_1234567890")
+	after := []byte("AFTER_HELLO_DATA")
+	totalWant := len(hello) + len(after)
+	doneCh := make(chan string, 1)
+	go func() {
+		srv, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer srv.Close()
+		buf := make([]byte, totalWant)
+		if _, err := io.ReadFull(srv, buf); err == nil {
+			doneCh <- string(buf)
+		}
+	}()
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer dialCancel()
+	cli, sender, err := stackA.DialTCPWithSender(dialCtx, netip.AddrPortFrom(b6, 9443), packet.DialConfig{
+		TCPHint: packet.TCPHintTTL | packet.TCPHintFrag | packet.TCPHintRandFlow,
+	})
+	if err != nil {
+		t.Fatalf("DialTCPWithSender: %v", err)
+	}
+	defer cli.Close()
+
+	rfr, ok := sender.(packet.FlowLabelRandomizer)
+	if !ok {
+		t.Fatal("expected tunnel PacketSender to implement FlowLabelRandomizer")
+	}
+
+	mu.Lock()
+	helloStart = sender.Seq()
+	helloEnd = helloStart + uint32(len(hello))
+	rangeSet = true
+	mu.Unlock()
+	rfr.AddRandFlowRange(helloStart, uint32(len(hello)))
+
+	if err := sender.SendModifiedPacket([]byte("FAKE_POISON"), packet.TCPHintTTL, 2, 1); err != nil {
+		t.Fatalf("SendModifiedPacket: %v", err)
+	}
+
+	for _, chunk := range [][]byte{hello[:5], hello[5:12], hello[12:20], hello[20:]} {
+		if _, err := cli.Write(chunk); err != nil {
+			t.Fatalf("cli.Write(hello): %v", err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := cli.Write(after); err != nil {
+		t.Fatalf("cli.Write(after): %v", err)
+	}
+
+	select {
+	case got := <-doneCh:
+		if got != string(hello)+string(after) {
+			t.Fatalf("server got %q, want %q", got, string(hello)+string(after))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for server")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if synFlow != 0 {
+		t.Fatalf("synFlow = %#x, want 0", synFlow)
+	}
+	if len(fakeFlows) != 1 || fakeFlows[0] != synFlow {
+		t.Fatalf("fakeFlows = %#x, want [%#x]", fakeFlows, synFlow)
+	}
+	if len(realFlows) < 2 {
+		t.Fatalf("expected >=2 real hello segments, got %d (%#x)", len(realFlows), realFlows)
+	}
+	seen := make(map[uint32]struct{})
+	for _, fl := range realFlows {
+		if fl == 0 || fl > 0xfffff {
+			t.Fatalf("real hello segment FlowLabel = %#x, want non-zero 20-bit", fl)
+		}
+		seen[fl] = struct{}{}
+	}
+	if len(seen) < 2 {
+		t.Fatalf("expected distinct FlowLabels across real hello segments, got %#x", realFlows)
+	}
+	if len(afterFlows) == 0 {
+		t.Fatal("expected post-hello segment")
+	}
+	for _, fl := range afterFlows {
+		if fl != 0 {
+			t.Fatalf("post-hello FlowLabel = %#x, want 0", fl)
+		}
+	}
+}

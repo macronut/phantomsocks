@@ -1,4 +1,4 @@
-//go:build (linux || darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && rawsocket
+//go:build ((linux || darwin || freebsd) && rawsocket) || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
 
 package packet
 
@@ -10,7 +10,6 @@ type rawBackend struct {
 
 var defaultBackend Backend = rawBackend{}
 
-func (rawBackend) Name() string            { return "rawsocket" }
 func (rawBackend) Hints() map[string]Hints { return rawHintMap }
 func (rawBackend) SupportsInjection() bool { return true }
 

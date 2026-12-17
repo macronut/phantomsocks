@@ -1,4 +1,4 @@
-//go:build pcap || tunnel || rawsocket
+//go:build pcap || tunnel || rawsocket || bpf
 
 package netutil
 

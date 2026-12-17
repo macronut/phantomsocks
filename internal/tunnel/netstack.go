@@ -190,17 +190,18 @@ func (t *Stack) dialTCP(ctx context.Context, addr netip.AddrPort, cfg packet.Dia
 	if cfg.TCPHint&packet.TCPHintKeepAlive != 0 {
 		ep.SocketOptions().SetKeepAlive(true)
 	}
-	if cfg.TCPHint&(packet.TCPHintFrag|packet.TCPHintInject|packet.TCPHintReverse) != 0 {
+	if cfg.TCPHint&(packet.TCPHintFrag|packet.TCPHintInject|packet.TCPHintReverse|packet.TCPHintRandFlow) != 0 {
 		// Disable Nagle's algorithm so fragmented writes leave as distinct TCP segments.
 		ep.SocketOptions().SetDelayOption(false)
 	}
 
 	var capture *tcpHandshakeCapture
-	if captureHandshake || cfg.TCPHint&packet.TCPHintSYNX2 != 0 {
+	if captureHandshake || cfg.TCPHint&(packet.TCPHintSYNX2|packet.TCPHintRandFlow) != 0 {
 		capture = &tcpHandshakeCapture{
 			stack:    t,
 			endpoint: ep,
 			synx2:    cfg.TCPHint&packet.TCPHintSYNX2 != 0,
+			randFlow: cfg.TCPHint&packet.TCPHintRandFlow != 0,
 		}
 		ep.SetOwner(capture)
 	}
@@ -230,7 +231,7 @@ func (t *Stack) dialTCP(ctx context.Context, addr netip.AddrPort, cfg packet.Dia
 
 	var sender packet.PacketSender
 	if captureHandshake && capture != nil {
-		sender = newTunnelPacketSender(t, capture.result.Load(), cfg.MaxTTL)
+		sender = newTunnelPacketSender(t, capture, capture.result.Load(), cfg.MaxTTL)
 	}
 	return gonet.NewTCPConn(&queue, ep), sender, nil
 }

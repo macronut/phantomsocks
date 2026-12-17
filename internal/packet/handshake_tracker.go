@@ -1,4 +1,4 @@
-//go:build pcap || windivert || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && rawsocket)
+//go:build pcap || windivert || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
 
 package packet
 
@@ -41,19 +41,20 @@ func makeHandshakeKey(remoteIP net.IP, remotePort, localPort uint16) (handshakeK
 }
 
 type handshakeWaiter struct {
-	mu           sync.Mutex
-	hint         uint32
-	tfoPayload   []byte
-	tfoOrigSeq   uint32
-	tfoSentLen   uint32
-	tfoHasOrig   bool
-	tfoCookieRcv bool
-	tfoAccepted  bool
-	tfoRejected  bool
-	clientWin    uint16
-	synx2Sent    bool
-	abortFn      func()
-	ch           chan *ConnectionInfo
+	mu              sync.Mutex
+	hint            uint32
+	tfoPayload      []byte
+	tfoOrigSeq      uint32
+	tfoSentLen      uint32
+	tfoHasOrig      bool
+	tfoCookieRcv    bool
+	tfoAccepted     bool
+	tfoRejected     bool
+	clientWin       uint16
+	clientFlowLabel uint32
+	synx2Sent       bool
+	abortFn         func()
+	ch              chan *ConnectionInfo
 }
 
 func (w *handshakeWaiter) setAbort(fn func()) {
@@ -69,12 +70,15 @@ func (w *handshakeWaiter) setAbort(fn func()) {
 // recordSYN records an outbound SYN observed for this handshake.
 // For TFO handshakes, the original SYN sequence number and payload are preserved across
 // kernel SYN retransmissions so retransmitted SYNs maintain consistent TFO semantics.
-func (w *handshakeWaiter) recordSYN(seq uint32, window uint16) (hint uint32, doSYNX2 bool, tfoPayload []byte, isTFO bool) {
+func (w *handshakeWaiter) recordSYN(seq uint32, window uint16, flowLabel uint32) (hint uint32, doSYNX2 bool, tfoPayload []byte, isTFO bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	if window != 0 {
 		w.clientWin = window
+	}
+	if flowLabel != 0 {
+		w.clientFlowLabel = flowLabel
 	}
 	hint = w.hint
 	if w.hint&TCPHintTFO != 0 {
@@ -102,7 +106,7 @@ func (w *handshakeWaiter) recordTFOSent(sentLen uint32) {
 // For TFO handshakes where payload data was sent, acceptance is confirmed only when
 // ack == origSynSeq + 1; any mismatch marks TFO rejected and returns abort so the
 // caller can update cookie caches before waking the dialer.
-func (w *handshakeWaiter) evaluateSYNACK(ack uint32, cookieReceived bool) (hint uint32, clientWin uint16, accepted, rejected bool, abort func()) {
+func (w *handshakeWaiter) evaluateSYNACK(ack uint32, cookieReceived bool) (hint uint32, clientWin uint16, clientFlowLabel uint32, accepted, rejected bool, abort func()) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -110,6 +114,7 @@ func (w *handshakeWaiter) evaluateSYNACK(ack uint32, cookieReceived bool) (hint 
 	if clientWin == 0 {
 		clientWin = defaultTCPWindow
 	}
+	clientFlowLabel = w.clientFlowLabel
 	hint = w.hint
 	if cookieReceived {
 		w.tfoCookieRcv = true
@@ -125,7 +130,7 @@ func (w *handshakeWaiter) evaluateSYNACK(ack uint32, cookieReceived bool) (hint 
 			abort = w.abortFn
 		}
 	}
-	return hint, clientWin, accepted, rejected, abort
+	return hint, clientWin, clientFlowLabel, accepted, rejected, abort
 }
 
 func (w *handshakeWaiter) tfoOutcome() (accepted, rejected, cookieReceived bool) {
@@ -346,17 +351,18 @@ func interfaceNameForIP(ip net.IP) string {
 // parsedTCPSYN is a stack-allocated view over a captured IPv4/IPv6 TCP SYN or SYN-ACK packet.
 // No heap allocations occur until the packet matches an active handshakeWaiter.
 type parsedTCPSYN struct {
-	isIPv6  bool
-	srcIP   netip.Addr
-	dstIP   netip.Addr
-	srcPort uint16
-	dstPort uint16
-	seq     uint32
-	ack     uint32
-	window  uint16
-	synAck  bool
-	rawTCP  []byte
-	tcpOpts []byte
+	isIPv6    bool
+	flowLabel uint32
+	srcIP     netip.Addr
+	dstIP     netip.Addr
+	srcPort   uint16
+	dstPort   uint16
+	seq       uint32
+	ack       uint32
+	window    uint16
+	synAck    bool
+	rawTCP    []byte
+	tcpOpts   []byte
 }
 
 // parseCapturedIPTCP parses a raw IPv4/IPv6 packet containing a TCP SYN or SYN-ACK segment
@@ -390,6 +396,7 @@ func parseCapturedIPTCP(ipData []byte) (parsedTCPSYN, bool) {
 			ipData = ipData[:40+payLen]
 		}
 		pkt.isIPv6 = true
+		pkt.flowLabel = binary.BigEndian.Uint32(ipData[0:4]) & 0x000fffff
 		pkt.srcIP = netip.AddrFrom16([16]byte(ipData[8:24]))
 		pkt.dstIP = netip.AddrFrom16([16]byte(ipData[24:40]))
 		pkt.rawTCP = ipData[40:]
@@ -438,6 +445,7 @@ func (p parsedTCPSYN) outboundIPLayer(ipTTL uint8) gopacket.NetworkLayer {
 	if p.isIPv6 {
 		return &layers.IPv6{
 			Version:    6,
+			FlowLabel:  p.flowLabel,
 			NextHeader: layers.IPProtocolTCP,
 			HopLimit:   ipTTL,
 			SrcIP:      slices.Clone(p.srcIP.AsSlice()),
@@ -455,11 +463,12 @@ func (p parsedTCPSYN) outboundIPLayer(ipTTL uint8) gopacket.NetworkLayer {
 }
 
 // buildClientConnInfo builds a client->server ConnectionInfo by inverting a captured SYN-ACK packet.
-func (p parsedTCPSYN) buildClientConnInfo(clientWin uint16, ip4TTL, ip6HopLimit uint8, link gopacket.LinkLayer, sendLink func([]byte) error) *ConnectionInfo {
+func (p parsedTCPSYN) buildClientConnInfo(clientWin uint16, clientFlowLabel uint32, ip4TTL, ip6HopLimit uint8, link gopacket.LinkLayer, sendLink func([]byte) error) *ConnectionInfo {
 	var ipLayer gopacket.NetworkLayer
 	if p.isIPv6 {
 		ipLayer = &layers.IPv6{
 			Version:    6,
+			FlowLabel:  clientFlowLabel,
 			NextHeader: layers.IPProtocolTCP,
 			HopLimit:   ip6HopLimit,
 			SrcIP:      slices.Clone(p.dstIP.AsSlice()),

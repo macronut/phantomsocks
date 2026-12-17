@@ -53,11 +53,13 @@ type handshakeTemplate struct {
 }
 
 type tcpHandshakeCapture struct {
-	stack    *Stack
-	endpoint tcpip.Endpoint
-	synx2    bool
-	synSent  atomic.Bool
-	result   atomic.Pointer[handshakeTemplate]
+	stack     *Stack
+	endpoint  tcpip.Endpoint
+	synx2     bool
+	randFlow  bool
+	randFlows packet.RandFlowTracker
+	synSent   atomic.Bool
+	result    atomic.Pointer[handshakeTemplate]
 }
 
 func (*tcpHandshakeCapture) KUID() uint32 { return 0 }
@@ -105,6 +107,12 @@ func (tcpHandshakeObserver) CheckOutput(pkt *stack.PacketBuffer, _ *stack.Route,
 		return true
 	}
 
+	if capture.randFlow && pkt.Data().Size() > 0 && h.Flags()&header.TCPFlagSyn == 0 && capture.randFlows.Contains(h.SequenceNumber()) {
+		if ip := pkt.NetworkHeader().Slice(); len(ip) >= header.IPv6MinimumSize {
+			packet.SetIPv6FlowLabel(ip, packet.RandomFlowLabel())
+		}
+	}
+
 	if capture.result.Load() != nil || capture.endpoint.State() != uint32(tcp.StateEstablished) {
 		return true
 	}
@@ -120,6 +128,7 @@ func (tcpHandshakeObserver) CheckOutput(pkt *stack.PacketBuffer, _ *stack.Route,
 // directly from the captured handshake header and writing them through the tunnel link.
 type tunnelPacketSender struct {
 	stack           *Stack
+	capture         *tcpHandshakeCapture
 	ipHeader        [header.IPv6MinimumSize]byte
 	srcPort         uint16
 	dstPort         uint16
@@ -134,7 +143,7 @@ type tunnelPacketSender struct {
 
 var _ packet.PacketSender = (*tunnelPacketSender)(nil)
 
-func newTunnelPacketSender(st *Stack, tmpl *handshakeTemplate, maxTTL uint8) *tunnelPacketSender {
+func newTunnelPacketSender(st *Stack, capture *tcpHandshakeCapture, tmpl *handshakeTemplate, maxTTL uint8) *tunnelPacketSender {
 	if st == nil || tmpl == nil || tmpl.tcpOffset != header.IPv6MinimumSize || len(tmpl.packet) < header.IPv6MinimumSize+header.TCPMinimumSize {
 		return nil
 	}
@@ -156,6 +165,7 @@ func newTunnelPacketSender(st *Stack, tmpl *handshakeTemplate, maxTTL uint8) *tu
 	}
 	s := &tunnelPacketSender{
 		stack:           st,
+		capture:         capture,
 		srcPort:         tcpHdr.SourcePort(),
 		dstPort:         tcpHdr.DestinationPort(),
 		seq:             tcpHdr.SequenceNumber(),
@@ -173,6 +183,11 @@ func newTunnelPacketSender(st *Stack, tmpl *handshakeTemplate, maxTTL uint8) *tu
 func (s *tunnelPacketSender) Seq() uint32            { return s.seq }
 func (s *tunnelPacketSender) SetSeq(seq uint32)      { s.seq = seq }
 func (s *tunnelPacketSender) AddTCPSeq(delta uint32) { s.seq += delta }
+func (s *tunnelPacketSender) AddRandFlowRange(startSeq, length uint32) {
+	if s.capture != nil && s.capture.randFlow && length > 0 {
+		s.capture.randFlows.Add(startSeq, length)
+	}
+}
 
 func (s *tunnelPacketSender) buildTCPOptions(tcpHint uint32) []byte {
 	switch {

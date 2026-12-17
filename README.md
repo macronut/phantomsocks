@@ -288,9 +288,14 @@ sudo apt-get install -y libpcap-dev
 go build -tags pcap -ldflags '-extldflags "-static"' ./cmd/phantomsocks
 ```
 ### raw socket version
-Unix-like systems only (Linux, macOS, BSD, Solaris/illumos)
+Linux, macOS, and FreeBSD
 ```
 go build -tags rawsocket ./cmd/phantomsocks
+```
+### bpf version
+macOS, BSD, and Solaris/illumos (`/dev/bpf` + raw socket)
+```
+go build -tags bpf ./cmd/phantomsocks
 ```
 ### windivert version
 windivert is Windows only

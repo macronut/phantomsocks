@@ -1,4 +1,4 @@
-//go:build (!windows && pcap) || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && rawsocket)
+//go:build (!windows && pcap) || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
 
 package packet
 
@@ -71,6 +71,9 @@ func dialTCPPreBind(ctx context.Context, laddr, raddr *net.TCPAddr, cfg DialConf
 			if err := c.Control(func(rawFD uintptr) {
 				fd := int(rawFD)
 				applyUnixTCPSockopts(fd, ipv6, int(cfg.MaxTTL), int(cfg.MTU), cfg.TCPHint&TCPHintKeepAlive != 0)
+				if ipv6 && defaultBackend.Name() == "bpf" {
+					disableIPv6AutoFlowLabel(fd)
+				}
 				if err := unix.Bind(fd, bindSA); err != nil {
 					ctrlErr = err
 					return
