@@ -45,7 +45,32 @@ func shouldUseInjection(backend packet.Backend, tcpHint uint32) bool {
 	if useTFO {
 		return backend.SupportsTFOInjection()
 	}
-	return tcpHint&config.TCPHintInject != 0
+	return tcpHint&(config.TCPHintInject|config.TCPHintRandFlow) != 0
+}
+
+func markRandFlow(sender packet.PacketSender, tcpHint uint32, seqLen int) {
+	if sender == nil || tcpHint&config.TCPHintRandFlow == 0 || seqLen <= 0 {
+		return
+	}
+	if r, ok := sender.(packet.FlowLabelRandomizer); ok {
+		r.AddRandFlowRange(sender.Seq(), uint32(seqLen))
+	}
+}
+
+func randFlowSeqLen(n, offset, cut int, tcpHint uint32) int {
+	cut = min(cut, n)
+	useDF := tcpHint&config.TCPHintDF != 0 && tcpHint&(config.TCPHintReverse|config.TCPHintOFO|config.TCPHintOOB|config.TCPHintFrag) == 0
+	if useDF || tcpHint&config.TCPHintOOB == 0 {
+		return n
+	}
+	segOffset := 0
+	if tcpHint&config.TCPHintFrag != 0 && cut > 4 && (tcpHint&config.TCPHintOFO == 0 || offset > 4) {
+		segOffset = 4
+	}
+	if cut > segOffset {
+		return n + 1
+	}
+	return n
 }
 
 // DialTCP dials host:port through outbound using HTTP/2 or HTTP/3 CONNECT, a 6in4/6to4/connect-ip tunnel (directly or via @outbound device), userspace sockets, or raw packet injection.
@@ -132,7 +157,7 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, p
 	isConnectIP := outbound.UsesConnectIPTunnel()
 	isProxy := outbound.IsProxyProtocol()
 	useTFO := !isConnectIP && !isProxy && tcpHint&config.TCPHintTFO != 0 && len(header) > 0
-	useInjection := !isConnectIP && tcpHint&config.TCPHintInject != 0
+	useInjection := !isConnectIP && tcpHint&(config.TCPHintInject|config.TCPHintRandFlow) != 0
 	dialCfg := outbound.DialConfig()
 	timeout := time.Millisecond * time.Duration(outbound.Timeout)
 
@@ -223,6 +248,9 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, p
 			time.Sleep(time.Second)
 		}
 		if tfoSent < len(header) {
+			if length > 0 {
+				markRandFlow(sender, tcpHint, len(header)-tfoSent)
+			}
 			if _, err := conn.Write(header[tfoSent:]); err != nil {
 				conn.Close()
 				return nil, nil, err
@@ -242,6 +270,9 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, p
 		tunnelHint := tcpHint &^ (config.TCPHintTFO | config.TCPHintOOB)
 		if len(header) > 0 {
 			fakePayload, cut := netutil.FakePayload(header, offset, length, tunnelHint&config.TCPHintRand != 0)
+			if length > 0 {
+				markRandFlow(sender, tunnelHint, len(header))
+			}
 			if err := writeInjectionPayload(sender, conn, header, fakePayload, offset, cut, tunnelHint, outbound.TTL, outbound.MTU); err != nil {
 				conn.Close()
 				return nil, nil, err
@@ -752,6 +783,9 @@ func dialWithInjection(outbound *config.Outbound, backend packet.Backend, raddrs
 	if len(b) > 0 {
 		if tcpHint&config.TCPHintTFO != 0 {
 			if len(tfoPayload) < len(b) {
+				if length > 0 {
+					markRandFlow(sender, tcpHint, len(b)-len(tfoPayload))
+				}
 				if _, err = conn.Write(b[len(tfoPayload):]); err != nil {
 					conn.Close()
 					return nil, nil, err
@@ -759,6 +793,9 @@ func dialWithInjection(outbound *config.Outbound, backend packet.Backend, raddrs
 			}
 			sender.AddTCPSeq(uint32(len(b) - len(tfoPayload)))
 		} else {
+			if length > 0 {
+				markRandFlow(sender, tcpHint, randFlowSeqLen(len(b), offset, cut, tcpHint))
+			}
 			if err = writeInjectionPayload(sender, conn, b, fakePayload, offset, cut, tcpHint, outbound.TTL, outbound.MTU); err != nil {
 				conn.Close()
 				return nil, nil, err
@@ -827,6 +864,7 @@ func keep(outbound *config.Outbound, client, conn net.Conn, sender packet.Packet
 			chunk := b[:n]
 			if offset, length := tlsutil.GetRequestHost(chunk); length > 0 {
 				fakePayload, cut := netutil.FakePayload(chunk, offset, length, tcpHint&config.TCPHintRand != 0)
+				markRandFlow(sender, tcpHint, randFlowSeqLen(len(chunk), offset, cut, tcpHint))
 				if err = writeInjectionPayload(sender, conn, chunk, fakePayload, offset, cut, tcpHint, outbound.TTL, outbound.MTU); err != nil {
 					conn.Close()
 					errCh <- err

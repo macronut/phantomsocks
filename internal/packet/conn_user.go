@@ -1,4 +1,4 @@
-//go:build !pcap && !rawsocket && !windivert
+//go:build !pcap && !rawsocket && !windivert && !bpf
 
 package packet
 
@@ -32,6 +32,8 @@ func (info *ConnectionInfo) SetSeq(seq uint32) {}
 
 // AddTCPSeq is a no-op in standard builds.
 func (info *ConnectionInfo) AddTCPSeq(delta uint32) {}
+
+func (info *ConnectionInfo) addRandFlowRange(startSeq, length uint32) {}
 
 type userBackend struct {
 	baseBackend

@@ -71,13 +71,27 @@ func sendOOB(rawConn syscall.RawConn, data []byte) error {
 	return sendErr
 }
 
+func unwrapTCPConn(conn net.Conn) (*net.TCPConn, bool) {
+	for conn != nil {
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			return tcpConn, true
+		}
+		u, ok := conn.(interface{ Unwrap() net.Conn })
+		if !ok {
+			return nil, false
+		}
+		conn = u.Unwrap()
+	}
+	return nil, false
+}
+
 // SendWithOption temporarily applies TOS/TTL socket options and sends payload (optionally with MSG_OOB).
 func SendWithOption(conn net.Conn, payload, oob []byte, tos, ttl int) error {
 	if len(oob) == 0 && tos == 0 && ttl == 0 {
 		_, err := conn.Write(payload)
 		return err
 	}
-	tcpConn, ok := conn.(*net.TCPConn)
+	tcpConn, ok := unwrapTCPConn(conn)
 	if !ok {
 		if len(oob) == 0 {
 			_, err := conn.Write(payload)

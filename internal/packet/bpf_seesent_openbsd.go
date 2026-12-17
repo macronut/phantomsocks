@@ -1,4 +1,4 @@
-//go:build openbsd && rawsocket
+//go:build openbsd && bpf
 
 package packet
 

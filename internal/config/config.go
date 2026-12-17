@@ -116,6 +116,7 @@ const (
 	TCPHintSYNX2     = packet.TCPHintSYNX2
 	TCPHintDF        = packet.TCPHintDF
 	TCPHintOFO       = packet.TCPHintOFO
+	TCPHintRandFlow  = packet.TCPHintRandFlow
 
 	TCPHintFake   = packet.TCPHintFake
 	TCPHintInject = packet.TCPHintInject
@@ -894,7 +895,7 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 		outboundsMap[cfg.Name] = outbound
 
 		usesHostTCPFake := !isTunnel || outbound.ConnectIPUsesHTTP2()
-		if usesHostTCPFake && hints.TCP&TCPHintInject != 0 {
+		if usesHostTCPFake && hints.TCP&(TCPHintInject|TCPHintRandFlow) != 0 {
 			if outbound.Device == "" {
 				outbound.Device = backend.DefaultDevice()
 			}

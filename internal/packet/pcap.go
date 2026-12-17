@@ -233,7 +233,7 @@ func handleCapturedPcapFrame(linkType layers.LinkType, frame []byte, writeFrame 
 	}
 
 	if !pkt.synAck {
-		_, doSYNX2, _, _ := w.recordSYN(pkt.seq, pkt.window)
+		_, doSYNX2, _, _ := w.recordSYN(pkt.seq, pkt.window, pkt.flowLabel)
 		if doSYNX2 {
 			frameCopy := slices.Clone(frame)
 			rawTCPCopy := slices.Clone(pkt.rawTCP)
@@ -243,10 +243,10 @@ func handleCapturedPcapFrame(linkType layers.LinkType, frame []byte, writeFrame 
 		return
 	}
 
-	_, clientWin, _, _, _ := w.evaluateSYNACK(pkt.ack, false)
+	_, clientWin, clientFlowLabel, _, _, _ := w.evaluateSYNACK(pkt.ack, false)
 	var link *layers.Ethernet
 	if isEthernet {
 		link = invertEthernetHeader(frame)
 	}
-	w.deliver(pkt.buildClientConnInfo(clientWin, 64, 64, link, writeFrame))
+	w.deliver(pkt.buildClientConnInfo(clientWin, clientFlowLabel, 64, 64, link, writeFrame))
 }

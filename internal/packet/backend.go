@@ -2,7 +2,10 @@ package packet
 
 import (
 	"errors"
+	mathrand "math/rand/v2"
 	"net"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,9 +36,103 @@ func NewBackendSender(backend Backend, info *ConnectionInfo) PacketSender {
 	return &backendSender{backend: backend, info: info}
 }
 
+// FlowLabelRandomizer is optionally implemented by PacketSender backends that
+// randomize the IPv6 FlowLabel of real outbound TCP payload packets whose
+// sequence number falls inside [startSeq, startSeq+length).
+type FlowLabelRandomizer interface {
+	AddRandFlowRange(startSeq, length uint32)
+}
+
+// RandomFlowLabel returns a uniformly random non-zero 20-bit IPv6 FlowLabel in [1, 0xFFFFF].
+func RandomFlowLabel() uint32 {
+	return mathrand.Uint32N(0xfffff) + 1
+}
+
+// SetIPv6FlowLabel overwrites the low 20-bit FlowLabel field of an IPv6 header in place
+// while preserving Version and Traffic Class bits.
+func SetIPv6FlowLabel(ipHdr []byte, flowLabel uint32) {
+	if len(ipHdr) < 4 {
+		return
+	}
+	ipHdr[1] = (ipHdr[1] & 0xf0) | byte((flowLabel>>16)&0x0f)
+	ipHdr[2] = byte(flowLabel >> 8)
+	ipHdr[3] = byte(flowLabel)
+}
+
+type seqRange struct {
+	start uint32
+	end   uint32
+}
+
+// RandFlowTracker records bounded TCP sequence ranges for per-packet IPv6 FlowLabel randomization.
+type RandFlowTracker struct {
+	mu     sync.Mutex
+	ranges []seqRange
+	count  atomic.Int32
+}
+
+const maxRandFlowRanges = 64
+
+// IsEmpty reports whether no sequence ranges are currently tracked.
+func (t *RandFlowTracker) IsEmpty() bool {
+	return t.count.Load() == 0
+}
+
+// Add registers [startSeq, startSeq+length) for real-packet FlowLabel randomization.
+func (t *RandFlowTracker) Add(startSeq, length uint32) {
+	if length == 0 {
+		return
+	}
+	t.mu.Lock()
+	if len(t.ranges) >= maxRandFlowRanges {
+		copy(t.ranges, t.ranges[1:])
+		t.ranges[len(t.ranges)-1] = seqRange{start: startSeq, end: startSeq + length}
+	} else {
+		t.ranges = append(t.ranges, seqRange{start: startSeq, end: startSeq + length})
+		t.count.Store(int32(len(t.ranges)))
+	}
+	t.mu.Unlock()
+}
+
+// Contains reports whether seq falls inside any tracked [start, end) range using modular arithmetic.
+func (t *RandFlowTracker) Contains(seq uint32) bool {
+	if t.count.Load() == 0 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, r := range t.ranges {
+		if int32(seq-r.start) >= 0 && int32(r.end-seq) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// PruneBefore removes tracked ranges whose end sequence number is <= seq.
+func (t *RandFlowTracker) PruneBefore(seq uint32) {
+	if t.count.Load() == 0 {
+		return
+	}
+	t.mu.Lock()
+	n := 0
+	for _, r := range t.ranges {
+		if int32(seq-r.end) < 0 {
+			t.ranges[n] = r
+			n++
+		}
+	}
+	t.ranges = t.ranges[:n]
+	t.count.Store(int32(n))
+	t.mu.Unlock()
+}
+
 func (s *backendSender) Seq() uint32            { return s.info.Seq() }
 func (s *backendSender) SetSeq(seq uint32)      { s.info.SetSeq(seq) }
 func (s *backendSender) AddTCPSeq(delta uint32) { s.info.AddTCPSeq(delta) }
+func (s *backendSender) AddRandFlowRange(startSeq, length uint32) {
+	s.info.addRandFlowRange(startSeq, length)
+}
 func (s *backendSender) SendModifiedPacket(payload []byte, tcpHint uint32, ttl uint8, count int) error {
 	return s.backend.ModifyAndSendPacket(s.info, payload, tcpHint, ttl, count)
 }

@@ -88,7 +88,7 @@ func GetOriginalDST(conn *net.TCPConn) (*net.TCPAddr, error) {
 
 // GetTCPState returns the Linux TCP_INFO state byte for conn without switching conn to blocking mode.
 func GetTCPState(conn net.Conn) (uint8, error) {
-	tcpConn, ok := conn.(*net.TCPConn)
+	tcpConn, ok := unwrapTCPConn(conn)
 	if !ok {
 		return 0, nil
 	}

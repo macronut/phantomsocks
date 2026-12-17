@@ -1,4 +1,4 @@
-//go:build pcap || windivert || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && rawsocket)
+//go:build pcap || windivert || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
 
 package packet
 
@@ -68,19 +68,19 @@ func TestHandshakeTrackerMatchingAndOneShot(t *testing.T) {
 		t.Fatalf("lookup returned %p, want %p", got, w4)
 	}
 	const origSeq = uint32(10000)
-	hint, doSYNX2, payload, isTFO := got.recordSYN(origSeq, 64240)
+	hint, doSYNX2, payload, isTFO := got.recordSYN(origSeq, 64240, 0x12345)
 	if hint != TCPHintTFO|TCPHintSYNX2 || doSYNX2 || !isTFO || !bytes.Equal(payload, []byte("hello-v4")) {
 		t.Fatalf("first TFO recordSYN unexpected: hint=%#x synx2=%v isTFO=%v payload=%q", hint, doSYNX2, isTFO, payload)
 	}
 	// Retransmitted SYN must preserve the same TFO payload and original sequence number.
-	_, _, payloadAgain, isTFOAgain := got.recordSYN(origSeq, 64240)
+	_, _, payloadAgain, isTFOAgain := got.recordSYN(origSeq, 64240, 0x12345)
 	if !isTFOAgain || !bytes.Equal(payloadAgain, []byte("hello-v4")) {
 		t.Fatalf("retransmitted TFO recordSYN unexpected: isTFO=%v payload=%q", isTFOAgain, payloadAgain)
 	}
 	got.recordTFOSent(uint32(len(payload)))
-	_, win, accepted, rejected, abort := got.evaluateSYNACK(origSeq+1, false)
-	if win != 64240 || !accepted || rejected || abort != nil {
-		t.Fatalf("accepted TFO evaluateSYNACK = (win=%d, accepted=%v, rejected=%v, abort=%v)", win, accepted, rejected, abort != nil)
+	_, win, flowLabel, accepted, rejected, abort := got.evaluateSYNACK(origSeq+1, false)
+	if win != 64240 || flowLabel != 0x12345 || !accepted || rejected || abort != nil {
+		t.Fatalf("accepted TFO evaluateSYNACK = (win=%d, flow=%#x, accepted=%v, rejected=%v, abort=%v)", win, flowLabel, accepted, rejected, abort != nil)
 	}
 	if acc, rej, cookieRcv := got.tfoOutcome(); !acc || rej || cookieRcv {
 		t.Fatalf("tfoOutcome = (%v, %v, %v), want (true, false, false)", acc, rej, cookieRcv)
@@ -94,9 +94,9 @@ func TestHandshakeTrackerMatchingAndOneShot(t *testing.T) {
 	defer tracker.unregister(keyRej, wRej)
 	aborted := false
 	wRej.setAbort(func() { aborted = true })
-	wRej.recordSYN(20000, 65535)
+	wRej.recordSYN(20000, 65535, 0)
 	wRej.recordTFOSent(9)
-	_, _, accepted, rejected, abort = wRej.evaluateSYNACK(20000-9+1, true)
+	_, _, _, accepted, rejected, abort = wRej.evaluateSYNACK(20000-9+1, true)
 	if accepted || !rejected || abort == nil {
 		t.Fatalf("rejected TFO evaluateSYNACK = (accepted=%v, rejected=%v, abort=%v), want (false, true, non-nil)", accepted, rejected, abort != nil)
 	}
@@ -114,9 +114,9 @@ func TestHandshakeTrackerMatchingAndOneShot(t *testing.T) {
 		t.Fatal("register prime waiter failed")
 	}
 	defer tracker.unregister(keyPrime, wPrime)
-	wPrime.recordSYN(30000, 65535)
+	wPrime.recordSYN(30000, 65535, 0)
 	wPrime.recordTFOSent(0)
-	_, _, accepted, rejected, abort = wPrime.evaluateSYNACK(30001, true)
+	_, _, _, accepted, rejected, abort = wPrime.evaluateSYNACK(30001, true)
 	if accepted || rejected || abort != nil {
 		t.Fatalf("priming evaluateSYNACK = (accepted=%v, rejected=%v, abort=%v), want (false, false, nil)", accepted, rejected, abort != nil)
 	}
@@ -130,11 +130,11 @@ func TestHandshakeTrackerMatchingAndOneShot(t *testing.T) {
 		t.Fatal("register SYNX2 waiter failed")
 	}
 	defer tracker.unregister(keySYNX2, wSYNX2)
-	_, doSYNX2, _, isTFO = wSYNX2.recordSYN(40000, 32000)
+	_, doSYNX2, _, isTFO = wSYNX2.recordSYN(40000, 32000, 0)
 	if !doSYNX2 || isTFO {
 		t.Fatalf("first non-TFO SYNX2 = (doSYNX2=%v, isTFO=%v), want (true, false)", doSYNX2, isTFO)
 	}
-	_, doSYNX2Again, _, _ := wSYNX2.recordSYN(40000, 32000)
+	_, doSYNX2Again, _, _ := wSYNX2.recordSYN(40000, 32000, 0)
 	if doSYNX2Again {
 		t.Fatal("expected SYNX2 one-shot deduplication")
 	}
@@ -223,7 +223,7 @@ func TestParseCapturedIPTCPAndOptions(t *testing.T) {
 	binary.BigEndian.PutUint16(eth[12:14], 0x0800)
 	link := invertEthernetHeader(eth)
 
-	info := pkt.buildClientConnInfo(65535, 64, 64, link, nil)
+	info := pkt.buildClientConnInfo(65535, 0, 64, 64, link, nil)
 	if info.TCP.SrcPort != 55000 || info.TCP.DstPort != 443 || info.TCP.Seq != 1000 || info.TCP.Ack != 9001 || info.TCP.Window != 65535 {
 		t.Fatalf("unexpected ConnectionInfo TCP: %+v", info.TCP)
 	}

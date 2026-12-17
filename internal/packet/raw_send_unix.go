@@ -1,35 +1,30 @@
-//go:build (linux && (pcap || rawsocket)) || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && rawsocket)
+//go:build (linux && (pcap || rawsocket)) || ((darwin || freebsd) && rawsocket) || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
 
 package packet
 
 import (
+	"fmt"
 	"net"
+	"syscall"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"golang.org/x/sys/unix"
 )
 
-func sendRawTCPBytes(ipLayer gopacket.NetworkLayer, rawTCP []byte, setTTL bool, ttl uint8, count int) error {
-	var (
-		network string
-		laddr   net.IPAddr
-		raddr   net.IPAddr
-	)
-	switch ip := ipLayer.(type) {
-	case *layers.IPv4:
-		laddr = net.IPAddr{IP: ip.SrcIP}
-		raddr = net.IPAddr{IP: ip.DstIP}
-		network = "ip4:tcp"
-	case *layers.IPv6:
-		laddr = net.IPAddr{IP: ip.SrcIP}
-		raddr = net.IPAddr{IP: ip.DstIP}
-		network = "ip6:tcp"
-	default:
-		return nil
+func resolveIPv6ZoneID(zone string) uint32 {
+	if zone == "" {
+		return 0
 	}
+	iface, err := net.InterfaceByName(zone)
+	if err != nil {
+		return 0
+	}
+	return uint32(iface.Index)
+}
 
-	conn, err := net.DialIP(network, &laddr, &raddr)
+func sendRawIPv4Packet(network string, laddr, raddr net.IP, setTTL bool, ttl uint8, payload []byte, count int) error {
+	conn, err := net.DialIP(network, &net.IPAddr{IP: laddr}, &net.IPAddr{IP: raddr})
 	if err != nil {
 		return err
 	}
@@ -42,12 +37,7 @@ func sendRawTCPBytes(ipLayer gopacket.NetworkLayer, rawTCP []byte, setTTL bool, 
 		}
 		var sockErr error
 		if err := rawConn.Control(func(rawFD uintptr) {
-			fd := int(rawFD)
-			if network == "ip6:tcp" {
-				sockErr = unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, int(ttl))
-			} else {
-				sockErr = unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_TTL, int(ttl))
-			}
+			sockErr = unix.SetsockoptInt(int(rawFD), unix.IPPROTO_IP, unix.IP_TTL, int(ttl))
 		}); err != nil {
 			return err
 		}
@@ -57,12 +47,77 @@ func sendRawTCPBytes(ipLayer gopacket.NetworkLayer, rawTCP []byte, setTTL bool, 
 	}
 
 	for range count {
-		if _, err = conn.Write(rawTCP); err != nil {
+		if _, err = conn.Write(payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sendRawIPv6Packet(proto int, laddr, raddr net.IP, zone string, setTTL bool, ttl uint8, payload []byte, count int) error {
+	r16 := raddr.To16()
+	if r16 == nil {
+		return fmt.Errorf("invalid IPv6 destination address %v", raddr)
+	}
+
+	syscall.ForkLock.RLock()
+	fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_RAW, proto)
+	if err == nil {
+		unix.CloseOnExec(fd)
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+
+	// Disable auto flow labels before bind/connect so the kernel does not cache a random FlowLabel on the PCB.
+	disableIPv6AutoFlowLabel(fd)
+
+	if setTTL {
+		if err := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, int(ttl)); err != nil {
 			return err
 		}
 	}
 
+	zoneID := resolveIPv6ZoneID(zone)
+	if laddr != nil && !laddr.IsUnspecified() {
+		l16 := laddr.To16()
+		if l16 == nil {
+			return fmt.Errorf("invalid IPv6 source address %v", laddr)
+		}
+		if err := unix.Bind(fd, &unix.SockaddrInet6{Addr: [16]byte(l16), ZoneId: zoneID}); err != nil {
+			return err
+		}
+	}
+	if err := unix.Connect(fd, &unix.SockaddrInet6{Addr: [16]byte(r16), ZoneId: zoneID}); err != nil {
+		return err
+	}
+
+	for range count {
+		for {
+			err := unix.Send(fd, payload, 0)
+			if err == unix.EINTR {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			break
+		}
+	}
 	return nil
+}
+
+func sendRawTCPBytes(ipLayer gopacket.NetworkLayer, rawTCP []byte, setTTL bool, ttl uint8, count int) error {
+	switch ip := ipLayer.(type) {
+	case *layers.IPv4:
+		return sendRawIPv4Packet("ip4:tcp", ip.SrcIP, ip.DstIP, setTTL, ttl, rawTCP, count)
+	case *layers.IPv6:
+		return sendRawIPv6Packet(unix.IPPROTO_TCP, ip.SrcIP, ip.DstIP, "", setTTL, ttl, rawTCP, count)
+	default:
+		return nil
+	}
 }
 
 // sendRawIPTCP sends a serialized TCP segment over a raw IP socket with optional TTL override.
@@ -96,7 +151,6 @@ func sendRawIPUDP(laddr, raddr *net.UDPAddr, payload []byte, ttl uint8) error {
 		ComputeChecksums: true,
 	}
 
-	var network string
 	if laddr.IP.To4() != nil {
 		ipLayer := &layers.IPv4{
 			SrcIP:    laddr.IP,
@@ -104,57 +158,26 @@ func sendRawIPUDP(laddr, raddr *net.UDPAddr, payload []byte, ttl uint8) error {
 			TTL:      ttl,
 			Protocol: layers.IPProtocolUDP,
 		}
-		network = "ip4:udp"
-
 		udpLayer.SetNetworkLayerForChecksum(ipLayer)
 		if err := gopacket.SerializeLayers(buffer, options, udpLayer, gopacket.Payload(payload)); err != nil {
 			return err
 		}
-	} else {
-		ipLayer := &layers.IPv6{
-			SrcIP:      laddr.IP,
-			DstIP:      raddr.IP,
-			HopLimit:   ttl,
-			NextHeader: layers.IPProtocolUDP,
-		}
-		network = "ip6:udp"
-
-		udpLayer.SetNetworkLayerForChecksum(ipLayer)
-		if err := gopacket.SerializeLayers(buffer, options, udpLayer, gopacket.Payload(payload)); err != nil {
-			return err
-		}
+		return sendRawIPv4Packet("ip4:udp", laddr.IP, raddr.IP, ttl != 0, ttl, buffer.Bytes(), 1)
 	}
 
-	conn, err := net.DialIP(network,
-		&net.IPAddr{IP: laddr.IP},
-		&net.IPAddr{IP: raddr.IP},
-	)
-	if err != nil {
+	ipLayer := &layers.IPv6{
+		SrcIP:      laddr.IP,
+		DstIP:      raddr.IP,
+		HopLimit:   ttl,
+		NextHeader: layers.IPProtocolUDP,
+	}
+	udpLayer.SetNetworkLayerForChecksum(ipLayer)
+	if err := gopacket.SerializeLayers(buffer, options, udpLayer, gopacket.Payload(payload)); err != nil {
 		return err
 	}
-	defer conn.Close()
-
-	if ttl != 0 {
-		rawConn, err := conn.SyscallConn()
-		if err != nil {
-			return err
-		}
-		var sockErr error
-		if err := rawConn.Control(func(rawFD uintptr) {
-			fd := int(rawFD)
-			if network == "ip6:udp" {
-				sockErr = unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_UNICAST_HOPS, int(ttl))
-			} else {
-				sockErr = unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_TTL, int(ttl))
-			}
-		}); err != nil {
-			return err
-		}
-		if sockErr != nil {
-			return sockErr
-		}
+	zone := raddr.Zone
+	if zone == "" {
+		zone = laddr.Zone
 	}
-
-	_, err = conn.Write(buffer.Bytes())
-	return err
+	return sendRawIPv6Packet(unix.IPPROTO_UDP, laddr.IP, raddr.IP, zone, ttl != 0, ttl, buffer.Bytes(), 1)
 }

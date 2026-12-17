@@ -32,10 +32,11 @@ const (
 	TCPHintSYNX2     uint32 = 1 << 16
 	TCPHintDF        uint32 = 1 << 17
 	TCPHintOFO       uint32 = 1 << 18
+	TCPHintRandFlow  uint32 = 1 << 19
 
 	TCPHintFake   = TCPHintTTL | TCPHintWMD5 | TCPHintNACK | TCPHintWACK | TCPHintWCSUM | TCPHintWSEQ | TCPHintWTIME
 	TCPHintInject = TCPHintFake | TCPHintOFO
-	TCPHintModify = TCPHintInject | TCPHintTFO | TCPHintOOB | TCPHintFrag | TCPHintReverse
+	TCPHintModify = TCPHintInject | TCPHintTFO | TCPHintOOB | TCPHintFrag | TCPHintReverse | TCPHintRandFlow
 )
 
 // UDP transport hint bitmasks.
@@ -154,6 +155,7 @@ var allHints = map[string]Hints{
 	"tcp-frag":   {TCP: TCPHintFrag},
 	"keep-alive": {TCP: TCPHintKeepAlive},
 	"synx2":      {TCP: TCPHintSYNX2},
+	"rand-flow":  {TCP: TCPHintRandFlow},
 
 	"udp":  {UDP: UDPHintUDP},
 	"quic": {UDP: UDPHintQUIC},
@@ -184,7 +186,7 @@ var tunnelHintMap = selectHints(
 	"move", "strip", "fronting", "tls1.3",
 	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
 	"tfo", "udp", "quic", "no-tcp", "delay",
-	"reverse", "ofo", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "zero",
+	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 

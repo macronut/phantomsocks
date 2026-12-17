@@ -1,4 +1,4 @@
-//go:build pcap || rawsocket || windivert
+//go:build pcap || rawsocket || windivert || bpf
 
 package packet
 
@@ -21,6 +21,7 @@ type ConnectionInfo struct {
 	TCP         layers.TCP
 	tfoInjected bool
 	sendLink    func([]byte) error
+	onRandFlow  func(startSeq, length uint32)
 }
 
 // TFOInjected reports whether the backend injected TFO payload data into the initial SYN packet.
@@ -41,6 +42,12 @@ func (info *ConnectionInfo) SetSeq(seq uint32) {
 // AddTCPSeq advances the tracked TCP sequence number by delta bytes.
 func (info *ConnectionInfo) AddTCPSeq(delta uint32) {
 	info.TCP.Seq += delta
+}
+
+func (info *ConnectionInfo) addRandFlowRange(startSeq, length uint32) {
+	if info != nil && info.onRandFlow != nil && length > 0 {
+		info.onRandFlow(startSeq, length)
+	}
 }
 
 func makeStaleTimestampOption(tsVal, tsEcr uint32) layers.TCPOption {
