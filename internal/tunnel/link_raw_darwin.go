@@ -1,4 +1,4 @@
-//go:build tunnel && darwin && (rawsocket || bpf)
+//go:build tunnel && darwin && rawsocket
 
 package tunnel
 

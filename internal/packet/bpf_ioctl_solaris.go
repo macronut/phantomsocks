@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/net/bpf"
@@ -67,6 +68,11 @@ func bpfGetDatalink(fd int) (int, error) {
 
 func bpfSetImmediate(fd, enable int) error {
 	return unix.IoctlSetPointerInt(fd, unix.BIOCIMMEDIATE, enable)
+}
+
+func bpfSetTimeout(fd int, timeout time.Duration) error {
+	tv := unix.NsecToTimeval(timeout.Nanoseconds())
+	return solarisIoctlPtr(fd, unix.BIOCSRTIMEOUT, unsafe.Pointer(&tv))
 }
 
 func bpfSetFilter(fd int, rawFilter []bpf.RawInstruction) error {

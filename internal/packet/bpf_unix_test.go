@@ -288,9 +288,9 @@ func TestHandleCapturedBPFFrameIPv4AndIPv6(t *testing.T) {
 		synFrame := wrapLinkFrame(unix.DLT_EN10MB, false, buildTestIPv4TCPPacket(
 			localIP, remoteIP, localPort, remotePort, clientISN, 0, 0x02, clientWin, nil, buildTimestampOption(clientTS, 0), 0, 6,
 		))
-		handleCapturedBPFFrame(unix.DLT_EN10MB, synFrame, dupSYN)
+		handleCapturedBPFFrame(unix.DLT_EN10MB, synFrame, nil, dupSYN)
 		// Second identical SYN (as echoed back by BPF) must be deduplicated.
-		handleCapturedBPFFrame(unix.DLT_EN10MB, synFrame, dupSYN)
+		handleCapturedBPFFrame(unix.DLT_EN10MB, synFrame, nil, dupSYN)
 
 		select {
 		case <-dupDone:
@@ -304,7 +304,7 @@ func TestHandleCapturedBPFFrameIPv4AndIPv6(t *testing.T) {
 		synAckFrame := wrapLinkFrame(unix.DLT_EN10MB, false, buildTestIPv4TCPPacket(
 			remoteIP, localIP, remotePort, localPort, serverISN, clientISN+1, 0x12, 29200, nil, buildTimestampOption(serverTS, clientTS), 0x4000, 6,
 		))
-		handleCapturedBPFFrame(unix.DLT_EN10MB, synAckFrame, dupSYN)
+		handleCapturedBPFFrame(unix.DLT_EN10MB, synAckFrame, nil, dupSYN)
 
 		info := waiter.wait(time.Second)
 		if info == nil {
@@ -352,7 +352,7 @@ func TestHandleCapturedBPFFrameIPv4AndIPv6(t *testing.T) {
 		synAckFrame := wrapLinkFrame(unix.DLT_NULL, true, buildTestIPv6TCPPacket(
 			remoteIP, localIP, remotePort, localPort, serverISN, clientISN+1, 0x12, 28800, nil, 6,
 		))
-		handleCapturedBPFFrame(unix.DLT_NULL, synAckFrame, nil)
+		handleCapturedBPFFrame(unix.DLT_NULL, synAckFrame, nil, nil)
 
 		info := waiter.wait(time.Second)
 		if info == nil {
@@ -390,11 +390,11 @@ func TestHandleCapturedBPFFrameIPv4AndIPv6(t *testing.T) {
 
 		synPkt := buildTestIPv6TCPPacket(localIP, remoteIP, localPort, remotePort, clientISN, 0, 0x02, 64240, nil, 6)
 		binary.BigEndian.PutUint32(synPkt[0:4], (6<<28)|clientFlow)
-		handleCapturedBPFFrame(unix.DLT_EN10MB, wrapLinkFrame(unix.DLT_EN10MB, true, synPkt), nil)
+		handleCapturedBPFFrame(unix.DLT_EN10MB, wrapLinkFrame(unix.DLT_EN10MB, true, synPkt), nil, nil)
 
 		synAckPkt := buildTestIPv6TCPPacket(remoteIP, localIP, remotePort, localPort, serverISN, clientISN+1, 0x12, 28800, nil, 6)
 		binary.BigEndian.PutUint32(synAckPkt[0:4], (6<<28)|serverFlow)
-		handleCapturedBPFFrame(unix.DLT_EN10MB, wrapLinkFrame(unix.DLT_EN10MB, true, synAckPkt), nil)
+		handleCapturedBPFFrame(unix.DLT_EN10MB, wrapLinkFrame(unix.DLT_EN10MB, true, synAckPkt), nil, nil)
 
 		info := waiter.wait(time.Second)
 		if info == nil {
@@ -403,6 +403,76 @@ func TestHandleCapturedBPFFrameIPv4AndIPv6(t *testing.T) {
 		ip6, ok := info.IP.(*layers.IPv6)
 		if !ok || ip6.FlowLabel != clientFlow {
 			t.Fatalf("FlowLabel = %#x, want %#x (must not use server FlowLabel %#x)", ip6.FlowLabel, clientFlow, serverFlow)
+		}
+	})
+
+	t.Run("ipv6 DLT_EN10MB writeFrame attaches inverted ethernet link and handles synx2", func(t *testing.T) {
+		localIP := net.ParseIP("2001:db8::10")
+		remoteIP := net.ParseIP("2001:db8::44")
+		const (
+			localPort  = 41237
+			remotePort = 443
+			clientISN  = uint32(81000)
+			serverISN  = uint32(96000)
+			clientFlow = uint32(0x13579)
+		)
+		raddr := &net.TCPAddr{IP: remoteIP, Port: remotePort}
+		key, waiter, ok := handshakes.register(raddr, localPort, TCPHintTTL|TCPHintSYNX2, nil)
+		if !ok {
+			t.Fatal("register IPv6 waiter failed")
+		}
+		defer handshakes.unregister(key, waiter)
+
+		var (
+			wroteSYN atomic.Bool
+			synDone  = make(chan struct{}, 1)
+		)
+		writeFrame := func(raw []byte) error {
+			wroteSYN.Store(true)
+			select {
+			case synDone <- struct{}{}:
+			default:
+			}
+			return nil
+		}
+
+		synFrame := wrapLinkFrame(unix.DLT_EN10MB, true, buildTestIPv6TCPPacket(
+			localIP, remoteIP, localPort, remotePort, clientISN, 0, 0x02, 64240, nil, 6,
+		))
+		copy(synFrame[0:6], []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff})
+		copy(synFrame[6:12], []byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55})
+		binary.BigEndian.PutUint32(synFrame[14:18], (6<<28)|clientFlow)
+		handleCapturedBPFFrame(unix.DLT_EN10MB, synFrame, writeFrame, nil)
+
+		select {
+		case <-synDone:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for writeFrame synx2")
+		}
+		if !wroteSYN.Load() {
+			t.Fatal("expected writeFrame to be called for synx2")
+		}
+
+		synAckFrame := wrapLinkFrame(unix.DLT_EN10MB, true, buildTestIPv6TCPPacket(
+			remoteIP, localIP, remotePort, localPort, serverISN, clientISN+1, 0x12, 28800, nil, 6,
+		))
+		copy(synAckFrame[0:6], []byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55})
+		copy(synAckFrame[6:12], []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff})
+		handleCapturedBPFFrame(unix.DLT_EN10MB, synAckFrame, writeFrame, nil)
+
+		info := waiter.wait(time.Second)
+		if info == nil {
+			t.Fatal("waiter.wait returned nil")
+		}
+		eth, ok := info.Link.(*layers.Ethernet)
+		if !ok || eth == nil {
+			t.Fatalf("expected *layers.Ethernet link, got %T", info.Link)
+		}
+		if !bytes.Equal(eth.SrcMAC, []byte{0x00, 0x11, 0x22, 0x33, 0x44, 0x55}) || !bytes.Equal(eth.DstMAC, []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}) {
+			t.Fatalf("unexpected inverted MACs: src=%x dst=%x", eth.SrcMAC, eth.DstMAC)
+		}
+		if info.sendLink == nil {
+			t.Fatal("expected non-nil sendLink")
 		}
 	})
 }

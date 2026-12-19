@@ -293,7 +293,7 @@ Linux, macOS, and FreeBSD
 go build -tags rawsocket ./cmd/phantomsocks
 ```
 ### bpf version
-macOS, BSD, and Solaris/illumos (`/dev/bpf` + raw socket)
+Linux (`AF_PACKET`), macOS, BSD, and Solaris/illumos (`/dev/bpf`)
 ```
 go build -tags bpf ./cmd/phantomsocks
 ```

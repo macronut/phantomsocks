@@ -1,4 +1,4 @@
-//go:build tunnel && pcap && linux
+//go:build tunnel && (pcap || bpf) && linux
 
 package tunnel
 

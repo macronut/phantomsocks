@@ -1,4 +1,4 @@
-//go:build (linux && (pcap || rawsocket)) || ((darwin || freebsd) && rawsocket) || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
+//go:build (linux && (pcap || rawsocket || bpf)) || ((darwin || freebsd) && rawsocket) || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
 
 package packet
 

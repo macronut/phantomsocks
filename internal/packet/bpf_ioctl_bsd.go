@@ -5,6 +5,7 @@ package packet
 import (
 	"fmt"
 	"syscall"
+	"time"
 
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
@@ -31,6 +32,11 @@ func bpfGetDatalink(fd int) (int, error) {
 
 func bpfSetImmediate(fd, enable int) error {
 	return syscall.SetBpfImmediate(fd, enable)
+}
+
+func bpfSetTimeout(fd int, timeout time.Duration) error {
+	tv := syscall.NsecToTimeval(timeout.Nanoseconds())
+	return syscall.SetBpfTimeout(fd, &tv)
 }
 
 func bpfSetFilter(fd int, rawFilter []bpf.RawInstruction) error {

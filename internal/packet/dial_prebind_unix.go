@@ -1,4 +1,4 @@
-//go:build (!windows && pcap) || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
+//go:build (!windows && pcap) || ((linux || darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
 
 package packet
 
