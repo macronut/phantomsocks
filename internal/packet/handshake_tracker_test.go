@@ -1,4 +1,4 @@
-//go:build pcap || windivert || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
+//go:build pcap || windivert || ((linux || darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
 
 package packet
 

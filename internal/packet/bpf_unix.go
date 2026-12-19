@@ -7,15 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"slices"
+	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
-
-	"github.com/macronut/phantomsocks/internal/netutil"
 )
 
 const (
@@ -24,63 +24,12 @@ const (
 	bpfMaxDevices     = 256
 )
 
-var rawHintMap = selectHints(
-	"none",
-	"https", "h2", "h3",
-	"ipv4", "ipv6", "fakeip",
-	"move", "strip", "fronting", "tls1.3",
-	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
-	"tfo", "udp", "quic", "no-tcp", "delay",
-	"reverse", "ofo", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "zero",
-	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
-)
-
-var bpfMonitors deviceMonitorSet
-
-func (rawBackend) Name() string { return "bpf" }
-
-func (rawBackend) DefaultDevice() string {
-	name, err := netutil.DefaultRouteDevice(nil)
-	if err != nil {
-		slog.Error("detect default device failed", "err", err)
-	}
-	return name
-}
-
-func ensureBPFMonitor(device string) bool {
-	if !bpfMonitors.tryAdd(device) {
-		return false
-	}
-	go monitorBPFDevice(device)
-	return true
-}
-
-func ensureBPFMonitorForIP(ip net.IP) {
-	if dev := interfaceNameForIP(ip); dev != "" {
-		ensureBPFMonitor(dev)
-	}
-}
-
-func (rawBackend) StartMonitor(devices []string) bool {
-	started := false
-	for _, dev := range devices {
-		if ensureBPFMonitor(dev) {
-			started = true
-		}
-	}
-	return started
-}
-
-func (rawBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, *ConnectionInfo, error) {
-	return dialTrackedHandshake(laddr, raddr, cfg, nil, ensureBPFMonitorForIP)
-}
-
 func bpfWordAlign(n int) int {
 	return (n + unix.BPF_ALIGNMENT - 1) &^ (unix.BPF_ALIGNMENT - 1)
 }
 
-func openBPFFD() (int, error) {
-	fd, err := unix.Open("/dev/bpf", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+func openBPFFDWithFlags(flags int) (int, error) {
+	fd, err := unix.Open("/dev/bpf", flags, 0)
 	if err == nil {
 		return fd, nil
 	}
@@ -91,7 +40,7 @@ func openBPFFD() (int, error) {
 	var lastErr error = err
 	for i := range bpfMaxDevices {
 		path := fmt.Sprintf("/dev/bpf%d", i)
-		fd, err = unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		fd, err = unix.Open(path, flags, 0)
 		if err == nil {
 			return fd, nil
 		}
@@ -102,6 +51,20 @@ func openBPFFD() (int, error) {
 		return -1, fmt.Errorf("open %s: %w", path, err)
 	}
 	return -1, fmt.Errorf("no available /dev/bpf device: %w", lastErr)
+}
+
+func openBPFFD() (fd int, writable bool, err error) {
+	fd, err = openBPFFDWithFlags(unix.O_RDWR | unix.O_CLOEXEC)
+	if err == nil {
+		return fd, true, nil
+	}
+	if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) {
+		fd, err = openBPFFDWithFlags(unix.O_RDONLY | unix.O_CLOEXEC)
+		if err == nil {
+			return fd, false, nil
+		}
+	}
+	return -1, false, err
 }
 
 // buildBPFSYNFilter compiles a classic BPF program matching IPv4/IPv6 TCP packets with SYN set.
@@ -133,40 +96,22 @@ func buildBPFSYNFilter(dlt int) ([]bpf.RawInstruction, error) {
 		if dlt != unix.DLT_RAW {
 			l2 = 4
 		}
-		// Inspect the IP version nibble directly so DLT_NULL/DLT_LOOP work across endianness and AF_INET6 values.
-		prog = []bpf.Instruction{
-			bpf.LoadAbsolute{Off: l2, Size: 1},                                        // 0: IP version byte
-			bpf.ALUOpConstant{Op: bpf.ALUOpAnd, Val: 0xf0},                            // 1: mask version nibble
-			bpf.JumpIf{Cond: bpf.JumpEqual, Val: 0x40, SkipTrue: 1, SkipFalse: 0},     // 2: IPv4 -> 4
-			bpf.JumpIf{Cond: bpf.JumpEqual, Val: 0x60, SkipTrue: 7, SkipFalse: 12},    // 3: IPv6 -> 11, else -> 16
-			bpf.LoadAbsolute{Off: l2 + 9, Size: 1},                                    // 4: IPv4 proto
-			bpf.JumpIf{Cond: bpf.JumpEqual, Val: 6, SkipTrue: 0, SkipFalse: 10},       // 5: TCP -> 6, else -> 16
-			bpf.LoadAbsolute{Off: l2 + 6, Size: 2},                                    // 6: IPv4 flags+frag
-			bpf.JumpIf{Cond: bpf.JumpBitsSet, Val: 0x1fff, SkipTrue: 8, SkipFalse: 0}, // 7: non-zero frag -> 16
-			bpf.LoadMemShift{Off: l2},                                                 // 8: X = IPv4 header len
-			bpf.LoadIndirect{Off: l2 + 13, Size: 1},                                   // 9: TCP flags (l2+X+13)
-			bpf.JumpIf{Cond: bpf.JumpBitsSet, Val: 0x02, SkipTrue: 4, SkipFalse: 5},   // 10: SYN -> 15, else -> 16
-			bpf.LoadAbsolute{Off: l2 + 6, Size: 1},                                    // 11: IPv6 NextHeader
-			bpf.JumpIf{Cond: bpf.JumpEqual, Val: 6, SkipTrue: 0, SkipFalse: 3},        // 12: TCP -> 13, else -> 16
-			bpf.LoadAbsolute{Off: l2 + 53, Size: 1},                                   // 13: TCP flags (l2+40+13)
-			bpf.JumpIf{Cond: bpf.JumpBitsSet, Val: 0x02, SkipTrue: 0, SkipFalse: 1},   // 14: SYN -> 15, else -> 16
-			bpf.RetConstant{Val: 65535},                                               // 15: accept
-			bpf.RetConstant{Val: 0},                                                   // 16: reject
-		}
+		return buildBPFL3SYNFilter(l2)
 	default:
 		return nil, fmt.Errorf("unsupported BPF datalink type %d", dlt)
 	}
 	return bpf.Assemble(prog)
 }
 
-func openBPFDevice(device string) (fd int, dlt int, bufLen int, err error) {
+func openBPFDevice(device string) (fd int, dlt int, bufLen int, canWrite bool, err error) {
 	if device == "" {
-		return -1, 0, 0, fmt.Errorf("invalid BPF interface name %q", device)
+		return -1, 0, 0, false, fmt.Errorf("invalid BPF interface name %q", device)
 	}
 
-	fd, err = openBPFFD()
+	var writable bool
+	fd, writable, err = openBPFFD()
 	if err != nil {
-		return -1, 0, 0, err
+		return -1, 0, 0, false, err
 	}
 	ok := false
 	defer func() {
@@ -181,21 +126,29 @@ func openBPFDevice(device string) (fd int, dlt int, bufLen int, err error) {
 	}
 
 	if err = bpfSetInterface(fd, device); err != nil {
-		return -1, 0, 0, fmt.Errorf("bind BPF to %s: %w", device, err)
+		return -1, 0, 0, false, fmt.Errorf("bind BPF to %s: %w", device, err)
 	}
 
 	bufLen, err = bpfGetBuflen(fd)
 	if err != nil || bufLen <= 0 {
-		return -1, 0, 0, fmt.Errorf("query BPF buffer length for %s: %w", device, err)
+		return -1, 0, 0, false, fmt.Errorf("query BPF buffer length for %s: %w", device, err)
 	}
 
 	dlt, err = bpfGetDatalink(fd)
 	if err != nil {
-		return -1, 0, 0, fmt.Errorf("query BPF datalink type for %s: %w", device, err)
+		return -1, 0, 0, false, fmt.Errorf("query BPF datalink type for %s: %w", device, err)
+	}
+
+	if writable && dlt == unix.DLT_EN10MB {
+		if err := unix.IoctlSetPointerInt(fd, unix.BIOCSHDRCMPLT, 1); err != nil {
+			slog.Debug("BPF BIOCSHDRCMPLT failed, falling back to raw socket send", "device", device, "err", err)
+		} else {
+			canWrite = true
+		}
 	}
 
 	if err = bpfSetImmediate(fd, 1); err != nil {
-		return -1, 0, 0, fmt.Errorf("enable BPF immediate mode for %s: %w", device, err)
+		return -1, 0, 0, false, fmt.Errorf("enable BPF immediate mode for %s: %w", device, err)
 	}
 
 	// Ensure outbound SYN packets are visible for TCPHintSYNX2 and client window tracking.
@@ -203,30 +156,57 @@ func openBPFDevice(device string) (fd int, dlt int, bufLen int, err error) {
 
 	rawFilter, err := buildBPFSYNFilter(dlt)
 	if err != nil {
-		return -1, 0, 0, err
+		return -1, 0, 0, false, err
 	}
 	if err = bpfSetFilter(fd, rawFilter); err != nil {
-		return -1, 0, 0, fmt.Errorf("attach BPF filter on %s: %w", device, err)
+		return -1, 0, 0, false, fmt.Errorf("attach BPF filter on %s: %w", device, err)
 	}
 
 	ok = true
-	return fd, dlt, bufLen, nil
+	return fd, dlt, bufLen, canWrite, nil
 }
 
 func monitorBPFDevice(device string) {
 	defer bpfMonitors.remove(device)
 
-	fd, dlt, bufLen, err := openBPFDevice(device)
+	fd, dlt, bufLen, canWrite, err := openBPFDevice(device)
 	if err != nil {
 		slog.Error("open BPF device failed", "device", device, "err", err)
 		return
 	}
-	defer unix.Close(fd)
+	var (
+		writeMu    sync.Mutex
+		closed     bool
+		writeFrame func([]byte) error
+	)
+	defer func() {
+		writeMu.Lock()
+		closed = true
+		_ = unix.Close(fd)
+		writeMu.Unlock()
+	}()
+
+	if canWrite {
+		writeFrame = func(raw []byte) error {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			if closed {
+				return errors.New("BPF device closed")
+			}
+			for {
+				_, werr := unix.Write(fd, raw)
+				if errors.Is(werr, unix.EINTR) {
+					continue
+				}
+				return werr
+			}
+		}
+	}
 
 	handshakes.addMonitor()
 	defer handshakes.removeMonitor()
 
-	slog.Info("BPF monitoring device", "device", device, "dlt", dlt, "buflen", bufLen)
+	slog.Info("BPF monitoring device", "device", device, "dlt", dlt, "buflen", bufLen, "writable", canWrite)
 
 	buf := make([]byte, bufLen)
 	for {
@@ -243,7 +223,7 @@ func monitorBPFDevice(device string) {
 		}
 
 		parseBPFBuffer(buf[:n], func(frame []byte) {
-			handleCapturedBPFFrame(dlt, frame, sendDuplicateSYN)
+			handleCapturedBPFFrame(dlt, frame, writeFrame, sendDuplicateSYN)
 		})
 	}
 }
@@ -291,13 +271,7 @@ func bpfFrameIPData(dlt int, frame []byte) ([]byte, bool) {
 	}
 }
 
-func sendDuplicateSYN(ipLayer gopacket.NetworkLayer, rawTCP []byte) {
-	if err := sendRawTCPBytes(ipLayer, rawTCP, false, 0, 1); err != nil {
-		slog.Debug("BPF synx2 resend failed", "err", err)
-	}
-}
-
-func handleCapturedBPFFrame(dlt int, frame []byte, dupSYN func(gopacket.NetworkLayer, []byte)) {
+func handleCapturedBPFFrame(dlt int, frame []byte, writeFrame func([]byte) error, dupSYN func(gopacket.NetworkLayer, []byte)) {
 	ipData, ok := bpfFrameIPData(dlt, frame)
 	if !ok {
 		return
@@ -313,14 +287,129 @@ func handleCapturedBPFFrame(dlt int, frame []byte, dupSYN func(gopacket.NetworkL
 
 	if !pkt.synAck {
 		_, doSYNX2, _, _ := w.recordSYN(pkt.seq, pkt.window, pkt.flowLabel)
-		if doSYNX2 && dupSYN != nil {
-			ipLayer := pkt.outboundIPLayer(64)
-			rawTCP := slices.Clone(pkt.rawTCP)
-			go dupSYN(ipLayer, rawTCP)
+		if doSYNX2 {
+			if dlt == unix.DLT_EN10MB && writeFrame != nil {
+				frameCopy := slices.Clone(frame)
+				ipLayer := pkt.outboundIPLayer(64)
+				rawTCP := slices.Clone(pkt.rawTCP)
+				go func() {
+					if err := writeFrame(frameCopy); err != nil && dupSYN != nil {
+						dupSYN(ipLayer, rawTCP)
+					}
+				}()
+			} else if dupSYN != nil {
+				ipLayer := pkt.outboundIPLayer(64)
+				rawTCP := slices.Clone(pkt.rawTCP)
+				go dupSYN(ipLayer, rawTCP)
+			}
 		}
 		return
 	}
 
 	_, clientWin, clientFlowLabel, _, _, _ := w.evaluateSYNACK(pkt.ack, false)
-	w.deliver(pkt.buildClientConnInfo(clientWin, clientFlowLabel, 64, 64, nil, nil))
+	var (
+		link     *layers.Ethernet
+		sendLink func([]byte) error
+	)
+	if dlt == unix.DLT_EN10MB && writeFrame != nil {
+		link = invertEthernetHeader(frame)
+		sendLink = writeFrame
+	}
+	w.deliver(pkt.buildClientConnInfo(clientWin, clientFlowLabel, 64, 64, link, sendLink))
+}
+
+type unixBPFFrameConn struct {
+	fd  int
+	buf []byte
+}
+
+// OpenBPFEthernet opens a read-write Ethernet /dev/bpf handle bound to device with rawFilter and readTimeout.
+func OpenBPFEthernet(device string, rawFilter []bpf.RawInstruction, readTimeout time.Duration) (BPFFrameConn, error) {
+	if device == "" {
+		return nil, fmt.Errorf("invalid BPF interface name %q", device)
+	}
+	fd, err := openBPFFDWithFlags(unix.O_RDWR | unix.O_CLOEXEC)
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = unix.Close(fd)
+		}
+	}()
+
+	if _, err := bpfSetBuflen(fd, bpfDesiredBufLen); err != nil {
+		_, _ = bpfSetBuflen(fd, bpfFallbackBufLen)
+	}
+	if err := bpfSetInterface(fd, device); err != nil {
+		return nil, fmt.Errorf("bind BPF to %s: %w", device, err)
+	}
+	bufLen, err := bpfGetBuflen(fd)
+	if err != nil || bufLen <= 0 {
+		return nil, fmt.Errorf("query BPF buffer length for %s: %w", device, err)
+	}
+	dlt, err := bpfGetDatalink(fd)
+	if err != nil {
+		return nil, fmt.Errorf("query BPF datalink type for %s: %w", device, err)
+	}
+	if dlt != unix.DLT_EN10MB {
+		return nil, fmt.Errorf("BPF device %s has unsupported datalink type %d (expected Ethernet)", device, dlt)
+	}
+	if err := unix.IoctlSetPointerInt(fd, unix.BIOCSHDRCMPLT, 1); err != nil {
+		return nil, fmt.Errorf("enable BPF header complete on %s: %w", device, err)
+	}
+	if err := bpfSetImmediate(fd, 1); err != nil {
+		return nil, fmt.Errorf("enable BPF immediate mode on %s: %w", device, err)
+	}
+	if readTimeout > 0 {
+		if err := bpfSetTimeout(fd, readTimeout); err != nil {
+			return nil, fmt.Errorf("set BPF read timeout on %s: %w", device, err)
+		}
+	}
+	if len(rawFilter) > 0 {
+		if err := bpfSetFilter(fd, rawFilter); err != nil {
+			return nil, fmt.Errorf("attach BPF filter on %s: %w", device, err)
+		}
+	}
+
+	ok = true
+	return &unixBPFFrameConn{
+		fd:  fd,
+		buf: make([]byte, bufLen),
+	}, nil
+}
+
+func (c *unixBPFFrameConn) ReadFrames(onFrame func([]byte)) error {
+	for {
+		n, err := unix.Read(c.fd, c.buf)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.ETIMEDOUT) {
+				return ErrBPFReadTimeout
+			}
+			return err
+		}
+		if n == 0 {
+			return ErrBPFReadTimeout
+		}
+		parseBPFBuffer(c.buf[:n], onFrame)
+		return nil
+	}
+}
+
+func (c *unixBPFFrameConn) WriteFrame(frame []byte) error {
+	for {
+		_, err := unix.Write(c.fd, frame)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err
+	}
+}
+
+func (c *unixBPFFrameConn) Close() error {
+	return unix.Close(c.fd)
 }

@@ -1,8 +1,12 @@
-//go:build ((linux || darwin || freebsd) && rawsocket) || ((darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
+//go:build ((linux || darwin || freebsd) && rawsocket) || ((linux || darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
 
 package packet
 
-import "net"
+import (
+	"net"
+
+	"github.com/google/gopacket/layers"
+)
 
 type rawBackend struct {
 	baseBackend
@@ -16,6 +20,22 @@ func (rawBackend) SupportsInjection() bool { return true }
 func (rawBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []byte, hint uint32, ttl uint8, count int) error {
 	tcpLayer := buildModifiedTCP(connInfo, hint, len(connInfo.TCP.Options) > 0)
 	payload, options := applyTCPHints(tcpLayer, payload, hint)
+	if connInfo.sendLink != nil {
+		var link *layers.Ethernet
+		if l, ok := connInfo.Link.(*layers.Ethernet); ok {
+			link = l
+		}
+		outgoing := serializePacketLayers(link, connInfo.IP, tcpLayer, payload, hint, ttl, options)
+		var linkErr error
+		for range count {
+			if linkErr = connInfo.sendLink(outgoing); linkErr != nil {
+				break
+			}
+		}
+		if linkErr == nil {
+			return nil
+		}
+	}
 	return sendRawIPTCP(connInfo.IP, tcpLayer, payload, hint, ttl, options, count)
 }
 

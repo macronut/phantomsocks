@@ -1,4 +1,4 @@
-//go:build tunnel && pcap && (darwin || freebsd || openbsd || netbsd || dragonfly)
+//go:build tunnel && (pcap || bpf) && (darwin || freebsd || openbsd || netbsd || dragonfly)
 
 package tunnel
 

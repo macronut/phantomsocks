@@ -1,4 +1,4 @@
-//go:build !pcap && !rawsocket && !windivert && !bpf
+//go:build !pcap && !(windows && windivert) && !((linux || darwin || freebsd) && rawsocket) && !((linux || darwin || freebsd || openbsd || netbsd || dragonfly || solaris || illumos) && bpf)
 
 package packet
 
