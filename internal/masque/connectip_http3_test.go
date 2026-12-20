@@ -774,16 +774,16 @@ func TestConnectIPStaticModeWithMTLSAndCustomURI(t *testing.T) {
 		t.Fatal(err)
 	}
 	badPin, err := NewConnectIP(ConnectIPConfig{
-		Name:     "static-bad-pin",
-		Address:  "proxy.example.com:443",
-		Insecure: false,
-		IPv4:     true,
-		Timeout:  2 * time.Second,
+		Name:       "static-bad-pin",
+		Address:    "proxy.example.com:443",
+		Insecure:   false,
+		IPv4:       true,
+		Timeout:    2 * time.Second,
+		PrivateKey: base64.StdEncoding.EncodeToString(clientDER),
+		PublicKey:  base64.StdEncoding.EncodeToString(wrongPubDER),
 		Settings: &tunnel.Settings{
-			URI:        "https://tunnel.example.net/",
-			IP4Addr:    "172.16.0.2",
-			PrivateKey: base64.StdEncoding.EncodeToString(clientDER),
-			PublicKey:  base64.StdEncoding.EncodeToString(wrongPubDER),
+			URI:     "https://tunnel.example.net/",
+			IP4Addr: "172.16.0.2",
 		},
 		OpenPacketConn: func(context.Context, string, int, string, quic.WriteOptions, bool) (net.PacketConn, *net.UDPAddr, error) {
 			return hub.openClient(), hub.serverAddr, nil
@@ -802,17 +802,17 @@ func TestConnectIPStaticModeWithMTLSAndCustomURI(t *testing.T) {
 
 	// Verify matching pinned public_key succeeds without insecure hint.
 	cip, err := NewConnectIP(ConnectIPConfig{
-		Name:     "static-mtls",
-		Address:  "proxy.example.com:443",
-		Insecure: false,
-		IPv4:     true,
-		IPv6:     true,
+		Name:       "static-mtls",
+		Address:    "proxy.example.com:443",
+		Insecure:   false,
+		IPv4:       true,
+		IPv6:       true,
+		PrivateKey: base64.StdEncoding.EncodeToString(clientDER),
+		PublicKey:  srvPubPEM,
 		Settings: &tunnel.Settings{
-			URI:        "https://tunnel.example.net/",
-			IP4Addr:    "172.16.0.2",
-			IP6Addr:    "2001:db8:1::2",
-			PrivateKey: base64.StdEncoding.EncodeToString(clientDER),
-			PublicKey:  srvPubPEM,
+			URI:     "https://tunnel.example.net/",
+			IP4Addr: "172.16.0.2",
+			IP6Addr: "2001:db8:1::2",
 		},
 		OpenPacketConn: func(context.Context, string, int, string, quic.WriteOptions, bool) (net.PacketConn, *net.UDPAddr, error) {
 			return hub.openClient(), hub.serverAddr, nil

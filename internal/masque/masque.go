@@ -50,6 +50,8 @@ type ConnectIPConfig struct {
 	Device         string
 	MTU            int
 	Authorization  string
+	PublicKey      string
+	PrivateKey     string
 	Insecure       bool
 	HTTP2          bool
 	HTTP3          bool

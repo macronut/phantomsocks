@@ -18,6 +18,12 @@ import (
 
 type capsuleType uint64
 
+func appendCapsule(buf []byte, ct capsuleType, value []byte) []byte {
+	buf = appendVarint(buf, uint64(ct))
+	buf = appendVarint(buf, uint64(len(value)))
+	return append(buf, value...)
+}
+
 const (
 	connectIPProtocol     = "connect-ip"
 	connectIPDefaultPath  = "/.well-known/masque/ip/*/*/"

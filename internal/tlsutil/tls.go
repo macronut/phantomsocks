@@ -2,6 +2,8 @@ package tlsutil
 
 import (
 	"encoding/binary"
+	"io"
+	"slices"
 )
 
 const (
@@ -56,6 +58,59 @@ func clientHelloExtensionsRange(header []byte) (start, end int, ok bool) {
 		return 0, 0, false
 	}
 	return offset, extensionsEnd, true
+}
+
+// ReadClientHello completes a potentially multi-record ClientHello without
+// changing record boundaries or dropping bytes already read after the hello.
+func ReadClientHello(r io.Reader, data []byte) ([]byte, error) {
+	const limit = 128 << 10
+	fill := func(end int) error {
+		if end <= len(data) {
+			return nil
+		}
+		if end > limit {
+			return io.ErrShortBuffer
+		}
+		start := len(data)
+		data = slices.Grow(data, end-start)[:end]
+		n, err := io.ReadFull(r, data[start:])
+		data = data[:start+n]
+		return err
+	}
+	var handshake [4]byte
+	for pos, total := 0, 0; ; {
+		if err := fill(pos + 5); err != nil {
+			return data, err
+		}
+		if !isTLSRecordHeader(data[pos:]) {
+			return data, nil
+		}
+		size := int(binary.BigEndian.Uint16(data[pos+3:]))
+		if size == 0 || size > 16384 {
+			return data, nil
+		}
+		end := pos + 5 + size
+		if err := fill(end); err != nil {
+			return data, err
+		}
+		if total < 4 {
+			copy(handshake[total:], data[pos+5:end])
+		}
+		total += size
+		if handshake[0] != tlsHandshakeClientHello {
+			return data, nil
+		}
+		if total >= 4 {
+			want := int(handshake[1])<<16 | int(handshake[2])<<8 | int(handshake[3])
+			if want > limit-4 {
+				return data, io.ErrShortBuffer
+			}
+			if total >= 4+want {
+				return data, nil
+			}
+		}
+		pos = end
+	}
 }
 
 // GetHelloLength returns the TLS ClientHello record payload length, or 0 if not a TLS handshake record.

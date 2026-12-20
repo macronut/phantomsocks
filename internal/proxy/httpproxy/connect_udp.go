@@ -74,7 +74,7 @@ func connectUDPAllowed(ob *config.Outbound) bool {
 		return false
 	}
 	return ob.Hints.UDP&config.UDPHintAllow != 0 ||
-		ob.Protocol == config.ProtocolConnectIP ||
+		ob.Protocol == config.ProtocolConnectIP || ob.Protocol == config.ProtocolWireGuard ||
 		ob.SupportsConnectUDP()
 }
 
@@ -101,26 +101,9 @@ func serveConnectUDP(client net.Conn, initial []byte) {
 		return
 	}
 
-	rawPath := req.URL.RawPath
-	if rawPath == "" {
-		rawPath = req.URL.Path
-	}
-	host, port, err := parseConnectUDPTargetPath(rawPath)
-	if err != nil {
-		writeHTTPError(client, http.StatusBadRequest, "Bad Request")
-		return
-	}
-
-	dialHost, outbound := resolveConnectUDPOutbound(host)
-	if dialHost == "" || !connectUDPAllowed(outbound) {
-		writeHTTPError(client, http.StatusForbidden, "Forbidden")
-		return
-	}
-
-	upstream, err := dialConnectUDPUpstream(outbound, dialHost, port)
-	if err != nil {
-		slog.Error("HTTP CONNECT-UDP dial failed", "client", client.RemoteAddr(), "host", dialHost, "port", port, "err", err)
-		writeHTTPError(client, http.StatusBadGateway, "Bad Gateway")
+	upstream, status := OpenConnectUDP(req.URL.EscapedPath())
+	if status != 0 {
+		writeHTTPError(client, status, http.StatusText(status))
 		return
 	}
 	defer upstream.Close()
@@ -134,15 +117,7 @@ func serveConnectUDP(client net.Conn, initial []byte) {
 		return
 	}
 
-	slog.Info("HTTP CONNECT-UDP", "client", client.RemoteAddr(), "host", dialHost, "port", port, "outbound", outbound)
-
 	capsuleConn := proxy.NewCapsuleConnectUDPConn(client, br, client.RemoteAddr())
-	session := proxy.NewUDPSession(upstream, outbound)
-	if err := session.WriteZeroPadding(); err != nil {
-		slog.Error("HTTP CONNECT-UDP zero padding failed", "err", err)
-		return
-	}
-
 	done := make(chan struct{}, 2)
 
 	// Client DATAGRAM capsules -> upstream UDP.
@@ -154,7 +129,7 @@ func serveConnectUDP(client net.Conn, initial []byte) {
 			if err != nil {
 				return
 			}
-			if err := session.WriteUpstream(buf[:n]); err != nil {
+			if _, err := upstream.Write(buf[:n]); err != nil {
 				return
 			}
 		}
@@ -169,7 +144,7 @@ func serveConnectUDP(client net.Conn, initial []byte) {
 			if err != nil {
 				return
 			}
-			reply := session.RewriteServer(buf[:n])
+			reply := buf[:n]
 			if _, err := capsuleConn.Write(reply); err != nil {
 				return
 			}
@@ -180,4 +155,47 @@ func serveConnectUDP(client net.Conn, initial []byte) {
 	_ = upstream.Close()
 	_ = client.Close()
 	<-done
+}
+
+// OpenConnectUDP shares target parsing, routing and UDP policy across HTTP versions.
+func OpenConnectUDP(path string) (net.Conn, int) {
+	host, port, err := parseConnectUDPTargetPath(path)
+	if err != nil {
+		return nil, http.StatusBadRequest
+	}
+	target, ob := resolveConnectUDPOutbound(host)
+	if target == "" || !connectUDPAllowed(ob) {
+		return nil, http.StatusForbidden
+	}
+	c, err := dialConnectUDPUpstream(ob, target, port)
+	if err != nil {
+		slog.Error("CONNECT-UDP dial failed", "host", host, "port", port, "err", err)
+		return nil, http.StatusBadGateway
+	}
+	session := proxy.NewUDPSession(c, ob)
+	if err = session.WriteZeroPadding(); err != nil {
+		c.Close()
+		return nil, http.StatusBadGateway
+	}
+	slog.Info("HTTP CONNECT-UDP", "host", target, "port", port, "outbound", ob)
+	return &udpUpstream{Conn: c, session: session}, 0
+}
+
+type udpUpstream struct {
+	net.Conn
+	session proxy.UDPSession
+}
+
+func (c *udpUpstream) Write(p []byte) (int, error) {
+	if err := c.session.WriteUpstream(p); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+func (c *udpUpstream) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n == 0 {
+		return 0, err
+	}
+	return copy(p, c.session.RewriteServer(p[:n])), err
 }

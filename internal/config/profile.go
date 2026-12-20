@@ -311,6 +311,19 @@ func addProfileRoute(key string, currentOutbound *Outbound) {
 				ipv4Range{start: start, end: start + length, outbound: currentOutbound},
 			)
 		} else if prefix.Addr().Is6() {
+			// The fast range index below only stores the upper 64 bits.
+			if bits := prefix.Bits(); bits > 64 {
+				if DefaultProfile.longIPv6 == nil {
+					DefaultProfile.longIPv6 = make(map[netip.Prefix]*Outbound)
+				}
+				DefaultProfile.longIPv6[prefix.Masked()] = currentOutbound
+				if !slices.Contains(DefaultProfile.longIPv6Bits, bits) {
+					DefaultProfile.longIPv6Bits = append(DefaultProfile.longIPv6Bits, bits)
+					slices.Sort(DefaultProfile.longIPv6Bits)
+					slices.Reverse(DefaultProfile.longIPv6Bits)
+				}
+				return
+			}
 			length := uint64(1) << (64 - prefix.Bits())
 			start := binary.BigEndian.Uint64(prefix.Masked().Addr().AsSlice()[:16])
 			DefaultProfile.IPv6Ranges = append(

@@ -1,4 +1,4 @@
-//go:build !tunnel
+//go:build !tunnel && !masque
 
 package tunproxy
 

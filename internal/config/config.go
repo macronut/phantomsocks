@@ -20,6 +20,7 @@ import (
 	"github.com/macronut/phantomsocks/internal/quic"
 	"github.com/macronut/phantomsocks/internal/socks5"
 	"github.com/macronut/phantomsocks/internal/tunnel"
+	"github.com/macronut/phantomsocks/internal/wireguard"
 )
 
 // DNSConfig describes a reusable upstream DNS server in config.json.
@@ -38,17 +39,33 @@ type DNSConfig struct {
 
 // InboundConfig describes an inbound listener in config.json.
 type InboundConfig struct {
-	Name       string `json:"name,omitempty"`
-	Protocol   string `json:"protocol,omitempty"`
-	Listen     string `json:"listen,omitempty"`
-	Address    string `json:"address,omitempty"`
-	MTU        int    `json:"mtu,omitempty"`
-	MultiQueue bool   `json:"multiqueue,omitempty"`
-	PrivateKey string `json:"privatekey,omitempty"`
-	Script     string `json:"script,omitempty"`
+	Username   string        `json:"username,omitempty"`
+	Password   string        `json:"password,omitempty"`
+	Tunnel     *TunnelConfig `json:"tunnel,omitempty"`
+	Name       string        `json:"name,omitempty"`
+	Protocol   string        `json:"protocol,omitempty"`
+	Listen     string        `json:"listen,omitempty"`
+	Address    string        `json:"address,omitempty"`
+	MTU        int           `json:"mtu,omitempty"`
+	MultiQueue bool          `json:"multiqueue,omitempty"`
+	PublicKey  string        `json:"public_key,omitempty"`
+	PrivateKey string        `json:"private_key,omitempty"`
+	Script     string        `json:"script,omitempty"`
 }
 
-// TunnelConfig holds tunnel-specific settings for 6in4 and 6to4 outbounds.
+func (in InboundConfig) MasqueConfig() masque.ServerConfig {
+	return masque.ServerConfig{
+		Listen:     in.Listen,
+		PublicKey:  in.PublicKey,
+		PrivateKey: in.PrivateKey,
+		Username:   in.Username,
+		Password:   in.Password,
+		MTU:        in.MTU,
+		Tunnel:     in.Tunnel,
+	}
+}
+
+// TunnelConfig holds tunnel-specific settings for tunnel protocols.
 type TunnelConfig = tunnel.Settings
 
 // OutboundConfig describes an outbound profile in config.json.
@@ -61,11 +78,13 @@ type OutboundConfig struct {
 	TTL    int    `json:"ttl,omitempty"`
 	MaxTTL int    `json:"maxttl,omitempty"`
 
-	Protocol string        `json:"protocol,omitempty"`
-	Address  string        `json:"address,omitempty"`
-	Tunnel   *TunnelConfig `json:"tunnel,omitempty"`
-	Username string        `json:"username,omitempty"`
-	Password string        `json:"password,omitempty"`
+	Protocol   string        `json:"protocol,omitempty"`
+	Address    string        `json:"address,omitempty"`
+	Tunnel     *TunnelConfig `json:"tunnel,omitempty"`
+	Username   string        `json:"username,omitempty"`
+	Password   string        `json:"password,omitempty"`
+	PublicKey  string        `json:"public_key,omitempty"`
+	PrivateKey string        `json:"private_key,omitempty"`
 
 	Timeout  int    `json:"timeout,omitempty"`
 	Fallback string `json:"fallback,omitempty"`
@@ -80,6 +99,7 @@ const (
 	ProtocolSOCKS5    = 0x5 // RFC 1928 / RFC 1929
 	Protocol6in4      = 0x6 // RFC 4213
 	Protocol6to4      = 0x7 // RFC 3056
+	ProtocolWireGuard = 0x9
 	ProtocolConnectIP = 0x8 // RFC 9484
 )
 
@@ -200,7 +220,7 @@ func (outbound *Outbound) PhysicalDevice() string {
 	return outbound.Device
 }
 
-// TunnelBase returns the underlying tunnel outbound (6in4, 6to4, or connect-ip)
+// TunnelBase returns the underlying tunnel outbound (6in4, 6to4, wireguard, or connect-ip)
 // whose userspace IP stack outbound directly shares, or nil when outbound uses
 // host sockets or sits above an application-layer proxy / outer-transport hop.
 func (outbound *Outbound) TunnelBase() *Outbound {
@@ -208,7 +228,7 @@ func (outbound *Outbound) TunnelBase() *Outbound {
 		return nil
 	}
 	switch outbound.Protocol {
-	case Protocol6in4, Protocol6to4, ProtocolConnectIP:
+	case Protocol6in4, Protocol6to4, ProtocolConnectIP, ProtocolWireGuard:
 		return outbound
 	}
 	if outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy() {
@@ -222,7 +242,7 @@ func (outbound *Outbound) TunnelBase() *Outbound {
 		}
 		seen[cur] = struct{}{}
 		switch cur.Protocol {
-		case Protocol6in4, Protocol6to4, ProtocolConnectIP:
+		case Protocol6in4, Protocol6to4, ProtocolConnectIP, ProtocolWireGuard:
 			return cur
 		case ProtocolDirect:
 			continue
@@ -259,13 +279,20 @@ func (outbound *Outbound) UsesConnectIPTunnel() bool {
 	return base != nil && base.Protocol == ProtocolConnectIP
 }
 
+// UsesDualStackTunnel identifies tunnels that can carry either address family.
+func (outbound *Outbound) UsesDualStackTunnel() bool {
+	base := outbound.TunnelBase()
+	return base != nil && (base.Protocol == ProtocolConnectIP || base.Protocol == ProtocolWireGuard)
+}
+
 // TunnelAcceptsAddr reports whether ip is a valid destination address for outbound's backing tunnel.
 func (outbound *Outbound) TunnelAcceptsAddr(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if !ip.IsValid() || ip.Zone() != "" {
 		return false
 	}
-	if outbound.UsesConnectIPTunnel() {
+	if outbound.UsesDualStackTunnel() {
+
 		ipHint := outbound.Hints.IP & (IPHintIPv4 | IPHintIPv6)
 		if ipHint == 0 {
 			return true
@@ -285,17 +312,17 @@ func (outbound *Outbound) IsProxyProtocol() bool {
 		outbound.Protocol == ProtocolSOCKS5)
 }
 
-// UsesOuterTransport reports whether outbound opens its own outer TCP/QUIC transport
-// (connect-ip, HTTP/2 proxy, or HTTP/3 proxy), where "@<outbound>" selects the outer hop.
+// UsesOuterTransport reports whether outbound opens its own outer TCP/UDP transport
+// (WireGuard, connect-ip, HTTP/2 proxy, or HTTP/3 proxy), where "@<outbound>" selects the outer hop.
 func (outbound *Outbound) UsesOuterTransport() bool {
-	return outbound != nil && (outbound.Protocol == ProtocolConnectIP ||
+	return outbound != nil && (outbound.Protocol == ProtocolWireGuard || outbound.Protocol == ProtocolConnectIP ||
 		outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy())
 }
 
 // UsesProxyDevice reports whether outbound's "@<outbound>" device references an
 // application-layer proxy outbound (rather than directly sharing a userspace tunnel).
 func (outbound *Outbound) UsesProxyDevice() bool {
-	return outbound != nil && outbound.DeviceOutbound != nil && outbound.DeviceOutbound.IsProxyProtocol()
+	return outbound != nil && outbound.Protocol != ProtocolWireGuard && outbound.DeviceOutbound != nil && outbound.DeviceOutbound.IsProxyProtocol()
 }
 
 // SupportsOuterUDP reports whether outbound can carry UDP datagrams for an outer
@@ -305,7 +332,7 @@ func (outbound *Outbound) SupportsOuterUDP() bool {
 		return false
 	}
 	switch outbound.Protocol {
-	case ProtocolDirect, ProtocolRedirect, ProtocolNAT64, Protocol6in4, Protocol6to4, ProtocolConnectIP, ProtocolSOCKS5:
+	case ProtocolDirect, ProtocolRedirect, ProtocolNAT64, Protocol6in4, Protocol6to4, ProtocolConnectIP, ProtocolWireGuard, ProtocolSOCKS5:
 		return true
 	case ProtocolHTTP:
 		return outbound.SupportsConnectUDP()
@@ -332,6 +359,8 @@ func protocolName(protocol byte) string {
 		return "6in4"
 	case Protocol6to4:
 		return "6to4"
+	case ProtocolWireGuard:
+		return "wireguard"
 	case ProtocolConnectIP:
 		return "connect-ip"
 	default:
@@ -450,6 +479,8 @@ type Profile struct {
 	suffixLengths              uint64
 	IPv4Ranges                 []ipv4Range
 	IPv6Ranges                 []ipv6Range
+	longIPv6                   map[netip.Prefix]*Outbound
+	longIPv6Bits               []int
 }
 
 var (
@@ -612,6 +643,17 @@ func (p *Profile) GetOutboundByIP(ip net.IP) *Outbound {
 		return DefaultOutbound
 	}
 
+	if len(ip) != net.IPv6len {
+		return DefaultOutbound
+	}
+	if len(p.longIPv6Bits) > 0 {
+		addr := netip.AddrFrom16([16]byte(ip))
+		for _, bits := range p.longIPv6Bits {
+			if ob, ok := p.longIPv6[netip.PrefixFrom(addr, bits).Masked()]; ok {
+				return ob
+			}
+		}
+	}
 	n := len(p.IPv6Ranges)
 	addr := binary.BigEndian.Uint64(ip[:16])
 	idx := sort.Search(n, func(i int) bool {
@@ -756,6 +798,45 @@ func newBaseOutbound(cfg OutboundConfig, dnsUpstream *dns.Upstream, hints Hints)
 	return ob
 }
 
+// OuterUDPDialer is installed by the proxy package to avoid a config import cycle.
+var OuterUDPDialer func(*Outbound, string, int, time.Time) (net.Conn, error)
+
+func initWireGuardOutbound(cfg OutboundConfig, outbound *Outbound) {
+	outbound.Protocol = ProtocolWireGuard
+	outbound.Hints.UDP |= UDPHintUDP
+	if cfg.Tunnel != nil && outbound.Hints.IP&(IPHintIPv4|IPHintIPv6) == 0 {
+		if cfg.Tunnel.IP4Addr != "" {
+			outbound.Hints.IP |= IPHintIPv4
+		}
+		if cfg.Tunnel.IP6Addr != "" {
+			outbound.Hints.IP |= IPHintIPv6
+		}
+	}
+	var dial wireguard.DialUDP
+	if target := outbound.DeviceOutbound; target != nil {
+		dial = func(host string, port int) (net.Conn, error) {
+			if OuterUDPDialer == nil {
+				return nil, fmt.Errorf("UDP dialer not initialized")
+			}
+			return OuterUDPDialer(target, host, port, time.Now().Add(time.Duration(outbound.Timeout)*time.Millisecond))
+		}
+	}
+	ep, err := wireguard.NewOutboundVia(tunnel.Config{
+		Name:       cfg.Name,
+		Device:     cfg.Device,
+		Peer:       cfg.Address,
+		MTU:        cfg.MTU,
+		PublicKey:  cfg.PublicKey,
+		PrivateKey: cfg.PrivateKey,
+		Settings:   cfg.Tunnel,
+	}, dial)
+	if err != nil {
+		slog.Error("init wireguard outbound failed", "outbound", cfg.Name, "err", err)
+	} else {
+		outbound.Tunnel = ep
+	}
+}
+
 func initConnectIPOutbound(cfg OutboundConfig, outbound *Outbound, backend packet.Backend) {
 	outbound.Protocol = ProtocolConnectIP
 	if cfg.Username != "" || cfg.Password != "" {
@@ -799,6 +880,8 @@ func initConnectIPOutbound(cfg OutboundConfig, outbound *Outbound, backend packe
 		Device:        outbound.Device,
 		MTU:           cfg.MTU,
 		Authorization: outbound.Authorization,
+		PublicKey:     cfg.PublicKey,
+		PrivateKey:    cfg.PrivateKey,
 		Insecure:      hints.TLS&TLSHintInsecure != 0,
 		HTTP2:         hints.HTTP&HTTPHintHTTP2 != 0,
 		HTTP3:         hints.HTTP&HTTPHintHTTP3 != 0,
@@ -852,10 +935,13 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 
 		isProto41Tunnel := cfg.Protocol == "6in4" || cfg.Protocol == "6to4"
 		isConnectIP := cfg.Protocol == "connect-ip"
-		isTunnel := isProto41Tunnel || isConnectIP
+		isWG := cfg.Protocol == "wireguard"
+		isTunnel := isProto41Tunnel || isConnectIP || isWG
 		hintMap := backendHints
 		if isProto41Tunnel {
 			hintMap = tunnelHints
+		} else if isWG {
+			hintMap = wireguard.Hints()
 		} else if isConnectIP {
 			hintMap = connectIPHints
 		}
@@ -886,6 +972,8 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 			} else {
 				outbound.Tunnel = ep
 			}
+		case "wireguard":
+			initWireGuardOutbound(cfg, outbound)
 		case "connect-ip":
 			initConnectIPOutbound(cfg, outbound, backend)
 		default:
@@ -910,7 +998,7 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 			}
 			continue
 		}
-		if isConnectIP {
+		if isConnectIP || isWG {
 			continue
 		}
 
@@ -978,11 +1066,13 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 			// Only physical NICs (Pass 1) and tunnel targets allow packet modification hints.
 			isTunnelTarget := target.Protocol == Protocol6in4 ||
 				target.Protocol == Protocol6to4 ||
-				target.Protocol == ProtocolConnectIP ||
+				target.Protocol == ProtocolConnectIP || target.Protocol == ProtocolWireGuard ||
 				(target.Protocol == ProtocolDirect && target.UsesTunnel())
 
 			var hintMap map[string]Hints
 			switch {
+			case cfg.Protocol == "wireguard":
+				hintMap = wireguard.Hints()
 			case !isTunnelTarget:
 				hintMap = proxyDeviceHints
 			case cfg.Protocol == "connect-ip":
@@ -994,20 +1084,24 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 
 			outbound := newBaseOutbound(cfg, resolveOutboundDNS(cfg.DNS), hints)
 			outbound.DeviceOutbound = target
-			if cfg.Protocol == "connect-ip" {
+			if cfg.Protocol == "wireguard" {
+				outbound.Protocol = ProtocolWireGuard
+			} else if cfg.Protocol == "connect-ip" {
 				outbound.Protocol = ProtocolConnectIP
 			} else {
 				applyBasicProtocol(cfg, outbound)
 			}
 
 			if outbound.UsesOuterTransport() {
-				needsUDP := outbound.IsHTTP3Proxy() || (outbound.Protocol == ProtocolConnectIP && !outbound.ConnectIPUsesHTTP2())
+				needsUDP := outbound.Protocol == ProtocolWireGuard || outbound.IsHTTP3Proxy() || (outbound.Protocol == ProtocolConnectIP && !outbound.ConnectIPUsesHTTP2())
 				if needsUDP && !target.SupportsOuterUDP() {
 					slog.Error("UDP/QUIC outbound device reference requires a UDP-capable target", "outbound", cfg.Name, "protocol", cfg.Protocol, "device", cfg.Device)
 					failed[cfg.Name] = true
 					return nil
 				}
-				if outbound.Protocol == ProtocolConnectIP {
+				if outbound.Protocol == ProtocolWireGuard {
+					initWireGuardOutbound(cfg, outbound)
+				} else if outbound.Protocol == ProtocolConnectIP {
 					initConnectIPOutbound(cfg, outbound, backend)
 				}
 			} else {
@@ -1036,7 +1130,7 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 						outbound.Hints.IP |= IPHintIPv4
 					case sharedTunnel.Protocol == Protocol6in4 || sharedTunnel.Protocol == Protocol6to4:
 						outbound.Hints.IP |= IPHintIPv6
-					case sharedTunnel.Protocol == ProtocolConnectIP:
+					case sharedTunnel.UsesDualStackTunnel():
 						outbound.Hints.IP |= sharedTunnel.Hints.IP & (IPHintIPv4 | IPHintIPv6)
 					}
 				} else {

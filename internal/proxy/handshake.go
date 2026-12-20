@@ -108,8 +108,8 @@ func DialStrip(outbound *config.Outbound, host, fronting string) (*tls.Conn, err
 		}
 		ap := netutil.TCPAddrPort(addr)
 		if !ap.IsValid() || !outbound.TunnelAcceptsAddr(ap.Addr()) {
-			if outbound.UsesConnectIPTunnel() {
-				return nil, errors.New("connect-ip tunnel has no matching destination address")
+			if outbound.UsesDualStackTunnel() {
+				return nil, errors.New("tunnel has no matching destination address")
 			}
 			return nil, errors.New("tunnel requires an IPv6 destination")
 		}
@@ -154,7 +154,7 @@ func Handshake(outbound *config.Outbound, conn net.Conn, sender packet.PacketSen
 	)
 
 	switch outbound.Protocol {
-	case config.ProtocolDirect, config.ProtocolRedirect, config.ProtocolNAT64, config.Protocol6in4, config.Protocol6to4, config.ProtocolConnectIP:
+	case config.ProtocolDirect, config.ProtocolRedirect, config.ProtocolNAT64, config.Protocol6in4, config.Protocol6to4, config.ProtocolConnectIP, config.ProtocolWireGuard:
 	case config.ProtocolHTTP:
 		if outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy() {
 			// Multiplexed HTTP/2 and HTTP/3 CONNECT are handled directly by DialTCP.
@@ -370,8 +370,8 @@ func dialTunnelUDP(outbound *config.Outbound, raddrs []*net.TCPAddr) (net.Conn, 
 	if lastErr != nil {
 		return nil, lastErr
 	}
-	if outbound.UsesConnectIPTunnel() {
-		return nil, errors.New("connect-ip tunnel has no matching destination address")
+	if outbound.UsesDualStackTunnel() {
+		return nil, errors.New("tunnel has no matching destination address")
 	}
 	return nil, errors.New("tunnel requires an IPv6 destination")
 }
@@ -430,7 +430,7 @@ func DialUDPWithDeadline(outbound *config.Outbound, host string, port int, deadl
 			laddr = &net.UDPAddr{IP: localTCP.IP}
 		}
 		return net.DialUDP("udp", laddr, &net.UDPAddr{IP: raddr.IP, Port: raddr.Port})
-	case config.Protocol6in4, config.Protocol6to4, config.ProtocolConnectIP:
+	case config.Protocol6in4, config.Protocol6to4, config.ProtocolConnectIP, config.ProtocolWireGuard:
 		return dialTunnelUDP(outbound, raddrs)
 	case config.ProtocolSOCKS5:
 		if host == "" {
@@ -463,7 +463,7 @@ func DialUDPWithDeadline(outbound *config.Outbound, host string, port int, deadl
 				if !ap.IsValid() || !outbound.TunnelAcceptsAddr(ap.Addr()) {
 					continue
 				}
-				if tcpHint != 0 && !outbound.UsesConnectIPTunnel() {
+				if tcpHint != 0 && !outbound.UsesDualStackTunnel() {
 					tcpConn, sender, lastErr = ep.DialTCPWithSender(ctx, ap, outbound.DialConfig())
 				} else {
 					tcpConn, lastErr = ep.DialTCP(ctx, ap)

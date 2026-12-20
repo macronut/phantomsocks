@@ -48,6 +48,43 @@ func isDirectProto41Outbound(ob *config.Outbound) bool {
 	return isDirectTunnelOutbound(ob) && ob.UsesProto41Tunnel()
 }
 
+// An implicit route to a proxy server must not re-enter the WireGuard
+// tunnel whose own encrypted datagrams depend on that proxy.
+func wireGuardDependsOn(ob *config.Outbound, host string, port int) bool {
+	base := ob.TunnelBase()
+	if base == nil || base.Protocol != config.ProtocolWireGuard {
+		return false
+	}
+	for hop := base.DeviceOutbound; hop != nil; hop = hop.DeviceOutbound {
+		if hop.Protocol != config.ProtocolHTTP && hop.Protocol != config.ProtocolConnectIP {
+			continue
+		}
+		raw := strings.TrimSpace(hop.Address)
+		if !strings.Contains(raw, "://") {
+			scheme := "https"
+			if hop.Protocol == config.ProtocolHTTP && !hop.IsHTTPSProxy() && !hop.IsHTTP2Proxy() && !hop.IsHTTP3Proxy() {
+				scheme = "http"
+			}
+			raw = scheme + "://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil || !strings.EqualFold(u.Hostname(), host) {
+			continue
+		}
+		p := u.Port()
+		if p == "" {
+			if u.Scheme == "http" {
+				p = "80"
+			} else {
+				p = "443"
+			}
+		}
+		if p == strconv.Itoa(port) {
+			return true
+		}
+	}
+	return false
+}
 func isQUICOutbound(ob *config.Outbound) bool {
 	return ob != nil && (ob.UsesConnectIPTunnel() || ob.IsHTTP3Proxy())
 }
@@ -689,7 +726,7 @@ func OpenOuterQUICPacketConn(
 	address := net.JoinHostPort(host, strconv.Itoa(port))
 	if !explicit {
 		outerOb = matchDNSOutbound(address, host, nil)
-		if isQUICOutbound(outerOb) {
+		if isQUICOutbound(outerOb) || wireGuardDependsOn(outerOb, host, port) {
 			outerOb = nil
 		}
 	}
@@ -706,7 +743,7 @@ func OpenOuterQUICPacketConn(
 		return nil, nil, err
 	}
 	if !explicit {
-		if matched := matchDNSOutbound(address, host, ip); matched != nil && !isQUICOutbound(matched) {
+		if matched := matchDNSOutbound(address, host, ip); matched != nil && !isQUICOutbound(matched) && !wireGuardDependsOn(matched, host, port) {
 			outerOb = matched
 		}
 	}
@@ -791,7 +828,7 @@ func OpenOuterTCPConn(
 	address := net.JoinHostPort(host, strconv.Itoa(port))
 	if !explicit {
 		outerOb = matchDNSOutbound(address, host, nil)
-		if isOuterTCPRecursive(outerOb) {
+		if isOuterTCPRecursive(outerOb) || wireGuardDependsOn(outerOb, host, port) {
 			outerOb = nil
 		}
 	}
@@ -811,7 +848,7 @@ func OpenOuterTCPConn(
 		return nil, err
 	}
 	if !explicit {
-		if matched := matchDNSOutbound(address, host, ip); matched != nil && !isOuterTCPRecursive(matched) {
+		if matched := matchDNSOutbound(address, host, ip); matched != nil && !isOuterTCPRecursive(matched) && !wireGuardDependsOn(matched, host, port) {
 			outerOb = matched
 		}
 	}
@@ -1242,7 +1279,7 @@ func ResolveTCPAddrs(outbound *config.Outbound, host string, port int) ([]*net.T
 // GetRemoteAddresses resolves the target TCP endpoints for outbound according to its protocol.
 func GetRemoteAddresses(outbound *config.Outbound, host string, port int) ([]*net.TCPAddr, error) {
 	switch outbound.Protocol {
-	case config.ProtocolDirect, config.Protocol6in4, config.Protocol6to4, config.ProtocolConnectIP:
+	case config.ProtocolDirect, config.Protocol6in4, config.Protocol6to4, config.ProtocolConnectIP, config.ProtocolWireGuard:
 		return ResolveTCPAddrs(outbound, host, port)
 	case config.ProtocolRedirect:
 		if outbound.Address != "" {

@@ -331,11 +331,11 @@ func TestHTTP3AndConnectIPOutboundConfig(t *testing.T) {
 			"name": "cip-v4",
 			"protocol": "connect-ip",
 			"address": "masque.example.com:443",
+			"private_key": "dGVzdC1rZXk=",
+			"public_key": "dGVzdC1wdWI=",
 			"tunnel": {
 				"uri": "https://tunnel.example.net/",
-				"ip4addr": "10.200.0.2/32",
-				"private_key": "dGVzdC1rZXk=",
-				"public_key": "dGVzdC1wdWI="
+				"ip4addr": "10.200.0.2/32"
 			}
 		},
 		{
@@ -352,8 +352,8 @@ func TestHTTP3AndConnectIPOutboundConfig(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &cfgs); err != nil {
 		t.Fatalf("unmarshal OutboundConfig: %v", err)
 	}
-	if cfgs[9].Tunnel == nil || cfgs[9].Tunnel.IP4Addr != "10.200.0.2/32" || cfgs[9].Tunnel.URI != "https://tunnel.example.net/" || cfgs[9].Tunnel.PrivateKey != "dGVzdC1rZXk=" || cfgs[9].Tunnel.PublicKey != "dGVzdC1wdWI=" {
-		t.Fatalf("unexpected cip-v4 Tunnel config: %+v", cfgs[9].Tunnel)
+	if cfgs[9].Tunnel == nil || cfgs[9].Tunnel.IP4Addr != "10.200.0.2/32" || cfgs[9].Tunnel.URI != "https://tunnel.example.net/" || cfgs[9].PrivateKey != "dGVzdC1rZXk=" || cfgs[9].PublicKey != "dGVzdC1wdWI=" {
+		t.Fatalf("unexpected cip-v4 config: %+v %+v", cfgs[9], cfgs[9].Tunnel)
 	}
 
 	devices := ConfigureOutbounds(cfgs)

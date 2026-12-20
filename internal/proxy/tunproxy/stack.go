@@ -1,4 +1,4 @@
-//go:build tunnel
+//go:build tunnel || wireguard || masque
 
 package tunproxy
 
@@ -74,6 +74,11 @@ type Stack struct {
 	udpSessions int
 
 	wg sync.WaitGroup
+}
+
+// Attach builds a forwarding stack for a caller-owned packet link.
+func (cfg StackConfig) Attach(ep stack.LinkEndpoint) (io.Closer, error) {
+	return NewStack(ep, cfg)
 }
 
 // NewStack initializes a dual-stack (IPv4 + IPv6) gVisor netstack in

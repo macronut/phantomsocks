@@ -1,5 +1,6 @@
 # phantomsocks
 A cross-platform proxy client/server for Linux/Windows/macOS with Pcap/RawSocket/WinDivert
+
 ## Usage
 ```
 ./phantomsocks -h
@@ -223,6 +224,92 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags tunnel ./cmd/phantomsocks
     ]
 ```
 `listen` sets the TUN device name (default `tun0`), `address` optionally assigns comma-separated IPv4/IPv6 CIDRs (omit if configured externally by `netifd`), and `script` runs after the interface is brought up (`TUN_NAME` and `TUN_MTU` are exported in the environment). Configure outbound `device` (or routing policy) so outbound traffic bypasses the TUN device to avoid routing loops.
+
+### WireGuard:
+Build with `-tags wireguard` (userspace WireGuard, no kernel interface or route changes required).
+
+Outbound (`outbounds`):
+```json
+{
+    "name": "wg",
+    "protocol": "wireguard",
+    "address": "vpn.example.com:51820",
+    "dns": "default",
+    "mtu": 1420,
+    "private_key": "<base64>",
+    "public_key": "<base64>",
+    "tunnel": {
+        "ip4addr": "10.7.0.2/32",
+        "ip6addr": "fd00:7::2/128",
+        "keepalive": 25
+    }
+}
+```
+At least one of `ip4addr`/`ip6addr` is required (`preshared_key` is optional; IPv6 requires `mtu >= 1280`). Set `"device": "@<outbound>"` to chain WireGuard over another UDP-capable outbound (e.g. SOCKS5, HTTP CONNECT-UDP, CONNECT-IP, or WireGuard), or share this tunnel from other outbounds via `"device": "@wg"`.
+
+Inbound (`inbounds`):
+```json
+{
+    "name": "wg-in",
+    "protocol": "wireguard",
+    "listen": ":51820",
+    "mtu": 1420,
+    "private_key": "<base64>",
+    "tunnel": {
+        "peers": [
+            {
+                "public_key": "<base64>",
+                "ip4addr": "10.7.0.2",
+                "ip6addr": "fd00:7::2"
+            }
+        ]
+    }
+}
+```
+Each peer requires a unique `public_key` and at least one unique host address (`ip4addr`/`ip6addr`, optional `preshared_key`).
+
+### MASQUE:
+Build with `-tags masque` for HTTP/2 (TCP), or `-tags masque,quicgo` for HTTP/2 + HTTP/3 (UDP).
+
+Outbound (`outbounds`):
+```json
+{
+    "name": "masque",
+    "protocol": "connect-ip",
+    "address": "https://masque.example.com:8443/.well-known/masque/ip/*/*/",
+    "hint": "h3,ipv4,ipv6",
+    "username": "user",
+    "password": "replace-me",
+    "mtu": 1280,
+    "private_key": "<optional mTLS client key>",
+    "public_key": "<optional pinned server public key>",
+    "tunnel": {
+        "uri": "https://masque.example.com/.well-known/masque/ip/*/*/",
+        "ip4addr": "10.200.0.2/32",
+        "ip6addr": "fd00:200::2/128"
+    }
+}
+```
+Use `h2` or `h3` in `hint` to select transport (`ipv4`/`ipv6` to restrict families, `insecure` to skip cert verification). `username`/`password`, `private_key`, `public_key`, and `tunnel` are all optional. Another outbound can share the tunnel via `"device": "@masque"`.
+
+Inbound (`inbounds`):
+```json
+{
+    "name": "masque-in",
+    "protocol": "masque",
+    "listen": ":8443",
+    "public_key": "cert.pem",
+    "private_key": "key.pem",
+    "username": "user",
+    "password": "replace-me",
+    "mtu": 1280,
+    "tunnel": {
+        "ip4addr": "10.200.0.2",
+        "ip6addr": "fd00:200::2"
+    }
+}
+```
+`public_key` and `private_key` specify the TLS certificate chain and private key PEM paths. Non-loopback listeners require `username` and `password`. Omit `ip4addr` or `ip6addr` inside `tunnel` for single-stack (omit `tunnel` for dual-stack defaults). Supports CONNECT-IP (`/.well-known/masque/ip/*/*/`) and CONNECT-UDP (`/.well-known/masque/udp/{target_host}/{target_port}/`, requires `"hint": "udp"` on matching outbounds).
 
 ### Local Redirect (unsafe):
 ```

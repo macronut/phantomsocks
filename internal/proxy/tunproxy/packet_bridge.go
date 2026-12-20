@@ -1,4 +1,4 @@
-//go:build tunnel
+//go:build tunnel || masque
 
 package tunproxy
 
@@ -110,9 +110,11 @@ func (b *PacketBridge) InjectInbound(packet []byte) error {
 	if b.closed {
 		return errors.New("packet bridge is closed")
 	}
-	b.ep.InjectInbound(proto, stack.NewPacketBuffer(stack.PacketBufferOptions{
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: buffer.MakeWithData(packet),
-	}))
+	})
+	b.ep.InjectInbound(proto, pkt)
+	pkt.DecRef()
 	return nil
 }
 

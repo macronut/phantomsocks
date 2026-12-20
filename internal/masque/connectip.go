@@ -270,12 +270,12 @@ func NewConnectIP(cfg ConnectIPConfig) (tunnel.Endpoint, error) {
 				return nil, fmt.Errorf("connect-ip: %w", err)
 			}
 		}
-		if clientKey, err = parseClientPrivateKey(cfg.Settings.PrivateKey); err != nil {
-			return nil, fmt.Errorf("connect-ip: %w", err)
-		}
-		if pinnedPubKey, err = parsePinnedPublicKey(cfg.Settings.PublicKey); err != nil {
-			return nil, fmt.Errorf("connect-ip: %w", err)
-		}
+	}
+	if clientKey, err = parseClientPrivateKey(cfg.PrivateKey); err != nil {
+		return nil, fmt.Errorf("connect-ip: %w", err)
+	}
+	if pinnedPubKey, err = parsePinnedPublicKey(cfg.PublicKey); err != nil {
+		return nil, fmt.Errorf("connect-ip: %w", err)
 	}
 
 	reqIPv4, reqIPv6 := cfg.IPv4, cfg.IPv6
@@ -419,11 +419,8 @@ func (s *connectIPSession) alive() bool {
 func (s *connectIPSession) writeCapsule(ct capsuleType, value []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	buf := appendVarint(s.writeBuf[:0], uint64(ct))
-	buf = appendVarint(buf, uint64(len(value)))
-	buf = append(buf, value...)
-	s.writeBuf = buf
-	_, err := s.capsuleWriter.Write(buf)
+	s.writeBuf = appendCapsule(s.writeBuf[:0], ct, value)
+	_, err := s.capsuleWriter.Write(s.writeBuf)
 	return err
 }
 

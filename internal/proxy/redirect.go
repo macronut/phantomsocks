@@ -27,19 +27,7 @@ func GetHeader(conn net.Conn) ([]byte, error) {
 	}
 
 	if buf[0] == tlsRecordHandshake {
-		recvLen := n
-		headerLen := tlsutil.GetHelloLength(buf[:n]) + 5
-		if headerLen > recvLen {
-			header := make([]byte, headerLen)
-			copy(header, buf[:recvLen])
-			for headerLen > recvLen {
-				if n, err = conn.Read(header[recvLen:]); err != nil || n == 0 {
-					return header[:recvLen], err
-				}
-				recvLen += n
-			}
-			return header, nil
-		}
+		return tlsutil.ReadClientHello(conn, buf[:n])
 	}
 
 	return buf[:n], err

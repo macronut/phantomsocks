@@ -81,16 +81,19 @@ func (p *h2StreamPipe) Read(dst []byte) (int, error) {
 	return p.buf.Read(dst)
 }
 
+type h2Frames struct {
+	bw *bufio.Writer
+	fr *http2.Framer
+
+	writeMu sync.Mutex
+}
+
 // h2ConnectIPStream drives a single RFC 8441 Extended CONNECT (connect-ip) stream
 // over an already-handshaked TLS HTTP/2 connection using http2.Framer + hpack.
 type h2ConnectIPStream struct {
 	rawConn net.Conn
 	tlsConn net.Conn
-	bw      *bufio.Writer
-	fr      *http2.Framer
-
-	writeMu sync.Mutex
-
+	h2Frames
 	sendMu           sync.Mutex
 	sendCond         *sync.Cond
 	connSendWin      int64
@@ -132,8 +135,7 @@ func openH2ConnectIPStream(
 	s := &h2ConnectIPStream{
 		rawConn:          rawConn,
 		tlsConn:          tlsConn,
-		bw:               bw,
-		fr:               fr,
+		h2Frames:         h2Frames{bw: bw, fr: fr},
 		connSendWin:      h2DefaultWindowSize,
 		streamSendWin:    h2DefaultWindowSize,
 		peerInitialWin:   h2DefaultWindowSize,
@@ -365,7 +367,7 @@ func metaHeadersToResponse(f *http2.MetaHeadersFrame) (*http.Response, error) {
 	}, nil
 }
 
-func (s *h2ConnectIPStream) writeSettingsAck() error {
+func (s *h2Frames) writeSettingsAck() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if err := s.fr.WriteSettingsAck(); err != nil {
@@ -374,7 +376,7 @@ func (s *h2ConnectIPStream) writeSettingsAck() error {
 	return s.bw.Flush()
 }
 
-func (s *h2ConnectIPStream) writePingAck(data [8]byte) error {
+func (s *h2Frames) writePingAck(data [8]byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if err := s.fr.WritePing(true, data); err != nil {

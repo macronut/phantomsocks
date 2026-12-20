@@ -1020,11 +1020,11 @@ func TestConnectIPHTTP2StaticModeWithMTLSAndCustomURI(t *testing.T) {
 		IPv4:           true,
 		Timeout:        2 * time.Second,
 		OpenStreamConn: ts.openStreamConn,
+		PrivateKey:     base64.StdEncoding.EncodeToString(clientDER),
+		PublicKey:      base64.StdEncoding.EncodeToString(wrongPubDER),
 		Settings: &tunnel.Settings{
-			URI:        "https://tunnel.example.net",
-			IP4Addr:    "172.16.0.2/32",
-			PrivateKey: base64.StdEncoding.EncodeToString(clientDER),
-			PublicKey:  base64.StdEncoding.EncodeToString(wrongPubDER),
+			URI:     "https://tunnel.example.net",
+			IP4Addr: "172.16.0.2/32",
 		},
 	})
 	if err != nil {
@@ -1046,12 +1046,12 @@ func TestConnectIPHTTP2StaticModeWithMTLSAndCustomURI(t *testing.T) {
 		IPv4:           true,
 		IPv6:           true,
 		OpenStreamConn: ts.openStreamConn,
+		PrivateKey:     base64.StdEncoding.EncodeToString(clientDER),
+		PublicKey:      srvPubPEM,
 		Settings: &tunnel.Settings{
-			URI:        "https://tunnel.example.net",
-			IP4Addr:    "172.16.0.2/32",
-			IP6Addr:    "2001:db8:1::2/128",
-			PrivateKey: base64.StdEncoding.EncodeToString(clientDER),
-			PublicKey:  srvPubPEM,
+			URI:     "https://tunnel.example.net",
+			IP4Addr: "172.16.0.2/32",
+			IP6Addr: "2001:db8:1::2/128",
 		},
 	})
 	if err != nil {

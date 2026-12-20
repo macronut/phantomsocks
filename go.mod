@@ -9,6 +9,7 @@ require (
 	github.com/quic-go/quic-go v0.66.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
+	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 	gvisor.dev/gvisor v0.0.0-20261213122542-94651f209229
 )
 
@@ -24,6 +25,7 @@ require (
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	golang.org/x/tools v0.54.0 // indirect
+	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 )
 
 tool golang.org/x/mobile/cmd/gobind

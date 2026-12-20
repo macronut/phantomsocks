@@ -35,6 +35,7 @@ func init() {
 		return conn, err
 	}
 	resolver.UDPDialer = DialUDP
+	config.OuterUDPDialer = DialUDPWithDeadline
 }
 
 func shouldUseInjection(backend packet.Backend, tcpHint uint32) bool {
@@ -154,10 +155,10 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, p
 	}
 
 	tcpHint := outbound.Hints.TCP
-	isConnectIP := outbound.UsesConnectIPTunnel()
+	dualStack := outbound.UsesDualStackTunnel()
 	isProxy := outbound.IsProxyProtocol()
-	useTFO := !isConnectIP && !isProxy && tcpHint&config.TCPHintTFO != 0 && len(header) > 0
-	useInjection := !isConnectIP && tcpHint&(config.TCPHintInject|config.TCPHintRandFlow) != 0
+	useTFO := !dualStack && !isProxy && tcpHint&config.TCPHintTFO != 0 && len(header) > 0
+	useInjection := !dualStack && tcpHint&(config.TCPHintInject|config.TCPHintRandFlow) != 0
 	dialCfg := outbound.DialConfig()
 	timeout := time.Millisecond * time.Duration(outbound.Timeout)
 
@@ -193,7 +194,7 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, p
 		}
 		if useTFO {
 			conn, tfoSent, sender, lastErr = ep.DialTCPFastOpen(ctx, ap, dialCfg, tfoPayload)
-		} else if !isConnectIP && (useInjection || tcpHint != 0) {
+		} else if !dualStack && (useInjection || tcpHint != 0) {
 			conn, sender, lastErr = ep.DialTCPWithSender(ctx, ap, dialCfg)
 		} else {
 			conn, lastErr = ep.DialTCP(ctx, ap)
@@ -209,8 +210,8 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, p
 		if lastErr != nil {
 			return nil, nil, lastErr
 		}
-		if isConnectIP {
-			return nil, nil, errors.New("connect-ip tunnel has no matching destination address")
+		if dualStack {
+			return nil, nil, errors.New("tunnel has no matching destination address")
 		}
 		return nil, nil, errors.New("tunnel requires an IPv6 destination")
 	}

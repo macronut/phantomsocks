@@ -25,32 +25,44 @@ var (
 	ErrNotReady = errors.New("tunnel is not ready (waiting for interface IPv4 address)")
 )
 
-// Settings holds tunnel-specific configuration nested under an outbound's "tunnel" object.
-// IP4Addr/IP6Addr configure static/requested tunnel addresses; URI, PrivateKey, and PublicKey
-// configure optional CONNECT-IP request URI override, mTLS client key, and pinned server public
-// key; TunnelID, Username, UpdateKey/Password, and Interval configure automatic Hurricane
-// Electric Tunnelbroker IPv4 endpoint updates (6in4 only).
-type Settings struct {
-	IP4Addr    string `json:"ip4addr,omitempty"`
-	IP6Addr    string `json:"ip6addr,omitempty"`
-	URI        string `json:"uri,omitempty"`
-	PrivateKey string `json:"private_key,omitempty"`
-	PublicKey  string `json:"public_key,omitempty"`
-	TunnelID   string `json:"tunnel_id,omitempty"`
-	Username   string `json:"username,omitempty"`
-	UpdateKey  string `json:"update_key,omitempty"`
-	Password   string `json:"password,omitempty"`
-	Interval   int    `json:"interval,omitempty"`
+// Peer authorizes a WireGuard client and its inner host addresses.
+type Peer struct {
+	IP4Addr      string `json:"ip4addr,omitempty"`
+	IP6Addr      string `json:"ip6addr,omitempty"`
+	PublicKey    string `json:"public_key"`
+	PresharedKey string `json:"preshared_key,omitempty"`
 }
 
-// Config describes a 6in4 or 6to4 outbound tunnel.
+// Settings holds tunnel-specific configuration nested under a config's "tunnel" object.
+// IP4Addr/IP6Addr configure static/requested tunnel addresses; URI configures optional
+// CONNECT-IP request URI override; Peers/PresharedKey/Keepalive configure WireGuard;
+// TunnelID, Username, UpdateKey/Password, and Interval configure automatic Hurricane
+// Electric Tunnelbroker IPv4 endpoint updates (6in4 only).
+type Settings struct {
+	Peers        []Peer `json:"peers,omitempty"`
+	PresharedKey string `json:"preshared_key,omitempty"`
+	Keepalive    int    `json:"keepalive,omitempty"`
+
+	IP4Addr   string `json:"ip4addr,omitempty"`
+	IP6Addr   string `json:"ip6addr,omitempty"`
+	URI       string `json:"uri,omitempty"`
+	TunnelID  string `json:"tunnel_id,omitempty"`
+	Username  string `json:"username,omitempty"`
+	UpdateKey string `json:"update_key,omitempty"`
+	Password  string `json:"password,omitempty"`
+	Interval  int    `json:"interval,omitempty"`
+}
+
+// Config describes an outbound tunnel (6in4, 6to4, or WireGuard).
 type Config struct {
-	Name     string
-	Protocol string
-	Device   string
-	Peer     string
-	MTU      int
-	Settings *Settings
+	Name       string
+	Protocol   string
+	Device     string
+	Peer       string
+	MTU        int
+	PublicKey  string
+	PrivateKey string
+	Settings   *Settings
 }
 
 // Endpoint is an active userspace IPv6 tunnel endpoint used by outbound dialers.

@@ -6,7 +6,12 @@ import (
 	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
+	"github.com/macronut/phantomsocks/internal/masque"
 )
+
+func (cfg StackConfig) OpenBridge(mtu int, send func([]byte, int)) (masque.Bridge, error) {
+	return NewPacketBridge(mtu, cfg, send)
+}
 
 // StackConfig customizes forwarding callbacks and resource limits for Stack.
 // Zero values select production defaults wired into internal/proxy.

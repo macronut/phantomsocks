@@ -16,6 +16,7 @@ import (
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/dns"
+	"github.com/macronut/phantomsocks/internal/masque"
 	"github.com/macronut/phantomsocks/internal/proxy/dnsproxy"
 	"github.com/macronut/phantomsocks/internal/proxy/httpproxy"
 	"github.com/macronut/phantomsocks/internal/proxy/portmap"
@@ -26,6 +27,7 @@ import (
 	"github.com/macronut/phantomsocks/internal/proxy/tproxy"
 	"github.com/macronut/phantomsocks/internal/proxy/tunproxy"
 	"github.com/macronut/phantomsocks/internal/sysproxy"
+	"github.com/macronut/phantomsocks/internal/wireguard"
 )
 
 var (
@@ -66,15 +68,20 @@ func parseLogLevel(levelStr string) (level slog.Level, discard bool, ok bool) {
 	}
 }
 
-func listenAndServe(addr, key string, serve func(net.Conn)) {
+func listenAndServe(addr, certFile, keyFile string, serve func(net.Conn)) {
 	var (
 		l   net.Listener
 		err error
 	)
 
-	keys := strings.Split(key, ",")
-	if len(keys) == 2 {
-		cert, err := tls.LoadX509KeyPair(keys[0], keys[1])
+	certFile = strings.TrimSpace(certFile)
+	keyFile = strings.TrimSpace(keyFile)
+	if certFile != "" || keyFile != "" {
+		if certFile == "" || keyFile == "" {
+			slog.Error("TLS requires both public_key and private_key", "addr", addr)
+			return
+		}
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
 			slog.Error("load TLS key pair failed", "err", err)
 			return
@@ -214,23 +221,28 @@ func startService() {
 					slog.Error("DNS server failed", "addr", listen, "err", err)
 				}
 			}()
-			go listenAndServe(listen, "", dnsproxy.ServeTCP)
+			go listenAndServe(listen, "", "", dnsproxy.ServeTCP)
 		case "doh":
-			certs := strings.Split(inbound.PrivateKey, ",")
+			certFile := strings.TrimSpace(inbound.PublicKey)
+			keyFile := strings.TrimSpace(inbound.PrivateKey)
+			if certFile == "" || keyFile == "" {
+				slog.Error("DoH inbound requires public_key and private_key", "name", inbound.Name, "addr", listen)
+				continue
+			}
 			go func() {
 				slog.Info("listening", "protocol", "doh", "addr", listen)
 				http.HandleFunc("/dns-query", dnsproxy.ServeDoH)
-				if err := http.ListenAndServeTLS(listen, certs[0], certs[1], nil); err != nil {
+				if err := http.ListenAndServeTLS(listen, certFile, keyFile, nil); err != nil {
 					slog.Error("DoH server failed", "addr", listen, "err", err)
 				}
 			}()
 		case "http":
 			slog.Info("listening", "protocol", "http", "addr", listen)
-			go listenAndServe(listen, inbound.PrivateKey, httpproxy.Serve)
+			go listenAndServe(listen, inbound.PublicKey, inbound.PrivateKey, httpproxy.Serve)
 			defaultProxy = "HTTP " + listen
 		case "socks5", "socks":
 			slog.Info("listening", "protocol", inbound.Protocol, "addr", listen)
-			go listenAndServe(listen, inbound.PrivateKey, socksproxy.Serve)
+			go listenAndServe(listen, inbound.PublicKey, inbound.PrivateKey, socksproxy.Serve)
 			go socksproxy.ServeUDP(listen)
 			defaultProxy = strings.ToUpper(inbound.Protocol) + " " + listen
 		case "redirect":
@@ -241,6 +253,22 @@ func startService() {
 			slog.Info("listening", "protocol", "tproxy", "addr", listen)
 			go tproxy.ServeTCP(listen)
 			go tproxy.ServeUDP(listen)
+		case "masque":
+			srv, err := masque.Listen(inbound.MasqueConfig(), tunproxy.StackConfig{}.OpenBridge, httpproxy.OpenConnectUDP)
+			if err != nil {
+				slog.Error("start MASQUE inbound failed", "name", inbound.Name, "err", err)
+				continue
+			}
+			defer srv.Close()
+			slog.Info("listening", "protocol", "masque", "addr", inbound.Listen)
+		case "wireguard":
+			srv, err := wireguard.Listen(inbound.Listen, inbound.MTU, inbound.PrivateKey, inbound.Tunnel, tunproxy.StackConfig{})
+			if err != nil {
+				slog.Error("start WireGuard inbound failed", "name", inbound.Name, "err", err)
+				continue
+			}
+			defer srv.Close()
+			slog.Info("listening", "protocol", "wireguard", "addr", inbound.Listen)
 		case "tun":
 			opts, err := tunproxy.ParseOptions(inbound.Listen, inbound.Address, inbound.MTU, inbound.MultiQueue, inbound.Script)
 			if err != nil {
@@ -265,7 +293,7 @@ func startService() {
 			}
 		case "reverse":
 			slog.Info("listening", "protocol", "reverse", "addr", listen)
-			go listenAndServe(listen, inbound.PrivateKey, sniproxy.Serve)
+			go listenAndServe(listen, inbound.PublicKey, inbound.PrivateKey, sniproxy.Serve)
 			go quicproxy.Serve(listen)
 		}
 	}
