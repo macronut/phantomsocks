@@ -63,6 +63,10 @@ type Config struct {
 	PublicKey  string
 	PrivateKey string
 	Settings   *Settings
+	Hints      packet.Hints
+	TTL        int
+	RestoreTTL int
+	SNI        string
 }
 
 // Endpoint is an active userspace IPv6 tunnel endpoint used by outbound dialers.

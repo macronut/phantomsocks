@@ -25,8 +25,11 @@ func TestCurrentBackend(t *testing.T) {
 	if hints["h3"].HTTP != HTTPHintHTTP3 || hints["h3"].UDP != UDPHintQUIC || hints["h3"].QUIC != 0 {
 		t.Fatalf("unexpected h3 hint: got %+v", hints["h3"])
 	}
-	if hints["ttl"].IP != 0 || hints["ttl"].TCP != TCPHintTTL || hints["ttl"].QUIC != 0 || hints["ttl"].UDP != 0 {
-		t.Fatalf("expected ttl to set only TCPHintTTL, got %+v", hints["ttl"])
+	if hints["ttl"].IP != 0 || hints["ttl"].TCP != TCPHintTTL || hints["ttl"].QUIC != 0 || hints["ttl"].UDP != UDPHintTTL {
+		t.Fatalf("expected ttl to set TCPHintTTL and UDPHintTTL, got %+v", hints["ttl"])
+	}
+	if hints["tcp-ttl"].IP != 0 || hints["tcp-ttl"].TCP != TCPHintTTL || hints["tcp-ttl"].QUIC != 0 || hints["tcp-ttl"].UDP != 0 {
+		t.Fatalf("expected tcp-ttl to set only TCPHintTTL, got %+v", hints["tcp-ttl"])
 	}
 	if b.SupportsInjection() && (hints["df"].TCP != TCPHintDF || hints["df"].IP != 0) {
 		t.Fatalf("expected df to set only TCPHintDF, got %+v", hints["df"])
@@ -131,7 +134,7 @@ func TestHintsMergeAndZero(t *testing.T) {
 	}
 	wantTLS := TLSHintFrag | TLSHintSubFrag | TLSHintDiffVer
 	wantQUIC := QUICHintFrag | QUICHintTTL | QUICHintRand | QUICHintReverse | QUICHintBogus | QUICHintACK
-	if h.IP != 0 || h.TCP != TCPHintTTL || h.TLS != wantTLS || h.UDP != UDPHintQUIC || h.QUIC != wantQUIC || h.HTTP != 0 {
+	if h.IP != 0 || h.TCP != TCPHintTTL || h.TLS != wantTLS || h.UDP != (UDPHintQUIC|UDPHintTTL) || h.QUIC != wantQUIC || h.HTTP != 0 {
 		t.Fatalf("unexpected merged Hints: %+v", h)
 	}
 }

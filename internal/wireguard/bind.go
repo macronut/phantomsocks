@@ -3,20 +3,34 @@
 package wireguard
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
 	"sync/atomic"
 
+	"github.com/macronut/phantomsocks/internal/packet"
 	"golang.zx2c4.com/wireguard/conn"
 )
 
+const (
+	wgMessageInitiationType = 1
+	wgMessageInitiationSize = 148
+)
+
+func isWGInitiation(p []byte) bool {
+	return len(p) == wgMessageInitiationSize && binary.LittleEndian.Uint32(p[:4]) == wgMessageInitiationType
+}
+
 // addressBind honors a specific listen IP. The standard WireGuard bind always
 // opens wildcard sockets, so it is only used for ":port" listeners.
+// When initOpts.Enabled() is true, decoy UDP packets are sent before each
+// WireGuard Handshake Initiation.
 type addressBind struct {
 	bindDefaults
-	ip     netip.Addr
-	socket atomic.Pointer[net.UDPConn]
+	ip       netip.Addr
+	initOpts packet.UDPOptions
+	socket   atomic.Pointer[net.UDPConn]
 }
 
 func (b *addressBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -76,6 +90,9 @@ func (b *addressBind) Send(buf [][]byte, peer conn.Endpoint) error {
 		return conn.ErrWrongEndpointType
 	}
 	for _, p := range buf {
+		if b.initOpts.Enabled() && isWGInitiation(p) {
+			_ = packet.SendUDPInitPacketsTo(c, net.UDPAddrFromAddrPort(dst.AddrPort), b.initOpts)
+		}
 		if _, err := c.WriteToUDPAddrPort(p, dst.AddrPort); err != nil {
 			return err
 		}

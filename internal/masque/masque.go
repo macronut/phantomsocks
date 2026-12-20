@@ -47,6 +47,7 @@ var DefaultStreamConnOpener StreamConnOpener
 type ConnectIPConfig struct {
 	Name           string
 	Address        string
+	SNI            string
 	Device         string
 	MTU            int
 	Authorization  string

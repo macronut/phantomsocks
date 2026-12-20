@@ -77,6 +77,7 @@ type OutboundConfig struct {
 	MTU    int    `json:"mtu,omitempty"`
 	TTL    int    `json:"ttl,omitempty"`
 	MaxTTL int    `json:"maxttl,omitempty"`
+	SNI    string `json:"sni,omitempty"`
 
 	Protocol   string        `json:"protocol,omitempty"`
 	Address    string        `json:"address,omitempty"`
@@ -145,12 +146,20 @@ const (
 
 // UDP transport hint bitmasks.
 const (
-	UDPHintNone = packet.UDPHintNone
-	UDPHintUDP  = packet.UDPHintUDP
-	UDPHintQUIC = packet.UDPHintQUIC
-	UDPHintZero = packet.UDPHintZero
+	UDPHintNone          = packet.UDPHintNone
+	UDPHintUDP           = packet.UDPHintUDP
+	UDPHintQUIC          = packet.UDPHintQUIC
+	UDPHintInitZero      = packet.UDPHintInitZero
+	UDPHintInitQUIC      = packet.UDPHintInitQUIC
+	UDPHintInitDNS       = packet.UDPHintInitDNS
+	UDPHintInitSTUN      = packet.UDPHintInitSTUN
+	UDPHintInitJunk      = packet.UDPHintInitJunk
+	UDPHintTTL           = packet.UDPHintTTL
+	UDPHintPadding       = packet.UDPHintPadding
+	UDPHintRandKeepalive = packet.UDPHintRandKeepalive
 
 	UDPHintAllow = packet.UDPHintAllow
+	UDPHintInit  = packet.UDPHintInit
 )
 
 // QUIC transport and Initial-packet rewriting hint bitmasks.
@@ -829,6 +838,10 @@ func initWireGuardOutbound(cfg OutboundConfig, outbound *Outbound) {
 		PublicKey:  cfg.PublicKey,
 		PrivateKey: cfg.PrivateKey,
 		Settings:   cfg.Tunnel,
+		Hints:      outbound.Hints,
+		TTL:        int(outbound.TTL),
+		RestoreTTL: int(outbound.MaxTTL),
+		SNI:        cfg.SNI,
 	}, dial)
 	if err != nil {
 		slog.Error("init wireguard outbound failed", "outbound", cfg.Name, "err", err)
@@ -877,6 +890,7 @@ func initConnectIPOutbound(cfg OutboundConfig, outbound *Outbound, backend packe
 	ep, err := masque.NewConnectIP(masque.ConnectIPConfig{
 		Name:          cfg.Name,
 		Address:       cfg.Address,
+		SNI:           cfg.SNI,
 		Device:        outbound.Device,
 		MTU:           cfg.MTU,
 		Authorization: outbound.Authorization,

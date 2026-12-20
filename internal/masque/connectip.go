@@ -310,6 +310,7 @@ func NewConnectIP(cfg ConnectIPConfig) (tunnel.Endpoint, error) {
 		device:         cfg.Device,
 		targetURL:      targetURL,
 		host:           host,
+		sni:            cfg.SNI,
 		port:           port,
 		mtu:            mtu,
 		authorization:  cfg.Authorization,
@@ -339,6 +340,7 @@ type ConnectIPEndpoint struct {
 	device         string
 	targetURL      *url.URL
 	host           string
+	sni            string
 	port           int
 	mtu            int
 	authorization  string
@@ -570,12 +572,19 @@ func (m *ConnectIPEndpoint) establishSession(ctx context.Context) (*connectIPSes
 	return m.establishHTTP3Session(ctx)
 }
 
+func (m *ConnectIPEndpoint) serverName() string {
+	if m.sni != "" {
+		return m.sni
+	}
+	return m.host
+}
+
 func (m *ConnectIPEndpoint) establishHTTP2Session(ctx context.Context) (*connectIPSession, error) {
 	minTLS := uint16(tls.VersionTLS12)
 	if m.outerTCP.TLSHint&packet.TLSHintTLS13 != 0 {
 		minTLS = tls.VersionTLS13
 	}
-	tlsCfg, err := buildTLSConfig(m.host, http2.NextProtoTLS, minTLS, m.insecure, m.clientKey, m.pinnedPubKey)
+	tlsCfg, err := buildTLSConfig(m.serverName(), http2.NextProtoTLS, minTLS, m.insecure, m.clientKey, m.pinnedPubKey)
 	if err != nil {
 		return nil, err
 	}

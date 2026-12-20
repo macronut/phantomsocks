@@ -84,7 +84,7 @@ func openOuterPacketConn(
 }
 
 func (m *ConnectIPEndpoint) establishHTTP3Session(ctx context.Context) (*connectIPSession, error) {
-	tlsCfg, err := buildTLSConfig(m.host, http3.NextProtoH3, tls.VersionTLS13, m.insecure, m.clientKey, m.pinnedPubKey)
+	tlsCfg, err := buildTLSConfig(m.serverName(), http3.NextProtoH3, tls.VersionTLS13, m.insecure, m.clientKey, m.pinnedPubKey)
 	if err != nil {
 		return nil, err
 	}

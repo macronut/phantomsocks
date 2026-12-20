@@ -10,12 +10,13 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/macronut/phantomsocks/internal/packet"
 	"golang.zx2c4.com/wireguard/conn"
 )
 
 // A single WireGuard peer maps to one connected datagram session. Preserve
 // domain names for SOCKS5 and CONNECT-UDP instead of resolving them locally.
-func newOuterBind(address string, dial DialUDP) (*outerBind, netip.AddrPort, error) {
+func newOuterBind(address string, dial DialUDP, initOpts packet.UDPOptions) (*outerBind, netip.AddrPort, error) {
 	host, p, err := net.SplitHostPort(address)
 	if err != nil || host == "" || dial == nil {
 		return nil, netip.AddrPort{}, errors.New("invalid WireGuard outer endpoint")
@@ -32,15 +33,20 @@ func newOuterBind(address string, dial DialUDP) (*outerBind, netip.AddrPort, err
 		return nil, netip.AddrPort{}, errors.New("invalid WireGuard peer address")
 	}
 	peer := netip.AddrPortFrom(ip, uint16(port))
-	return &outerBind{peer: peer, dial: func() (net.Conn, error) { return dial(host, int(port)) }}, peer, nil
+	return &outerBind{
+		peer:     peer,
+		dial:     func() (net.Conn, error) { return dial(host, int(port)) },
+		initOpts: initOpts,
+	}, peer, nil
 }
 
 type outerBind struct {
 	bindDefaults
-	peer    netip.AddrPort
-	dial    func() (net.Conn, error)
-	mu      sync.Mutex
-	session *outerSession
+	peer     netip.AddrPort
+	dial     func() (net.Conn, error)
+	initOpts packet.UDPOptions
+	mu       sync.Mutex
+	session  *outerSession
 }
 
 type outerSession struct {
@@ -160,6 +166,15 @@ func (b *outerBind) Send(buf [][]byte, peer conn.Endpoint) error {
 		}
 	}
 	for _, p := range buf {
+		if b.initOpts.Enabled() && isWGInitiation(p) {
+			_ = packet.SendUDPInitPackets(func(d []byte) error {
+				n, err := c.Write(d)
+				if err == nil && n != len(d) {
+					return io.ErrShortWrite
+				}
+				return err
+			}, b.initOpts)
+		}
 		n, err := c.Write(p)
 		if err == nil && n != len(p) {
 			err = io.ErrShortWrite

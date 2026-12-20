@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/macronut/phantomsocks/internal/packet"
 	"golang.zx2c4.com/wireguard/conn"
 )
 
@@ -31,7 +32,7 @@ func TestOuterSessionRecovery(t *testing.T) {
 			}
 		}()
 		return a, nil
-	})
+	}, packet.UDPOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

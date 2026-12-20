@@ -12,7 +12,7 @@ var userHintMap = selectHints(
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"tfo", "oob", "ttl",
+	"tfo", "oob", "ttl", "tcp-ttl",
 	"udp", "quic", "no-tcp", "delay",
 	"tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",

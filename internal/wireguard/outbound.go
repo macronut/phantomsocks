@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/packet"
 	"github.com/macronut/phantomsocks/internal/tunnel"
@@ -24,16 +26,19 @@ var hints = func() map[string]packet.Hints {
 	for _, name := range []string{"tcp-frag", "tls-frag", "tls-subfrag"} {
 		m[name] = packet.TunnelHints()[name]
 	}
+	maps.Copy(m, packet.UDPHints())
 	return m
 }()
 
-// Hints includes stream-level splitting supported by the shared tunnel writer.
+// Hints includes stream-level splitting and protocol-agnostic UDP hints.
 func Hints() map[string]packet.Hints { return hints }
 
 type endpoint struct {
-	dev   *device.Device
-	link  *link
-	local netip.Addr
+	dev       *device.Device
+	link      *link
+	local     netip.Addr
+	stop      chan struct{}
+	closeOnce sync.Once
 }
 
 func NewOutbound(cfg tunnel.Config) (tunnel.Endpoint, error) {
@@ -52,7 +57,8 @@ func NewOutboundVia(cfg tunnel.Config, dial DialUDP) (tunnel.Endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err = u.addPeer(cfg.PublicKey, t.PresharedKey); err != nil {
+	peerID, err := u.addPeer(cfg.PublicKey, t.PresharedKey)
+	if err != nil {
 		return nil, err
 	}
 	if t.Keepalive < 0 || t.Keepalive > 65535 {
@@ -69,10 +75,22 @@ func NewOutboundVia(cfg tunnel.Config, dial DialUDP) (tunnel.Endpoint, error) {
 	for _, ip := range ips {
 		fmt.Fprintf(u, "allowed_ip=%s\n", netip.PrefixFrom(ip, 0).Masked())
 	}
+	sni := cfg.SNI
+	if sni == "" {
+		if host, _, err := net.SplitHostPort(cfg.Peer); err == nil {
+			sni = host
+		}
+	}
+	initOpts := packet.UDPOptions{
+		Hints:      cfg.Hints.UDP,
+		FakeTTL:    cfg.TTL,
+		RestoreTTL: cfg.RestoreTTL,
+		SNI:        sni,
+	}
 	var bind conn.Bind
 	var addr netip.AddrPort
 	if dial != nil {
-		bind, addr, err = newOuterBind(cfg.Peer, dial)
+		bind, addr, err = newOuterBind(cfg.Peer, dial, initOpts)
 		if err != nil {
 			return nil, err
 		}
@@ -82,22 +100,64 @@ func NewOutboundVia(cfg tunnel.Config, dial DialUDP) (tunnel.Endpoint, error) {
 			return nil, errors.New("invalid WireGuard peer address")
 		}
 		addr = netip.AddrPortFrom(peer.AddrPort().Addr().Unmap(), uint16(peer.Port))
-		bind = conn.NewDefaultBind()
+		if initOpts.Enabled() {
+			localIP := netip.IPv4Unspecified()
+			if addr.Addr().Is6() {
+				localIP = netip.IPv6Unspecified()
+			}
+			bind = &addressBind{ip: localIP, initOpts: initOpts}
+		} else {
+			bind = conn.NewDefaultBind()
+		}
 	}
-	fmt.Fprintf(u, "endpoint=%s\npersistent_keepalive_interval=%d\n", addr, t.Keepalive)
+	keepalive := t.Keepalive
+	kaRand := keepalive > 0 && cfg.Hints.UDP&packet.UDPHintRandKeepalive != 0
+	if kaRand {
+		keepalive = packet.JitteredKeepaliveSeconds(t.Keepalive)
+	}
+	fmt.Fprintf(u, "endpoint=%s\npersistent_keepalive_interval=%d\n", addr, keepalive)
 	l, err := newOutboundLink(ips, mtu)
 	if err != nil {
 		return nil, err
 	}
+	l.pad = cfg.Hints.UDP&packet.UDPHintPadding != 0
 	d, err := u.start(l, bind)
 	if err != nil {
 		return nil, err
 	}
-	return &endpoint{d, l, ips[0]}, nil
+	stop := make(chan struct{})
+	if kaRand {
+		go jitterKeepaliveLoop(d, peerID, t.Keepalive, keepalive, stop)
+	}
+	return &endpoint{dev: d, link: l, local: ips[0], stop: stop}, nil
+}
+
+func jitterKeepaliveLoop(d *device.Device, peerID string, baseSec, initialSec int, stop <-chan struct{}) {
+	wait := time.Duration(initialSec) * time.Second
+	for {
+		timer := time.NewTimer(wait)
+		select {
+		case <-stop:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		next := packet.JitteredKeepaliveSeconds(baseSec)
+		_ = d.IpcSet(fmt.Sprintf("public_key=%s\npersistent_keepalive_interval=%d\n", peerID, next))
+		wait = time.Duration(next) * time.Second
+	}
 }
 
 func (e *endpoint) LocalAddr() netip.Addr { return e.local }
-func (e *endpoint) Close() error          { e.dev.Close(); return nil }
+func (e *endpoint) Close() error {
+	e.closeOnce.Do(func() {
+		if e.stop != nil {
+			close(e.stop)
+		}
+		e.dev.Close()
+	})
+	return nil
+}
 func (e *endpoint) DialTCP(ctx context.Context, a netip.AddrPort) (net.Conn, error) {
 	c, err := gonet.DialContextTCP(ctx, e.link.s, tcpip.FullAddress{NIC: 1, Addr: a.Addr(), Port: a.Port()}, family(a.Addr()))
 	if err != nil {

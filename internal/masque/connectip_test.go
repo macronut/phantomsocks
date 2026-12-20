@@ -1136,3 +1136,32 @@ func TestConnectIPHTTP2RejectsNoExtendedConnect(t *testing.T) {
 		t.Fatal("expected HTTP/2 CONNECT-IP to fail when server does not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL")
 	}
 }
+
+func TestConnectIPServerNameOverride(t *testing.T) {
+	epDefault, err := NewConnectIP(ConnectIPConfig{
+		Name:    "default",
+		Address: "https://masque.example.com:8443/.well-known/masque/ip/*/*/",
+		HTTP2:   true,
+	})
+	if err != nil {
+		t.Fatalf("NewConnectIP default: %v", err)
+	}
+	defer epDefault.Close()
+	if got := epDefault.(*ConnectIPEndpoint).serverName(); got != "masque.example.com" {
+		t.Fatalf("expected fallback serverName masque.example.com, got %q", got)
+	}
+
+	epOverride, err := NewConnectIP(ConnectIPConfig{
+		Name:    "override",
+		Address: "https://198.51.100.10:8443/.well-known/masque/ip/*/*/",
+		SNI:     "front.example.com",
+		HTTP2:   true,
+	})
+	if err != nil {
+		t.Fatalf("NewConnectIP override: %v", err)
+	}
+	defer epOverride.Close()
+	if got := epOverride.(*ConnectIPEndpoint).serverName(); got != "front.example.com" {
+		t.Fatalf("expected overridden serverName front.example.com, got %q", got)
+	}
+}

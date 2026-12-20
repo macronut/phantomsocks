@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/macronut/phantomsocks/internal/packet"
 	"golang.zx2c4.com/wireguard/tun"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -29,6 +30,7 @@ type link struct {
 	ep        *channel.Endpoint
 	events    chan tun.Event
 	mtu       int
+	pad       bool
 	closeOnce sync.Once
 }
 
@@ -88,7 +90,15 @@ func (l *link) Read(buf [][]byte, sizes []int, offset int) (int, error) {
 	defer pkt.DecRef()
 	v := pkt.ToView()
 	defer v.Release()
-	sizes[0] = copy(buf[0][offset:], v.AsSlice())
+	n := copy(buf[0][offset:], v.AsSlice())
+	if l.pad {
+		room := min(len(buf[0])-offset-n, l.mtu-n)
+		if padLen := packet.RandomPaddingLen(room); padLen > 0 {
+			clear(buf[0][offset+n : offset+n+padLen])
+			n += padLen
+		}
+	}
+	sizes[0] = n
 	return 1, nil
 }
 func (l *link) Write(buf [][]byte, offset int) (int, error) {

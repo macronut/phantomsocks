@@ -41,12 +41,20 @@ const (
 
 // UDP transport hint bitmasks.
 const (
-	UDPHintNone uint32 = 0
-	UDPHintUDP  uint32 = 1 << 0
-	UDPHintQUIC uint32 = 1 << 1
-	UDPHintZero uint32 = 1 << 2
+	UDPHintNone          uint32 = 0
+	UDPHintUDP           uint32 = 1 << 0
+	UDPHintQUIC          uint32 = 1 << 1
+	UDPHintInitZero      uint32 = 1 << 2
+	UDPHintInitQUIC      uint32 = 1 << 3
+	UDPHintInitDNS       uint32 = 1 << 4
+	UDPHintInitSTUN      uint32 = 1 << 5
+	UDPHintInitJunk      uint32 = 1 << 6
+	UDPHintTTL           uint32 = 1 << 7
+	UDPHintPadding       uint32 = 1 << 8
+	UDPHintRandKeepalive uint32 = 1 << 9
 
 	UDPHintAllow = UDPHintUDP | UDPHintQUIC
+	UDPHintInit  = UDPHintInitZero | UDPHintInitQUIC | UDPHintInitDNS | UDPHintInitSTUN | UDPHintInitJunk
 )
 
 // QUIC transport and Initial-packet rewriting hint bitmasks.
@@ -135,8 +143,9 @@ var allHints = map[string]Hints{
 	"tls-diffver": {TLS: TLSHintFrag | TLSHintDiffVer},
 	"insecure":    {TLS: TLSHintInsecure},
 
-	"ttl": {TCP: TCPHintTTL},
-	"df":  {TCP: TCPHintDF},
+	"ttl":     {TCP: TCPHintTTL, UDP: UDPHintTTL},
+	"tcp-ttl": {TCP: TCPHintTTL},
+	"df":      {TCP: TCPHintDF},
 
 	"w-md5":      {TCP: TCPHintWMD5},
 	"n-ack":      {TCP: TCPHintNACK},
@@ -159,7 +168,15 @@ var allHints = map[string]Hints{
 
 	"udp":  {UDP: UDPHintUDP},
 	"quic": {UDP: UDPHintQUIC},
-	"zero": {UDP: UDPHintZero},
+
+	"udp-init-zero":      {UDP: UDPHintInitZero},
+	"udp-init-quic":      {UDP: UDPHintInitQUIC},
+	"udp-init-dns":       {UDP: UDPHintInitDNS},
+	"udp-init-stun":      {UDP: UDPHintInitSTUN},
+	"udp-init-junk":      {UDP: UDPHintInitJunk},
+	"udp-ttl":            {UDP: UDPHintTTL},
+	"udp-padding":        {UDP: UDPHintPadding},
+	"udp-rand-keepalive": {UDP: UDPHintRandKeepalive},
 
 	"quic-frag":    {UDP: UDPHintQUIC, QUIC: QUICHintFrag},
 	"quic-ttl":     {UDP: UDPHintQUIC, QUIC: QUICHintFrag | QUICHintTTL},
@@ -179,14 +196,25 @@ func selectHints(names ...string) map[string]Hints {
 	return m
 }
 
+var udpHintMap = selectHints(
+	"udp-init-zero", "udp-init-quic", "udp-init-dns", "udp-init-stun", "udp-init-junk",
+	"udp-ttl", "udp-padding", "udp-rand-keepalive",
+)
+
+// UDPHints returns the protocol-agnostic UDP init, TTL, padding, and
+// keepalive-jitter hint map reusable by over-UDP protocols.
+func UDPHints() map[string]Hints {
+	return udpHintMap
+}
+
 var tunnelHintMap = selectHints(
 	"none",
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
+	"ttl", "tcp-ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
 	"tfo", "udp", "quic", "no-tcp", "delay",
-	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "zero",
+	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "udp-init-zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 
@@ -200,9 +228,9 @@ var connectIPHintMap = selectHints(
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
+	"ttl", "tcp-ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
 	"tfo", "udp", "quic", "no-tcp", "delay",
-	"reverse", "ofo", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "zero",
+	"reverse", "ofo", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "udp-init-zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 
@@ -217,7 +245,7 @@ var proxyDeviceHintMap = selectHints(
 	"ipv4", "ipv6", "fakeip",
 	"tls1.3", "insecure",
 	"no-tcp", "keep-alive",
-	"udp", "quic", "zero",
+	"udp", "quic", "udp-init-zero",
 )
 
 // ProxyDeviceHints returns the hint map allowed for outbounds layered on top of

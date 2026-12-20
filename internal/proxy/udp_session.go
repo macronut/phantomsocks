@@ -28,9 +28,9 @@ func NewUDPSession(conn net.Conn, outbound *config.Outbound) UDPSession {
 	}
 }
 
-// WriteZeroPadding writes a random-length zero-filled datagram when UDPHintZero is enabled.
+// WriteZeroPadding writes a random-length zero-filled datagram when UDPHintInitZero is enabled.
 func (s *UDPSession) WriteZeroPadding() error {
-	if s.Outbound == nil || s.Outbound.Hints.UDP&config.UDPHintZero == 0 {
+	if s.Outbound == nil || s.Outbound.Hints.UDP&config.UDPHintInitZero == 0 {
 		return nil
 	}
 	zeroData := make([]byte, 8+rand.IntN(1024))
