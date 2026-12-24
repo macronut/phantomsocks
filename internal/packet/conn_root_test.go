@@ -76,4 +76,29 @@ func TestBuildModifiedTCPAndHints(t *testing.T) {
 	if info.IP.(*layers.IPv4).TTL != 3 {
 		t.Fatalf("expected IPv4 TTL=3, got %d", info.IP.(*layers.IPv4).TTL)
 	}
+
+	// Verify malformed TCP option pads to 40 bytes (60-byte header, doff=15), preserves Timestamp first,
+	// emits exact wire bytes, and keeps valid TCP checksum.
+	tcpBad := buildModifiedTCP(info, TCPHintBadOpt, false)
+	p, serOpts := applyTCPHints(tcpBad, []byte("hello"), TCPHintBadOpt)
+	pkt := serializePacketLayers(nil, info.IP, tcpBad, p, TCPHintBadOpt, 64, serOpts)
+	ipHdrLen := int(pkt[0]&0x0F) * 4
+	tcpBytes := pkt[ipHdrLen:]
+	tcpHdrLen := int(tcpBytes[12]>>4) * 4
+	if tcpHdrLen != 60 {
+		t.Fatalf("expected TCP header length 60 (20 + 40 options), got %d", tcpHdrLen)
+	}
+	gotOpts := tcpBytes[20:tcpHdrLen]
+	wantOpts := make([]byte, 40)
+	copy(wantOpts, []byte{1, 1, 8, 10, 1, 2, 3, 4, 5, 6, 7, 8})
+	for i := 12; i < 36; i++ {
+		wantOpts[i] = 1
+	}
+	copy(wantOpts[36:], []byte{253, 255, 0, 0})
+	if !bytes.Equal(gotOpts, wantOpts) {
+		t.Fatalf("expected TCP options %x, got %x", wantOpts, gotOpts)
+	}
+	if gotSum := computeTCPChecksum(info.IP, tcpBytes); gotSum != 0 {
+		t.Fatalf("expected valid TCP checksum (residual 0), got %#04x", gotSum)
+	}
 }

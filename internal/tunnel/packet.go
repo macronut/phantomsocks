@@ -202,6 +202,19 @@ func (s *tunnelPacketSender) buildTCPOptions(tcpHint uint32) []byte {
 			return encodeTimestampOption(s.tsVal-staleTimestampDelta, s.tsEcr)
 		}
 		return encodeTimestampOption(0, 0)
+	case tcpHint&packet.TCPHintBadOpt != 0:
+		// Pad TCP options to the 40-byte maximum (60-byte header, doff=15), keeping valid Timestamp first.
+		opt := make([]byte, 40)
+		off := 0
+		if s.hasTS {
+			copy(opt, encodeTimestampOption(s.tsVal, s.tsEcr))
+			off = 12
+		}
+		for i := off; i < 36; i++ {
+			opt[i] = tcpOptNOP
+		}
+		opt[36], opt[37] = 253, 255
+		return opt
 	case s.hasTS:
 		// Preserve negotiated TCP timestamps so valid/reverse/TTL-limited segments pass PAWS.
 		return encodeTimestampOption(s.tsVal, s.tsEcr)

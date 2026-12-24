@@ -135,7 +135,9 @@ func sendRawIPTCP(
 	if err := gopacket.SerializeLayers(buffer, options, tcpLayer, gopacket.Payload(payload)); err != nil {
 		return err
 	}
-	return sendRawTCPBytes(ipLayer, buffer.Bytes(), hint&TCPHintTTL != 0, ttl, count)
+	rawTCP := buffer.Bytes()
+	patchBadOptTCP(ipLayer, rawTCP, hint, options.ComputeChecksums)
+	return sendRawTCPBytes(ipLayer, rawTCP, hint&TCPHintTTL != 0, ttl, count)
 }
 
 // sendRawIPUDP sends a serialized UDP datagram over a raw IP socket with optional TTL override.

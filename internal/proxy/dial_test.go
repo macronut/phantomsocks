@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/packet"
@@ -241,5 +242,105 @@ func TestWriteUserspacePayloadFragValidTOS(t *testing.T) {
 	}
 	if !bytes.Equal(reassembled.Bytes(), hello) {
 		t.Fatal("reassembled fragmented payload mismatch")
+	}
+}
+
+func TestBuildFakePayloadTLSBadFake(t *testing.T) {
+	hello := captureTestClientHello(t, "www.example.com")
+	offset, length, _ := tlsutil.GetSNI(hello)
+
+	fake, _ := buildFakePayload(hello, offset, length, 0, config.TLSHintBadFake)
+	if len(fake) != len(hello) {
+		t.Fatalf("fake len = %d, want %d", len(fake), len(hello))
+	}
+	// Handshake length bytes must remain intact when cipher_suites is replaced.
+	if !bytes.Equal(fake[6:9], hello[6:9]) {
+		t.Fatalf("handshake length modified unexpectedly: got %x, want %x", fake[6:9], hello[6:9])
+	}
+	sidLen := int(fake[43])
+	csOff := 44 + sidLen
+	csLen := int(fake[csOff])<<8 | int(fake[csOff+1])
+	if csLen < 2 || csLen%2 != 0 {
+		t.Fatalf("unexpected cipher_suites len %d", csLen)
+	}
+	for i := csOff + 2; i < csOff+2+csLen; i += 2 {
+		if fake[i] != 0x0a || fake[i+1] != 0x0a {
+			t.Fatalf("cipher suite at %d = %02x%02x, want 0a0a", i, fake[i], fake[i+1])
+		}
+	}
+
+	// Fallback on truncated ClientHello: corrupts handshake length bytes [6:9].
+	trunc := append([]byte{0x16, 0x03, 0x01, 0x00, 0x18, 0x01, 0x00, 0x00, 0x14, 0x03, 0x03}, []byte("a.example.com")...)
+	fakeTrunc, _ := buildFakePayload(trunc, 11, len("a.example.com"), 0, config.TLSHintBadFake)
+	if !bytes.Equal(fakeTrunc[6:9], []byte{0x00, 0x00, 0x01}) {
+		t.Fatalf("truncated fallback handshake len = %x, want 000001", fakeTrunc[6:9])
+	}
+}
+
+func TestTLSBadFakeRetryAndPrefixConn(t *testing.T) {
+	if !isTLSFatalHandshakeAlert([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 40}) {
+		t.Fatal("expected handshake_failure (40) alert to match")
+	}
+	if !isTLSFatalHandshakeAlert([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 50}) {
+		t.Fatal("expected decode_error (50) alert to match")
+	}
+	if isTLSFatalHandshakeAlert([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 40}) {
+		t.Fatal("expected warning-level alert not to match")
+	}
+	if isTLSFatalHandshakeAlert([]byte{0x16, 0x03, 0x03, 0x00, 0x02, 0x02, 40}) {
+		t.Fatal("expected ServerHello record not to match")
+	}
+
+	hello := captureTestClientHello(t, "www.example.com")
+	outbound := &config.Outbound{
+		Timeout: 1000,
+		Hints:   packet.Hints{TLS: config.TLSHintBadFake},
+	}
+
+	attempts := 0
+	conn, _, err := dialWithBadFakeRetry(outbound, "www.example.com", hello, func() (net.Conn, packet.PacketSender, error) {
+		attempts++
+		c, s := net.Pipe()
+		go func(n int) {
+			defer s.Close()
+			if n <= 2 {
+				_, _ = s.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 40})
+				return
+			}
+			_, _ = s.Write([]byte{0x16, 0x03, 0x03, 0x00, 0x04, 'O', 'K', '!', '!'})
+		}(attempts)
+		return c, nil, nil
+	})
+	if err != nil {
+		t.Fatalf("dialWithBadFakeRetry: %v", err)
+	}
+	defer conn.Close()
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+
+	got := make([]byte, 9)
+	if _, err := conn.Read(got[:5]); err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	if _, err := conn.Read(got[5:]); err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	if !bytes.Equal(got, []byte{0x16, 0x03, 0x03, 0x00, 0x04, 'O', 'K', '!', '!'}) {
+		t.Fatalf("replayed bytes = %x, want ServerHello payload", got)
+	}
+}
+
+func TestSendMagicPacketRaceSkipsSleep(t *testing.T) {
+	backend := &recordingBackend{}
+	connInfo := &packet.ConnectionInfo{}
+	sender := packet.NewBackendSender(backend, connInfo)
+
+	start := time.Now()
+	if err := sendMagicPacket(sender, []byte("hello"), config.TCPHintBadOpt|config.TCPHintRace, 64, 1, 1460); err != nil {
+		t.Fatalf("sendMagicPacket(race): %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 10*time.Millisecond {
+		t.Fatalf("sendMagicPacket with TCPHintRace took %v, expected <10ms", elapsed)
 	}
 }

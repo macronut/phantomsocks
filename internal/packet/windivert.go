@@ -30,9 +30,9 @@ var winDivertHintMap = selectHints(
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"ttl", "tcp-ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
-	"tfo", "udp", "quic", "no-tcp", "delay",
-	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "udp-init-zero",
+	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
+	"tfo", "udp", "quic", "no-tcp", "delay", "race",
+	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "tls-bad-fake", "keep-alive", "synx2", "udp-init-zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 

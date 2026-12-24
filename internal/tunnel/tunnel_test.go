@@ -670,6 +670,12 @@ func TestTunnelTCPAndUDPInjection(t *testing.T) {
 			t.Fatalf("unexpected MD5 options: %x", opts)
 		}
 	})
+	checkBuilt("tcp-badopt", packet.TCPHintBadOpt, 0, func(_ header.IPv6, seg header.TCP) {
+		opts := seg.Options()
+		if len(opts) != 40 || !bytes.Equal(opts[36:], []byte{253, 255, 0, 0}) {
+			t.Fatalf("unexpected badopt options: %x", opts)
+		}
+	})
 	checkBuilt("w-time", packet.TCPHintWTIME, 0, func(_ header.IPv6, seg header.TCP) {
 		opts := seg.ParsedOptions()
 		if !opts.TS {

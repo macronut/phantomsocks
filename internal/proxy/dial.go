@@ -9,6 +9,7 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
@@ -149,6 +150,12 @@ func dialViaProxyDevice(outbound *config.Outbound, host string, port int, header
 }
 
 func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, port int, header []byte, offset, length int) (net.Conn, packet.PacketSender, error) {
+	return dialWithBadFakeRetry(outbound, host, header, func() (net.Conn, packet.PacketSender, error) {
+		return dialTunnelOnce(outbound, raddrs, host, port, header, offset, length)
+	})
+}
+
+func dialTunnelOnce(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, port int, header []byte, offset, length int) (net.Conn, packet.PacketSender, error) {
 	ep := outbound.TunnelEndpoint()
 	if ep == nil {
 		return nil, nil, errors.New("tunnel outbound not initialized")
@@ -270,7 +277,7 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, p
 		}
 		tunnelHint := tcpHint &^ (config.TCPHintTFO | config.TCPHintOOB)
 		if len(header) > 0 {
-			fakePayload, cut := netutil.FakePayload(header, offset, length, tunnelHint&config.TCPHintRand != 0)
+			fakePayload, cut := buildFakePayload(header, offset, length, tunnelHint, outbound.Hints.TLS)
 			if length > 0 {
 				markRandFlow(sender, tunnelHint, len(header))
 			}
@@ -516,11 +523,15 @@ func sendMagicPacket(sender packet.PacketSender, payload []byte, tcpHint uint32,
 		}
 		segment += mss
 		sender.AddTCPSeq(mss)
-		time.Sleep(10 * time.Millisecond)
+		if tcpHint&config.TCPHintRace == 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	err := sender.SendModifiedPacket(payload[segment:], tcpHint, ttl, count)
 	sender.SetSeq(initSeq)
-	time.Sleep(10 * time.Millisecond)
+	if tcpHint&config.TCPHintRace == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
 	return err
 }
 
@@ -578,6 +589,30 @@ func writeOFOPayload(sender packet.PacketSender, conn net.Conn, b, fakePayload [
 	}
 	sender.AddTCPSeq(uint32(len(b) + oobDelta))
 	return nil
+}
+
+func buildFakePayload(header []byte, offset, length int, tcpHint, tlsHint uint32) ([]byte, int) {
+	fakePayload, cut := netutil.FakePayload(header, offset, length, tcpHint&config.TCPHintRand != 0)
+	if tlsHint&config.TLSHintBadFake != 0 && len(fakePayload) >= 9 && fakePayload[0] == 0x16 && fakePayload[5] == 0x01 {
+		// Keep all lengths valid and replace cipher_suites with GREASE (0x0a0a) so the ClientHello
+		// looks well-formed on the wire yet forces TLS servers to reply with fatal handshake_failure (40).
+		if len(fakePayload) >= 46 {
+			sidLen := int(fakePayload[43])
+			csOff := 44 + sidLen
+			if csOff+2 <= len(fakePayload) {
+				csLen := int(fakePayload[csOff])<<8 | int(fakePayload[csOff+1])
+				if csLen >= 2 && csLen%2 == 0 && csOff+2+csLen <= len(fakePayload) {
+					for i := csOff + 2; i < csOff+2+csLen; i += 2 {
+						fakePayload[i], fakePayload[i+1] = 0x0a, 0x0a
+					}
+					return fakePayload, cut
+				}
+			}
+		}
+		// Fallback for truncated/unusual ClientHello layouts: corrupt handshake length -> decode_error (50).
+		fakePayload[6], fakePayload[7], fakePayload[8] = 0x00, 0x00, 0x01
+	}
+	return fakePayload, cut
 }
 
 func writeInjectionPayload(sender packet.PacketSender, conn net.Conn, b, fakePayload []byte, offset, cut int, tcpHint uint32, ttl uint8, mtu uint16) error {
@@ -677,7 +712,105 @@ func writeInjectionPayload(sender packet.PacketSender, conn net.Conn, b, fakePay
 	return nil
 }
 
+type prefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *prefixConn) SyscallConn() (syscall.RawConn, error) {
+	sc, ok := c.Conn.(syscall.Conn)
+	if !ok {
+		return nil, errors.New("underlying connection does not support SyscallConn")
+	}
+	return sc.SyscallConn()
+}
+
+func (c *prefixConn) SetNoDelay(noDelay bool) error {
+	if nd, ok := c.Conn.(interface{ SetNoDelay(bool) error }); ok {
+		return nd.SetNoDelay(noDelay)
+	}
+	return nil
+}
+
+func isTLSFatalHandshakeAlert(b []byte) bool {
+	// Plaintext TLS Fatal Alert: handshake_failure (40), illegal_parameter (47), decode_error (50), protocol_version (70).
+	if len(b) < 7 || b[0] != 0x15 || b[1] != 0x03 || b[3] != 0x00 || b[4] != 0x02 || b[5] != 0x02 {
+		return false
+	}
+	switch b[6] {
+	case 40, 47, 50, 70:
+		return true
+	default:
+		return false
+	}
+}
+
+func dialWithBadFakeRetry(
+	outbound *config.Outbound,
+	host string,
+	b []byte,
+	dialOnce func() (net.Conn, packet.PacketSender, error),
+) (net.Conn, packet.PacketSender, error) {
+	const maxBadFakeRetries = 5
+	retryOnAlert := outbound.Hints.TLS&config.TLSHintBadFake != 0 && len(b) >= 9 && b[0] == 0x16 && b[5] == 0x01
+	attempts := 1
+	if retryOnAlert {
+		attempts += maxBadFakeRetries
+	}
+
+	var (
+		conn   net.Conn
+		sender packet.PacketSender
+		err    error
+	)
+	for attempt := range attempts {
+		conn, sender, err = dialOnce()
+		if err != nil || !retryOnAlert {
+			return conn, sender, err
+		}
+
+		timeout := time.Millisecond * time.Duration(outbound.Timeout)
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
+		var peek [512]byte
+		_ = conn.SetReadDeadline(time.Now().Add(timeout))
+		n, readErr := conn.Read(peek[:])
+		_ = conn.SetReadDeadline(time.Time{})
+
+		if n > 0 && isTLSFatalHandshakeAlert(peek[:n]) && attempt+1 < attempts {
+			slog.Debug("tls-bad-fake triggered fatal TLS alert, retrying", "host", host, "alert", peek[6], "attempt", attempt+1)
+			conn.Close()
+			continue
+		}
+		if n > 0 {
+			conn = &prefixConn{Conn: conn, prefix: append([]byte(nil), peek[:n]...)}
+		}
+		if readErr != nil && n == 0 {
+			conn.Close()
+			return nil, nil, readErr
+		}
+		return conn, sender, nil
+	}
+	return conn, sender, err
+}
+
 func dialWithInjection(outbound *config.Outbound, backend packet.Backend, raddrs []*net.TCPAddr, host string, port int, b []byte, offset, length int) (net.Conn, packet.PacketSender, error) {
+	return dialWithBadFakeRetry(outbound, host, b, func() (net.Conn, packet.PacketSender, error) {
+		return dialWithInjectionOnce(outbound, backend, raddrs, host, port, b, offset, length)
+	})
+}
+
+func dialWithInjectionOnce(outbound *config.Outbound, backend packet.Backend, raddrs []*net.TCPAddr, host string, port int, b []byte, offset, length int) (net.Conn, packet.PacketSender, error) {
 	var conn net.Conn
 	var err error
 
@@ -708,7 +841,7 @@ func dialWithInjection(outbound *config.Outbound, backend packet.Backend, raddrs
 		fakePayload = make([]byte, len(b))
 		copy(fakePayload, b)
 	} else {
-		fakePayload, cut = netutil.FakePayload(b, offset, length, tcpHint&config.TCPHintRand != 0)
+		fakePayload, cut = buildFakePayload(b, offset, length, tcpHint, outbound.Hints.TLS)
 	}
 
 	var (
@@ -864,7 +997,7 @@ func keep(outbound *config.Outbound, client, conn net.Conn, sender packet.Packet
 
 			chunk := b[:n]
 			if offset, length := tlsutil.GetRequestHost(chunk); length > 0 {
-				fakePayload, cut := netutil.FakePayload(chunk, offset, length, tcpHint&config.TCPHintRand != 0)
+				fakePayload, cut := buildFakePayload(chunk, offset, length, tcpHint, outbound.Hints.TLS)
 				markRandFlow(sender, tcpHint, randFlowSeqLen(len(chunk), offset, cut, tcpHint))
 				if err = writeInjectionPayload(sender, conn, chunk, fakePayload, offset, cut, tcpHint, outbound.TTL, outbound.MTU); err != nil {
 					conn.Close()

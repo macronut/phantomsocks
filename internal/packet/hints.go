@@ -33,8 +33,10 @@ const (
 	TCPHintDF        uint32 = 1 << 17
 	TCPHintOFO       uint32 = 1 << 18
 	TCPHintRandFlow  uint32 = 1 << 19
+	TCPHintBadOpt    uint32 = 1 << 20
+	TCPHintRace      uint32 = 1 << 21
 
-	TCPHintFake   = TCPHintTTL | TCPHintWMD5 | TCPHintNACK | TCPHintWACK | TCPHintWCSUM | TCPHintWSEQ | TCPHintWTIME
+	TCPHintFake   = TCPHintTTL | TCPHintWMD5 | TCPHintBadOpt | TCPHintNACK | TCPHintWACK | TCPHintWCSUM | TCPHintWSEQ | TCPHintWTIME
 	TCPHintInject = TCPHintFake | TCPHintOFO
 	TCPHintModify = TCPHintInject | TCPHintTFO | TCPHintOOB | TCPHintFrag | TCPHintReverse | TCPHintRandFlow
 )
@@ -79,6 +81,7 @@ const (
 	TLSHintSubFrag  uint32 = 1 << 2
 	TLSHintDiffVer  uint32 = 1 << 3
 	TLSHintInsecure uint32 = 1 << 4
+	TLSHintBadFake  uint32 = 1 << 5
 
 	TLSHintRecordFrag = TLSHintFrag | TLSHintSubFrag | TLSHintDiffVer
 )
@@ -137,11 +140,12 @@ var allHints = map[string]Hints{
 	"strip":    {HTTP: HTTPHintStrip},
 	"fronting": {HTTP: HTTPHintStrip | HTTPHintFronting},
 
-	"tls1.3":      {TLS: TLSHintTLS13},
-	"tls-frag":    {TLS: TLSHintFrag},
-	"tls-subfrag": {TLS: TLSHintSubFrag},
-	"tls-diffver": {TLS: TLSHintFrag | TLSHintDiffVer},
-	"insecure":    {TLS: TLSHintInsecure},
+	"tls1.3":       {TLS: TLSHintTLS13},
+	"tls-frag":     {TLS: TLSHintFrag},
+	"tls-subfrag":  {TLS: TLSHintSubFrag},
+	"tls-diffver":  {TLS: TLSHintFrag | TLSHintDiffVer},
+	"insecure":     {TLS: TLSHintInsecure},
+	"tls-bad-fake": {TLS: TLSHintBadFake},
 
 	"ttl":     {TCP: TCPHintTTL, UDP: UDPHintTTL},
 	"tcp-ttl": {TCP: TCPHintTTL},
@@ -157,6 +161,7 @@ var allHints = map[string]Hints{
 	"tfo":        {TCP: TCPHintTFO},
 	"no-tcp":     {TCP: TCPHintNoTCP},
 	"delay":      {TCP: TCPHintDelay},
+	"race":       {TCP: TCPHintRace},
 	"reverse":    {TCP: TCPHintReverse},
 	"ofo":        {TCP: TCPHintOFO},
 	"sat":        {TCP: TCPHintSAT},
@@ -165,6 +170,7 @@ var allHints = map[string]Hints{
 	"keep-alive": {TCP: TCPHintKeepAlive},
 	"synx2":      {TCP: TCPHintSYNX2},
 	"rand-flow":  {TCP: TCPHintRandFlow},
+	"tcp-badopt": {TCP: TCPHintBadOpt},
 
 	"udp":  {UDP: UDPHintUDP},
 	"quic": {UDP: UDPHintQUIC},
@@ -212,9 +218,9 @@ var tunnelHintMap = selectHints(
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"ttl", "tcp-ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
-	"tfo", "udp", "quic", "no-tcp", "delay",
-	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "udp-init-zero",
+	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
+	"tfo", "udp", "quic", "no-tcp", "delay", "race",
+	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "tls-bad-fake", "keep-alive", "synx2", "udp-init-zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 
@@ -228,9 +234,9 @@ var connectIPHintMap = selectHints(
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"ttl", "tcp-ttl", "w-md5", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
-	"tfo", "udp", "quic", "no-tcp", "delay",
-	"reverse", "ofo", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive", "synx2", "udp-init-zero",
+	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
+	"tfo", "udp", "quic", "no-tcp", "delay", "race",
+	"reverse", "ofo", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "tls-bad-fake", "keep-alive", "synx2", "udp-init-zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 

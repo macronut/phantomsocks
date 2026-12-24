@@ -61,6 +61,54 @@ func makeStaleTimestampOption(tsVal, tsEcr uint32) layers.TCPOption {
 	}
 }
 
+func badOptBytes(tcpHint uint32) []byte {
+	if tcpHint&TCPHintBadOpt != 0 {
+		// Remaining 4 bytes, declared length 255 (opsize > remaining).
+		return []byte{253, 255, 0x00, 0x00}
+	}
+	return nil
+}
+
+func computeTCPChecksum(ipLayer gopacket.NetworkLayer, tcpBytes []byte) uint16 {
+	var sum uint32
+	switch ip := ipLayer.(type) {
+	case *layers.IPv4:
+		src := ip.SrcIP.To4()
+		dst := ip.DstIP.To4()
+		if len(src) != 4 || len(dst) != 4 {
+			return 0
+		}
+		for i := 0; i < 4; i += 2 {
+			sum += uint32(binary.BigEndian.Uint16(src[i : i+2]))
+			sum += uint32(binary.BigEndian.Uint16(dst[i : i+2]))
+		}
+		sum += uint32(layers.IPProtocolTCP)
+		sum += uint32(len(tcpBytes))
+	case *layers.IPv6:
+		src := ip.SrcIP.To16()
+		dst := ip.DstIP.To16()
+		if len(src) != 16 || len(dst) != 16 {
+			return 0
+		}
+		for i := 0; i < 16; i += 2 {
+			sum += uint32(binary.BigEndian.Uint16(src[i : i+2]))
+			sum += uint32(binary.BigEndian.Uint16(dst[i : i+2]))
+		}
+		sum += uint32(len(tcpBytes))
+		sum += uint32(layers.IPProtocolTCP)
+	}
+	for i := 0; i+1 < len(tcpBytes); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(tcpBytes[i : i+2]))
+	}
+	if len(tcpBytes)%2 == 1 {
+		sum += uint32(tcpBytes[len(tcpBytes)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
 // buildModifiedTCP constructs a PSH/ACK TCP layer with standard option flags applied.
 // When useConnTimeOpts is true, TCPHintWTIME reuses connInfo.TCP.Options instead of zeroed timestamps.
 func buildModifiedTCP(connInfo *ConnectionInfo, tcpHint uint32, useConnTimeOpts bool) *layers.TCP {
@@ -95,6 +143,31 @@ func buildModifiedTCP(connInfo *ConnectionInfo, tcpHint uint32, useConnTimeOpts 
 				},
 			}
 		}
+	} else if tcpHint&TCPHintBadOpt != 0 {
+		// Pad TCP options to the 40-byte maximum (60-byte header, doff=15), keeping valid Timestamp first
+		// and placing the 4-byte malformed option placeholder at exact bytes 36..39 with zero trailing padding.
+		optsLen := 0
+		for _, opt := range connInfo.TCP.Options {
+			if opt.OptionType == layers.TCPOptionKindTimestamps && len(opt.OptionData) == 8 {
+				tcpLayer.Options = append(tcpLayer.Options,
+					layers.TCPOption{OptionType: layers.TCPOptionKindNop},
+					layers.TCPOption{OptionType: layers.TCPOptionKindNop},
+					opt,
+				)
+				optsLen = 12
+				break
+			}
+		}
+		for optsLen < 36 {
+			tcpLayer.Options = append(tcpLayer.Options, layers.TCPOption{OptionType: layers.TCPOptionKindNop})
+			optsLen++
+		}
+		// 4-byte placeholder overwritten after gopacket serialization (FixLengths rewrites OptionLength).
+		tcpLayer.Options = append(tcpLayer.Options, layers.TCPOption{
+			OptionType:   253,
+			OptionLength: 4,
+			OptionData:   []byte{0, 0},
+		})
 	}
 
 	return tcpLayer
@@ -123,6 +196,26 @@ func applyTCPHints(tcpLayer *layers.TCP, payload []byte, tcpHint uint32) ([]byte
 	}
 
 	return payload, options
+}
+
+func patchBadOptTCP(ipLayer gopacket.NetworkLayer, tcpBytes []byte, tcpHint uint32, computeChecksum bool) {
+	badOpt := badOptBytes(tcpHint)
+	if badOpt == nil || tcpHint&(TCPHintWMD5|TCPHintWTIME) != 0 {
+		return
+	}
+	if len(tcpBytes) < 20 {
+		return
+	}
+	tcpHdrLen := int(tcpBytes[12]>>4) * 4
+	if tcpHdrLen < 24 || tcpHdrLen > len(tcpBytes) {
+		return
+	}
+	copy(tcpBytes[tcpHdrLen-4:tcpHdrLen], badOpt)
+	if computeChecksum {
+		tcpBytes[16], tcpBytes[17] = 0, 0
+		csum := computeTCPChecksum(ipLayer, tcpBytes)
+		binary.BigEndian.PutUint16(tcpBytes[16:18], csum)
+	}
 }
 
 // serializePacketLayers serializes optional Ethernet link + IP + TCP + payload with optional TTL override.
@@ -159,5 +252,23 @@ func serializePacketLayers(
 		}
 	}
 
-	return buffer.Bytes()
+	raw := buffer.Bytes()
+	if badOptBytes(tcpHint) != nil && tcpHint&(TCPHintWMD5|TCPHintWTIME) == 0 {
+		tcpStart := 0
+		if link != nil {
+			tcpStart += 14
+		}
+		switch ipLayer.(type) {
+		case *layers.IPv4:
+			if tcpStart < len(raw) {
+				tcpStart += int(raw[tcpStart]&0x0F) * 4
+			}
+		case *layers.IPv6:
+			tcpStart += 40
+		}
+		if tcpStart < len(raw) {
+			patchBadOptTCP(ipLayer, raw[tcpStart:], tcpHint, options.ComputeChecksums)
+		}
+	}
+	return raw
 }

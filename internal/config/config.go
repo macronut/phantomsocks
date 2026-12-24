@@ -138,6 +138,8 @@ const (
 	TCPHintDF        = packet.TCPHintDF
 	TCPHintOFO       = packet.TCPHintOFO
 	TCPHintRandFlow  = packet.TCPHintRandFlow
+	TCPHintBadOpt    = packet.TCPHintBadOpt
+	TCPHintRace      = packet.TCPHintRace
 
 	TCPHintFake   = packet.TCPHintFake
 	TCPHintInject = packet.TCPHintInject
@@ -184,6 +186,7 @@ const (
 	TLSHintSubFrag  = packet.TLSHintSubFrag
 	TLSHintDiffVer  = packet.TLSHintDiffVer
 	TLSHintInsecure = packet.TLSHintInsecure
+	TLSHintBadFake  = packet.TLSHintBadFake
 
 	TLSHintRecordFrag = packet.TLSHintRecordFrag
 )
