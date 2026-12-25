@@ -144,7 +144,7 @@ func GetSNI(header []byte) (offset, length int, ech bool) {
 			offset += 3
 			serverNameLen := int(binary.BigEndian.Uint16(header[offset : offset+2]))
 			offset += 2
-			if offset+serverNameLen >= headerLen {
+			if offset+serverNameLen > headerLen {
 				return 0, 0, ech
 			}
 			return offset, serverNameLen, ech

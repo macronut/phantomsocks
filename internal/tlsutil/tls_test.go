@@ -54,6 +54,74 @@ func TestTLSClientHello(t *testing.T) {
 	}
 }
 
+// buildClientHelloRecord assembles a minimal TLS 1.2 ClientHello record with the
+// given extensions appended verbatim, so callers control whether server_name is
+// the last extension and whether its hostname ends exactly at the record end.
+func buildClientHelloRecord(t *testing.T, extensions []byte) []byte {
+	t.Helper()
+	// Handshake header: type(1) + length(3), then client_version(2) + random(32).
+	handshake := make([]byte, 4+2+32)
+	handshake[0] = tlsHandshakeClientHello
+	cipherSuites := []byte{0x00, 0x2f} // TLS_RSA_WITH_AES_128_GCM_SHA256 (any valid suite id)
+	body := []byte{0}                    // session ID length: 0
+	body = append(body, 0, byte(len(cipherSuites)))
+	body = append(body, cipherSuites...)
+	body = append(body, 1, 0x00) // one compression method: null
+	body = append(body, byte(len(extensions)>>8), byte(len(extensions))&0xff)
+	body = append(body, extensions...)
+	handshake = append(handshake, body...)
+	handshakeLen := len(handshake) - 4
+	binary.BigEndian.PutUint32(handshake[1:5], uint32(handshakeLen)) // top byte stays 0
+
+	record := make([]byte, 5, 5+len(handshake))
+	record[0] = tlsRecordHandshake
+	record[1] = 0x03
+	record[2] = 0x01
+	binary.BigEndian.PutUint16(record[3:5], uint16(len(handshake)))
+	return append(record, handshake...)
+}
+
+// serverNameExtension encodes a server_name extension whose single hostname is
+// the last bytes of the extension list (RFC 6066).
+func serverNameExtension(host string) []byte {
+	nameLen := len(host)
+	listLen := 1 + 2 + nameLen
+	extLen := 2 + listLen
+	ext := []byte{byte(tlsExtServerName >> 8), byte(tlsExtServerName) & 0xff, byte(extLen >> 8), byte(extLen) & 0xff}
+	ext = append(ext, byte(listLen>>8), byte(listLen)&0xff)
+	ext = append(ext, 0x00) // server_name_type: host_name
+	ext = append(ext, byte(nameLen>>8), byte(nameLen)&0xff)
+	return append(ext, host...)
+}
+
+func TestGetSNIServerNameEndsAtRecordEnd(t *testing.T) {
+	// Regression: server_name as the only extension, hostname ending exactly at
+	// the end of the ClientHello record. This legal layout was rejected by an
+	// off-by-one (>= instead of >) and silently killed such ClientHellos.
+	host := "api.venice.ai"
+	hello := buildClientHelloRecord(t, serverNameExtension(host))
+	offset, length, _ := GetSNI(hello)
+	if length != len(host) || string(hello[offset:offset+length]) != host {
+		t.Fatalf("SNI at record end not parsed: offset=%d length=%d", offset, length)
+	}
+	if offset+length != len(hello) {
+		t.Fatalf("expected hostname to end at record end: %d != %d", offset+length, len(hello))
+	}
+}
+
+func TestGetSNIServerNameOutOfBoundsStillRejected(t *testing.T) {
+	// A genuinely truncated hostname (server_name claims more bytes than the
+	// record holds) must still be rejected.
+	host := "api.venice.ai"
+	ext := serverNameExtension(host)
+	hello := buildClientHelloRecord(t, ext)
+	hello = hello[:len(hello)-4] // cut into the hostname itself
+	offset, length, _ := GetSNI(hello)
+	if length != 0 {
+		t.Fatalf("truncated SNI must be rejected, got offset=%d length=%d", offset, length)
+	}
+}
+
 type parsedTLSRecord struct {
 	contentType byte
 	version     uint16
