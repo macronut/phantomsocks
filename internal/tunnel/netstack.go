@@ -108,7 +108,7 @@ func NewStack(local4, peer4, local6 netip.Addr, mtu int, link PacketLink, sixToF
 	})
 	s.SetNFTables(tcpHandshakeObserver{})
 	s.SetNFTablesConfigured(true)
-	ep := channel.New(256, uint32(mtu), "")
+	ep := channel.New(1024, uint32(mtu), "")
 	t := &Stack{
 		ipv4:      local4,
 		peer4:     peer4,

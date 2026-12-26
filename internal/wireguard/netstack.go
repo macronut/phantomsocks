@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/netip"
 	"os"
-	"slices"
 	"sync"
 
 	"github.com/macronut/phantomsocks/internal/packet"
@@ -46,6 +45,8 @@ func newOutboundLink(ips []netip.Addr, mtu int) (*link, error) {
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 	})
+	cc := tcpip.CongestionControlOption("cubic")
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &cc)
 	l := newLink(mtu)
 	l.s = s
 	if err := s.CreateNIC(1, l.ep); err != nil {
@@ -70,7 +71,7 @@ func (l *link) Name() (string, error)    { return "wireguard", nil }
 func (l *link) File() *os.File           { return nil }
 func (l *link) Events() <-chan tun.Event { return l.events }
 func (l *link) MTU() (int, error)        { return l.mtu, nil }
-func (l *link) BatchSize() int           { return 1 }
+func (l *link) BatchSize() int           { return 64 }
 func (l *link) Close() error {
 	l.closeOnce.Do(func() {
 		close(l.events)
@@ -82,24 +83,42 @@ func (l *link) Close() error {
 	})
 	return nil
 }
+
+func (l *link) copyPacketTo(dst []byte, pkt *stack.PacketBuffer) int {
+	n := 0
+	for _, sl := range pkt.AsSlices() {
+		n += copy(dst[n:], sl)
+	}
+	if l.pad {
+		room := min(len(dst)-n, l.mtu-n)
+		if padLen := packet.RandomPaddingLen(room); padLen > 0 {
+			clear(dst[n : n+padLen])
+			n += padLen
+		}
+	}
+	return n
+}
+
 func (l *link) Read(buf [][]byte, sizes []int, offset int) (int, error) {
 	pkt := l.ep.ReadContext(context.Background())
 	if pkt == nil {
 		return 0, os.ErrClosed
 	}
-	defer pkt.DecRef()
-	v := pkt.ToView()
-	defer v.Release()
-	n := copy(buf[0][offset:], v.AsSlice())
-	if l.pad {
-		room := min(len(buf[0])-offset-n, l.mtu-n)
-		if padLen := packet.RandomPaddingLen(room); padLen > 0 {
-			clear(buf[0][offset+n : offset+n+padLen])
-			n += padLen
+	sizes[0] = l.copyPacketTo(buf[0][offset:], pkt)
+	pkt.DecRef()
+
+	count := 1
+	limit := min(len(buf), len(sizes))
+	for count < limit {
+		next := l.ep.Read()
+		if next == nil {
+			break
 		}
+		sizes[count] = l.copyPacketTo(buf[count][offset:], next)
+		next.DecRef()
+		count++
 	}
-	sizes[0] = n
-	return 1, nil
+	return count, nil
 }
 func (l *link) Write(buf [][]byte, offset int) (int, error) {
 	for _, b := range buf {
@@ -116,8 +135,8 @@ func (l *link) Write(buf [][]byte, offset int) (int, error) {
 		default:
 			continue
 		}
-		// WireGuard reuses the receive buffer after Write returns.
-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(slices.Clone(p))})
+		// buffer.MakeWithData copies p into a pooled gVisor View, so WireGuard can reuse b safely.
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(p)})
 		l.ep.InjectInbound(proto, pkt)
 		pkt.DecRef()
 	}
@@ -125,5 +144,5 @@ func (l *link) Write(buf [][]byte, offset int) (int, error) {
 }
 
 func newLink(mtu int) *link {
-	return &link{ep: channel.New(256, uint32(mtu), ""), events: make(chan tun.Event), mtu: mtu}
+	return &link{ep: channel.New(1024, uint32(mtu), ""), events: make(chan tun.Event), mtu: mtu}
 }

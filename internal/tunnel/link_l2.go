@@ -49,10 +49,12 @@ type l2Protocol41Link struct {
 	worker    sync.WaitGroup
 
 	writeMu    sync.Mutex
+	frameBuf   []byte
 	frameMu    sync.Mutex
+	routeMu    sync.Mutex
 	neighborMu sync.Mutex
 	neighbors  map[netip.Addr]l2Neighbor
-	pending    map[netip.Addr]bool
+	pending    map[netip.Addr]int
 	routes     map[netip.Addr]l2RouteCache
 	notified   chan struct{}
 }
@@ -98,9 +100,9 @@ func openL2Protocol41Link(
 		incoming:    make(chan []byte, 1024),
 		done:        make(chan struct{}),
 		neighbors:   make(map[netip.Addr]l2Neighbor),
-		pending:     make(map[netip.Addr]bool),
+		pending:     make(map[netip.Addr]int),
 		routes:      make(map[netip.Addr]l2RouteCache),
-		notified:    make(chan struct{}, 1),
+		notified:    make(chan struct{}),
 	}
 	l.worker.Go(l.receiveLoop)
 	return l, nil
@@ -184,7 +186,7 @@ func (l *l2Protocol41Link) handleARP(frame []byte) {
 		return
 	}
 	l.neighborMu.Lock()
-	if l.pending[source] {
+	if l.pending[source] > 0 {
 		if len(l.neighbors) >= 1024 {
 			clear(l.neighbors)
 		}
@@ -192,10 +194,8 @@ func (l *l2Protocol41Link) handleARP(frame []byte) {
 			mac:     net.HardwareAddr(bytes.Clone(arp[8:14])),
 			expires: time.Now().Add(30 * time.Second),
 		}
-		select {
-		case l.notified <- struct{}{}:
-		default:
-		}
+		close(l.notified)
+		l.notified = make(chan struct{})
 	}
 	l.neighborMu.Unlock()
 }
@@ -221,11 +221,15 @@ func (l *l2Protocol41Link) resolveNeighbor(target netip.Addr) (net.HardwareAddr,
 		l.neighborMu.Unlock()
 		return entry.mac, nil
 	}
-	l.pending[target] = true
+	l.pending[target]++
 	l.neighborMu.Unlock()
 	defer func() {
 		l.neighborMu.Lock()
-		delete(l.pending, target)
+		if l.pending[target] <= 1 {
+			delete(l.pending, target)
+		} else {
+			l.pending[target]--
+		}
 		l.neighborMu.Unlock()
 	}()
 
@@ -237,6 +241,7 @@ func (l *l2Protocol41Link) resolveNeighbor(target netip.Addr) (net.HardwareAddr,
 	for {
 		l.neighborMu.Lock()
 		entry, ok := l.neighbors[target]
+		wait := l.notified
 		l.neighborMu.Unlock()
 		if ok && time.Now().Before(entry.expires) {
 			return entry.mac, nil
@@ -254,7 +259,7 @@ func (l *l2Protocol41Link) resolveNeighbor(target netip.Addr) (net.HardwareAddr,
 			return nil, fmt.Errorf("ARP neighbor %s did not respond on %s", target, l.iface.Name)
 		case <-retry.C:
 			probe = true
-		case <-l.notified:
+		case <-wait:
 		}
 	}
 }
@@ -265,17 +270,24 @@ func (l *l2Protocol41Link) nextHopFor(dst netip.Addr) (netip.Addr, error) {
 			return dst, nil
 		}
 	}
-	if cached, ok := l.routes[dst]; ok && time.Now().Before(cached.expires) {
+	now := time.Now()
+	l.routeMu.Lock()
+	if cached, ok := l.routes[dst]; ok && now.Before(cached.expires) {
+		l.routeMu.Unlock()
 		return cached.nextHop, nil
 	}
+	l.routeMu.Unlock()
+
 	next, err := lookupIPv4NextHop(&l.iface, dst)
 	if err != nil {
 		return netip.Addr{}, err
 	}
+	l.routeMu.Lock()
 	if len(l.routes) >= 1024 {
 		clear(l.routes)
 	}
-	l.routes[dst] = l2RouteCache{nextHop: next, expires: time.Now().Add(3 * time.Second)}
+	l.routes[dst] = l2RouteCache{nextHop: next, expires: time.Now().Add(15 * time.Second)}
+	l.routeMu.Unlock()
 	return next, nil
 }
 
@@ -291,9 +303,23 @@ func (l *l2Protocol41Link) ReadPacket(buf []byte) (int, error) {
 	}
 }
 
+func (l *l2Protocol41Link) writeEthernetIPv4Locked(pkt []byte, dstMAC net.HardwareAddr) error {
+	frameLen := max(ethMinFrameLen, ethHeaderLen+len(pkt))
+	if cap(l.frameBuf) < frameLen {
+		l.frameBuf = make([]byte, frameLen)
+	}
+	frame := l.frameBuf[:frameLen]
+	copy(frame[0:6], dstMAC)
+	copy(frame[6:12], l.iface.HardwareAddr)
+	binary.BigEndian.PutUint16(frame[12:14], etherTypeIPv4)
+	copy(frame[ethHeaderLen:], pkt)
+	if padStart := ethHeaderLen + len(pkt); padStart < frameLen {
+		clear(frame[padStart:])
+	}
+	return l.sendFrame(frame)
+}
+
 func (l *l2Protocol41Link) WritePacket(packet []byte) error {
-	l.writeMu.Lock()
-	defer l.writeMu.Unlock()
 	select {
 	case <-l.done:
 		return l.closedError()
@@ -327,12 +353,20 @@ func (l *l2Protocol41Link) WritePacket(packet []byte) error {
 		}
 	}
 
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+	if len(packet) <= l.iface.MTU && packet[0] == 0x45 && packet[9] == 41 &&
+		int(binary.BigEndian.Uint16(packet[2:4])) == len(packet) &&
+		binary.BigEndian.Uint16(packet[6:8])&ipv4FragMask == 0 {
+		return l.writeEthernetIPv4Locked(packet, dstMAC)
+	}
+
 	frags, err := fragmentIPv4Packet(packet, l.iface.MTU)
 	if err != nil {
 		return err
 	}
 	for _, frag := range frags {
-		if err := l.sendFrame(buildEthernetIPv4Frame(frag, l.iface.HardwareAddr, dstMAC)); err != nil {
+		if err := l.writeEthernetIPv4Locked(frag, dstMAC); err != nil {
 			return err
 		}
 	}

@@ -56,6 +56,32 @@ type ServerOptions struct {
 	DelayDur    time.Duration
 }
 
+// DedupKey returns a deterministic key distinguishing all ServerOptions fields
+// that affect upstream DNS resolution or answer filtering.
+func (opts ServerOptions) DedupKey() string {
+	var b strings.Builder
+	b.WriteString(strconv.FormatUint(uint64(opts.Hints), 16))
+	b.WriteByte('|')
+	b.WriteString(opts.ECS)
+	b.WriteByte('|')
+	b.WriteString(opts.Type)
+	b.WriteByte('|')
+	b.WriteString(opts.PD)
+	b.WriteByte('|')
+	b.WriteString(opts.Domain)
+	b.WriteByte('|')
+	if opts.BadSubnet != nil {
+		b.WriteString(opts.BadSubnet.String())
+	}
+	b.WriteByte('|')
+	b.WriteString(opts.Fallback.String())
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatUint(uint64(opts.QType2), 10))
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(opts.Delay))
+	return b.String()
+}
+
 // ApplyHints merges comma-separated DNS hint names (e.g. "ipv4,multi-query") into opts.Hints.
 func (opts *ServerOptions) ApplyHints(hints string) {
 	for h := range strings.SplitSeq(hints, ",") {

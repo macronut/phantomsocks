@@ -192,7 +192,11 @@ func GetTLSVersion(header []byte) uint16 {
 		extLen := binary.BigEndian.Uint16(header[offset : offset+2])
 		offset += 2
 		if extType == tlsExtSupportedVersions {
-			supportedVersionsLen := int(header[offset])
+			if extLen == 0 || offset+int(extLen) > extensionsEnd {
+				return version
+			}
+			extEnd := offset + int(extLen)
+			supportedVersionsLen := min(int(header[offset]), extEnd-offset-1)
 			for i := range supportedVersionsLen / 2 {
 				versionOffset := offset + 1 + i*2
 				supportedVersion := binary.BigEndian.Uint16(header[versionOffset : versionOffset+2])

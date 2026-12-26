@@ -37,6 +37,10 @@ type InitialRewriter struct {
 	firstClientPN  uint64
 	clientExpected uint64
 	serverExpected uint64
+
+	// Cached Initial secrets for (version, clientDCID).
+	clientKey, clientIV, clientHP []byte
+	serverKey, serverIV, serverHP []byte
 }
 
 func (r *InitialRewriter) initialPN() uint64 {
@@ -58,6 +62,26 @@ func (r *InitialRewriter) resetLocked() {
 	r.firstClientPN = 0
 	r.clientExpected = 0
 	r.serverExpected = 0
+	r.clientKey, r.clientIV, r.clientHP = nil, nil, nil
+	r.serverKey, r.serverIV, r.serverHP = nil, nil, nil
+}
+
+func (r *InitialRewriter) clientSecretsLocked(version uint32, dcid []byte) (key, iv, hp []byte, ok bool) {
+	if r.initialized && version == r.version && bytes.Equal(dcid, r.clientDCID) && len(r.clientKey) > 0 {
+		return r.clientKey, r.clientIV, r.clientHP, true
+	}
+	return initialSecrets(version, dcid, false)
+}
+
+func (r *InitialRewriter) serverSecretsLocked(version uint32) (key, iv, hp []byte, ok bool) {
+	if len(r.serverKey) > 0 && version == r.version {
+		return r.serverKey, r.serverIV, r.serverHP, true
+	}
+	key, iv, hp, ok = initialSecrets(version, r.clientDCID, true)
+	if ok {
+		r.serverKey, r.serverIV, r.serverHP = key, iv, hp
+	}
+	return key, iv, hp, ok
 }
 
 func joinDatagram(parts ...[]byte) []byte {
@@ -94,43 +118,44 @@ func fragmentClientInitial(prefix, packet, suffix []byte, pkt *initialParse, pla
 
 // RewriteClient splits the first client Initial packet and shifts subsequent Initial packet numbers.
 func (r *InitialRewriter) RewriteClient(data []byte) [][]byte {
-	original := [][]byte{data}
-	if r == nil {
-		return original
+	if r == nil || len(data) == 0 || data[0]&0x80 == 0 {
+		return [][]byte{data}
+	}
+
+	prefix, packet, suffix, _, err := locateInitial(data)
+	if err != nil {
+		return [][]byte{data}
+	}
+	pkt, err := parseInitialPacket(packet)
+	if err != nil {
+		return [][]byte{data}
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	prefix, packet, suffix, _, err := locateInitial(data)
-	if err != nil {
-		return original
-	}
-	pkt, err := parseInitialPacket(packet)
-	if err != nil {
-		return original
-	}
-	key, iv, hp, ok := initialSecrets(pkt.version, pkt.dcid, false)
+	key, iv, hp, ok := r.clientSecretsLocked(pkt.version, pkt.dcid)
 	if !ok {
-		return original
+		return [][]byte{data}
 	}
 	expected := uint64(0)
 	if r.initialized {
 		expected = r.clientExpected
 	}
-	plaintext, pn, pnLen, err := decryptInitialWithExpected(packet, key, iv, hp, expected)
+	plaintext, pn, pnLen, err := decryptInitialParsed(packet, pkt, key, iv, hp, expected)
 	if err != nil {
-		return original
+		return [][]byte{data}
 	}
 
 	if !r.initialized {
 		datagrams, splitErr := fragmentClientInitial(prefix, packet, suffix, pkt, plaintext, pn, pnLen, key, iv, hp)
 		if splitErr != nil {
-			return original
+			return [][]byte{data}
 		}
 		r.initialized = true
 		r.version = pkt.version
 		r.clientDCID = bytes.Clone(pkt.dcid)
+		r.clientKey, r.clientIV, r.clientHP = key, iv, hp
 		r.firstClientPN = pn
 		r.clientExpected = pn + 1
 		r.serverExpected = 0
@@ -138,24 +163,24 @@ func (r *InitialRewriter) RewriteClient(data []byte) [][]byte {
 	}
 
 	if pkt.version != r.version || !bytes.Equal(pkt.dcid, r.clientDCID) {
-		return original
+		return [][]byte{data}
 	}
 	if pn == r.firstClientPN {
 		datagrams, splitErr := fragmentClientInitial(prefix, packet, suffix, pkt, plaintext, pn, pnLen, key, iv, hp)
 		if splitErr == nil {
 			return datagrams
 		}
-		return original
+		return [][]byte{data}
 	}
 	if pn <= r.firstClientPN {
-		return original
+		return [][]byte{data}
 	}
 
 	rewrittenPN := pn + 1
 	pnLen = max(pnLen, packetNumberLen(rewrittenPN))
 	rewrittenPacket, err := encryptPaddedInitial(pkt, rewrittenPN, pnLen, plaintext, key, iv, hp, len(prefix)+len(suffix))
 	if err != nil {
-		return original
+		return [][]byte{data}
 	}
 	if pn >= r.clientExpected {
 		r.clientExpected = pn + 1
@@ -165,30 +190,34 @@ func (r *InitialRewriter) RewriteClient(data []byte) [][]byte {
 
 // RewriteServer remaps ACK ranges in server Initial packets back to the client's packet numbering.
 func (r *InitialRewriter) RewriteServer(data []byte) []byte {
-	if r == nil {
+	if r == nil || len(data) == 0 || data[0]&0x80 == 0 {
+		return data
+	}
+
+	prefix, packet, suffix, retry, err := locateInitial(data)
+	if !retry && err != nil {
 		return data
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	prefix, packet, suffix, retry, err := locateInitial(data)
 	if retry {
 		r.resetLocked()
 		return data
 	}
-	if err != nil || !r.initialized {
+	if !r.initialized {
 		return data
 	}
 	pkt, err := parseInitialPacket(packet)
 	if err != nil || pkt.version != r.version {
 		return data
 	}
-	key, iv, hp, ok := initialSecrets(pkt.version, r.clientDCID, true)
+	key, iv, hp, ok := r.serverSecretsLocked(pkt.version)
 	if !ok {
 		return data
 	}
-	plaintext, pn, pnLen, err := decryptInitialWithExpected(packet, key, iv, hp, r.serverExpected)
+	plaintext, pn, pnLen, err := decryptInitialParsed(packet, pkt, key, iv, hp, r.serverExpected)
 	if err != nil {
 		return data
 	}
@@ -292,7 +321,7 @@ func buildFakeInitialDatagrams(datagrams [][]byte, randomize bool, expectedPN ui
 				if !ok {
 					return nil
 				}
-				plain, pn, pnLen, err := decryptInitialWithExpected(rawPacket, key, iv, hp, expected)
+				plain, pn, pnLen, err := decryptInitialParsed(rawPacket, pkt, key, iv, hp, expected)
 				if err != nil {
 					return nil
 				}
@@ -455,7 +484,7 @@ func decorateInitialDatagrams(datagrams [][]byte, opts WriteOptions, expectedPN 
 		if !ok {
 			continue
 		}
-		plain, pn, pnLen, err := decryptInitialWithExpected(packet, key, iv, hp, expected)
+		plain, pn, pnLen, err := decryptInitialParsed(packet, pkt, key, iv, hp, expected)
 		if err != nil {
 			continue
 		}
@@ -484,12 +513,18 @@ func WriteInitialDatagrams(conn net.Conn, datagrams [][]byte, opts WriteOptions,
 	for _, data := range datagrams {
 		realDatagrams = append(realDatagrams, rewriter.RewriteClient(data)...)
 	}
-	expectedPN := rewriter.initialPN()
-	realDatagrams = decorateInitialDatagrams(realDatagrams, opts, expectedPN)
-	if opts.FakeTTL > 0 && netutil.CanWriteUDPWithTTL(conn) {
-		if fakeDatagrams := buildFakeInitialDatagrams(realDatagrams, opts.Randomize, expectedPN); len(fakeDatagrams) > 0 {
-			if err := netutil.WriteUDPDatagramsWithTTL(conn, fakeDatagrams, opts.FakeTTL, opts.RestoreTTL); err != nil {
-				return err
+	needDecorate := opts.BogusCrypto || opts.PrefixACK
+	needFake := opts.FakeTTL > 0 && netutil.CanWriteUDPWithTTL(conn)
+	if needDecorate || needFake {
+		expectedPN := rewriter.initialPN()
+		if needDecorate {
+			realDatagrams = decorateInitialDatagrams(realDatagrams, opts, expectedPN)
+		}
+		if needFake {
+			if fakeDatagrams := buildFakeInitialDatagrams(realDatagrams, opts.Randomize, expectedPN); len(fakeDatagrams) > 0 {
+				if err := netutil.WriteUDPDatagramsWithTTL(conn, fakeDatagrams, opts.FakeTTL, opts.RestoreTTL); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -498,5 +533,9 @@ func WriteInitialDatagrams(conn net.Conn, datagrams [][]byte, opts WriteOptions,
 
 // WriteDatagram writes a single QUIC datagram through rewriter and opts.
 func WriteDatagram(conn net.Conn, data []byte, opts WriteOptions, rewriter *InitialRewriter) error {
+	if len(data) == 0 || data[0]&0x80 == 0 {
+		_, err := conn.Write(data)
+		return err
+	}
 	return WriteInitialDatagrams(conn, [][]byte{data}, opts, rewriter)
 }

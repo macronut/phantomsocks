@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -56,6 +57,10 @@ type connectIPStack struct {
 	local6      netip.Addr
 	activeAddrs []tcpip.ProtocolAddress
 	peerRoutes  []ipAddressRange
+
+	// Immutable lock-free snapshots for per-packet sendLoop / handleInboundDatagram checks.
+	assignedSnap   atomic.Pointer[[]netip.Prefix]
+	peerRoutesSnap atomic.Pointer[[]ipAddressRange]
 }
 
 func newConnectIPStack(mtu int) (*connectIPStack, error) {
@@ -71,7 +76,7 @@ func newConnectIPStack(mtu int) (*connectIPStack, error) {
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
 		HandleLocal:        true,
 	})
-	ep := channel.New(256, uint32(mtu), "")
+	ep := channel.New(1024, uint32(mtu), "")
 	cs := &connectIPStack{
 		mtu:      mtu,
 		stack:    s,
@@ -152,7 +157,9 @@ func (s *connectIPStack) SetAssignedPrefixes(prefixes []netip.Prefix) error {
 		s.activeAddrs = append(s.activeAddrs, pa)
 	}
 
-	s.assigned = slices.Clone(prefixes)
+	cloned := slices.Clone(prefixes)
+	s.assigned = cloned
+	s.assignedSnap.Store(&cloned)
 	s.local4 = local4
 	s.local6 = local6
 	return nil
@@ -162,7 +169,9 @@ func (s *connectIPStack) SetPeerRoutes(ranges []ipAddressRange) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.peerRoutes = slices.Clone(ranges)
+	cloned := slices.Clone(ranges)
+	s.peerRoutes = cloned
+	s.peerRoutesSnap.Store(&cloned)
 	var has4, has6 bool
 	for _, r := range ranges {
 		if r.Start.Is4() {
@@ -223,9 +232,11 @@ func (s *connectIPStack) localAddrFor(dst netip.Addr) (netip.Addr, tcpip.Network
 }
 
 func (s *connectIPStack) routeAllowed(dst netip.Addr, proto uint8) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, r := range s.peerRoutes {
+	routesPtr := s.peerRoutesSnap.Load()
+	if routesPtr == nil {
+		return false
+	}
+	for _, r := range *routesPtr {
 		if r.contains(dst, proto) {
 			return true
 		}
@@ -235,9 +246,11 @@ func (s *connectIPStack) routeAllowed(dst netip.Addr, proto uint8) bool {
 
 func (s *connectIPStack) isAssignedDestination(dst netip.Addr) bool {
 	dst = dst.Unmap()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, p := range s.assigned {
+	assignedPtr := s.assignedSnap.Load()
+	if assignedPtr == nil {
+		return false
+	}
+	for _, p := range *assignedPtr {
 		if p.Contains(dst) {
 			return true
 		}
@@ -357,25 +370,27 @@ func (s *connectIPStack) runDatagrams(
 }
 
 func (s *connectIPStack) sendLoop(ctx context.Context, sendFn func([]byte) error) error {
-	var frameBuf []byte
+	frameBuf := make([]byte, 0, s.mtu+16)
 	for ctx.Err() == nil {
 		pkt := s.endpoint.ReadContext(ctx)
 		if pkt == nil {
 			return nil
 		}
-		view := pkt.ToView()
-		raw := view.AsSlice()
-
-		ver, dst, proto, ttl, ok := parseRawIPHeader(raw)
-		if !ok || ttl == 0 || !s.routeAllowed(dst, proto) {
-			view.Release()
-			pkt.DecRef()
-			continue
-		}
 
 		// RFC 9484 Section 6: Context ID = 0 followed by raw IP packet.
+		// Copy directly from pkt.AsSlices() to avoid intermediate pkt.ToView() allocation/copy.
 		frameBuf = appendVarint(frameBuf[:0], ipDatagramContextID)
-		frameBuf = append(frameBuf, raw...)
+		ipStart := len(frameBuf)
+		for _, sl := range pkt.AsSlices() {
+			frameBuf = append(frameBuf, sl...)
+		}
+		pkt.DecRef()
+
+		raw := frameBuf[ipStart:]
+		ver, dst, proto, ttl, ok := parseRawIPHeader(raw)
+		if !ok || ttl == 0 || !s.routeAllowed(dst, proto) {
+			continue
+		}
 
 		err := sendFn(frameBuf)
 		if err != nil {
@@ -384,16 +399,10 @@ func (s *connectIPStack) sendLoop(ctx context.Context, sendFn func([]byte) error
 				if maxIP > 0 {
 					s.injectPacketTooBig(ver, raw, uint32(maxIP))
 				}
-				view.Release()
-				pkt.DecRef()
 				continue
 			}
-			view.Release()
-			pkt.DecRef()
 			return fmt.Errorf("send connect-ip datagram: %w", err)
 		}
-		view.Release()
-		pkt.DecRef()
 	}
 	return nil
 }

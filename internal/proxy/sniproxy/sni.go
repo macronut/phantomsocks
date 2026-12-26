@@ -5,24 +5,29 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/proxy"
 	"github.com/macronut/phantomsocks/internal/tlsutil"
 )
 
+const sniHeaderReadTimeout = 15 * time.Second
+
 // Serve handles reverse-proxy connections by extracting TLS SNI or HTTP Host.
 func Serve(client net.Conn) {
 	defer client.Close()
 
+	_ = client.SetReadDeadline(time.Now().Add(sniHeaderReadTimeout))
 	header, err := proxy.GetHeader(client)
 	if err != nil {
 		slog.Error("SNI proxy read header failed", "client", client.RemoteAddr(), "err", err)
 		return
 	}
+	_ = client.SetReadDeadline(time.Time{})
 
 	var host string
 	var port int
-	if header != nil && header[0] == 0x16 {
+	if len(header) > 0 && header[0] == 0x16 {
 		offset, length, _ := tlsutil.GetSNI(header)
 		if length == 0 {
 			return
@@ -34,16 +39,16 @@ func Serve(client net.Conn) {
 		if length == 0 {
 			return
 		}
-		host = string(header[offset : offset+length])
-		portStart := strings.Index(host, ":")
-		if portStart == -1 {
-			port = 80
-		} else {
-			port, err = strconv.Atoi(host[portStart+1:])
-			if err != nil {
+		rawHost := string(header[offset : offset+length])
+		if h, p, splitErr := net.SplitHostPort(rawHost); splitErr == nil {
+			host = h
+			port, err = strconv.Atoi(p)
+			if err != nil || port < 1 || port > 65535 {
 				return
 			}
-			host = host[:portStart]
+		} else {
+			host = strings.TrimPrefix(strings.TrimSuffix(rawHost, "]"), "[")
+			port = 80
 		}
 		if net.ParseIP(host) != nil {
 			return

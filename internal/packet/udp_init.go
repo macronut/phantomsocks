@@ -3,7 +3,7 @@ package packet
 import (
 	"crypto/rand"
 	"encoding/binary"
-	"math/big"
+	mathrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"strings"
@@ -182,9 +182,5 @@ func randRange(lo, hi int) int {
 	if hi <= lo {
 		return lo
 	}
-	n, err := rand.Int(rand.Reader, big.NewInt(int64(hi-lo+1)))
-	if err != nil {
-		return lo
-	}
-	return lo + int(n.Int64())
+	return lo + mathrand.IntN(hi-lo+1)
 }

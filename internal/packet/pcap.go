@@ -12,6 +12,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"github.com/google/gopacket/pcap"
 
@@ -78,13 +79,13 @@ func (pcapBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, paylo
 }
 
 func pcapWriteEthernetPacket(connInfo *ConnectionInfo, payload []byte, hint uint32, ttl uint8, count int) error {
-	if connInfo.Link == nil || connInfo.sendLink == nil {
+	link, ok := connInfo.Link.(*layers.Ethernet)
+	if !ok || link == nil || connInfo.sendLink == nil {
 		return errors.New("Invalid LinkLayer")
 	}
 
 	tcpLayer := buildModifiedTCP(connInfo, hint, len(connInfo.TCP.Options) > 0)
 	payload, options := applyTCPHints(tcpLayer, payload, hint)
-	link := connInfo.Link.(*layers.Ethernet)
 	outgoingPacket := serializePacketLayers(link, connInfo.IP, tcpLayer, payload, hint, ttl, options)
 
 	for range count {
@@ -185,7 +186,7 @@ func monitorPcapDevice(device string) {
 	const snapLen int32 = 65535
 	const filter = "(ip6[6]==6 and ip6[53]&2==2) or (tcp[13]&2==2)"
 
-	handle, err := pcap.OpenLive(pcapDev, snapLen, true, pcap.BlockForever)
+	handle, err := pcap.OpenLive(pcapDev, snapLen, false, pcap.BlockForever)
 	if err != nil {
 		slog.Error("pcap open live failed", "device", pcapDev, "err", err)
 		return
@@ -209,10 +210,13 @@ func monitorPcapDevice(device string) {
 	defer handshakes.removeMonitor()
 
 	for {
-		data, _, err := handle.ReadPacketData()
+		data, _, err := handle.ZeroCopyReadPacketData()
 		if err != nil {
+			if errors.Is(err, pcap.NextErrorTimeoutExpired) {
+				continue
+			}
 			slog.Error("pcap read packet failed", "device", pcapDev, "err", err)
-			continue
+			return
 		}
 		handleCapturedPcapFrame(linkType, data, writeFrame)
 	}
@@ -244,9 +248,11 @@ func handleCapturedPcapFrame(linkType layers.LinkType, frame []byte, writeFrame 
 	}
 
 	_, clientWin, clientFlowLabel, _, _, _ := w.evaluateSYNACK(pkt.ack, false)
-	var link *layers.Ethernet
+	var link gopacket.LinkLayer
 	if isEthernet {
-		link = invertEthernetHeader(frame)
+		if eth := invertEthernetHeader(frame); eth != nil {
+			link = eth
+		}
 	}
 	w.deliver(pkt.buildClientConnInfo(clientWin, clientFlowLabel, 64, 64, link, writeFrame))
 }

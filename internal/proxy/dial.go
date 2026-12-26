@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	mathrand "math/rand/v2"
 	"net"
+	"net/netip"
 	"strconv"
 	"syscall"
 	"time"
@@ -19,7 +20,10 @@ import (
 	"github.com/macronut/phantomsocks/internal/tlsutil"
 )
 
-var sendWithOption = packet.SendWithOption
+var (
+	sendWithOption       = packet.SendWithOption
+	setIPv6AutoFlowLabel = packet.SetIPv6AutoFlowLabel
+)
 
 // safeMSS returns the segment payload cap for manual splitting/injection
 // when Outbound.MTU is unset (0), without modifying socket TCP_MAXSEG.
@@ -155,6 +159,94 @@ func dialTunnel(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, p
 	})
 }
 
+const happyEyeballsDelay = 250 * time.Millisecond
+
+func staggeredDial[T any](
+	ctx context.Context,
+	candidates []T,
+	dialFn func(context.Context, T) (net.Conn, error),
+) (net.Conn, error) {
+	if len(candidates) == 0 {
+		return nil, errors.New("no dial candidates")
+	}
+	if len(candidates) == 1 {
+		return dialFn(ctx, candidates[0])
+	}
+
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type dialRes struct {
+		conn net.Conn
+		err  error
+	}
+	resCh := make(chan dialRes, len(candidates))
+	launched := 0
+	finished := 0
+	var lastErr error
+
+	launch := func(cand T) {
+		launched++
+		go func() {
+			c, err := dialFn(raceCtx, cand)
+			if err == nil && raceCtx.Err() != nil {
+				_ = c.Close()
+				resCh <- dialRes{err: raceCtx.Err()}
+				return
+			}
+			resCh <- dialRes{conn: c, err: err}
+		}()
+	}
+
+	launch(candidates[0])
+	timer := time.NewTimer(happyEyeballsDelay)
+	defer timer.Stop()
+
+	for finished < len(candidates) {
+		var tickCh <-chan time.Time
+		if launched < len(candidates) {
+			tickCh = timer.C
+		}
+		select {
+		case r := <-resCh:
+			finished++
+			if r.err == nil && r.conn != nil {
+				cancel()
+				// Drain any winner that raced concurrently.
+				go func(rem int) {
+					for range rem {
+						if extra := <-resCh; extra.conn != nil {
+							_ = extra.conn.Close()
+						}
+					}
+				}(launched - finished)
+				return r.conn, nil
+			}
+			lastErr = r.err
+			if launched < len(candidates) {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				launch(candidates[launched])
+				if launched < len(candidates) {
+					timer.Reset(happyEyeballsDelay)
+				}
+			}
+		case <-tickCh:
+			if launched < len(candidates) {
+				launch(candidates[launched])
+				if launched < len(candidates) {
+					timer.Reset(happyEyeballsDelay)
+				}
+			}
+		}
+	}
+	return nil, lastErr
+}
+
 func dialTunnelOnce(outbound *config.Outbound, raddrs []*net.TCPAddr, host string, port int, header []byte, offset, length int) (net.Conn, packet.PacketSender, error) {
 	ep := outbound.TunnelEndpoint()
 	if ep == nil {
@@ -187,30 +279,53 @@ func dialTunnelOnce(outbound *config.Outbound, raddrs []*net.TCPAddr, host strin
 	)
 	raddrIndex := mathrand.IntN(len(raddrs))
 	raddrsLen := len(raddrs)
-	for i := range raddrsLen {
-		raddr := raddrs[(i+raddrIndex)%raddrsLen]
-		ap := netutil.TCPAddrPort(raddr)
-		if !ap.IsValid() || !outbound.TunnelAcceptsAddr(ap.Addr()) {
-			continue
+	if !useTFO && (dualStack || (!useInjection && tcpHint == 0)) && raddrsLen > 1 {
+		var eligible []netip.AddrPort
+		for i := range raddrsLen {
+			ap := netutil.TCPAddrPort(raddrs[(i+raddrIndex)%raddrsLen])
+			if ap.IsValid() && outbound.TunnelAcceptsAddr(ap.Addr()) {
+				eligible = append(eligible, ap)
+			}
 		}
+		if len(eligible) > 0 {
+			ctx := context.Background()
+			var cancel context.CancelFunc
+			if timeout > 0 {
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+			}
+			conn, lastErr = staggeredDial(ctx, eligible, func(dctx context.Context, ap netip.AddrPort) (net.Conn, error) {
+				return ep.DialTCP(dctx, ap)
+			})
+			if cancel != nil {
+				cancel()
+			}
+		}
+	} else {
+		for i := range raddrsLen {
+			raddr := raddrs[(i+raddrIndex)%raddrsLen]
+			ap := netutil.TCPAddrPort(raddr)
+			if !ap.IsValid() || !outbound.TunnelAcceptsAddr(ap.Addr()) {
+				continue
+			}
 
-		ctx := context.Background()
-		var cancel context.CancelFunc
-		if timeout > 0 {
-			ctx, cancel = context.WithTimeout(ctx, timeout)
-		}
-		if useTFO {
-			conn, tfoSent, sender, lastErr = ep.DialTCPFastOpen(ctx, ap, dialCfg, tfoPayload)
-		} else if !dualStack && (useInjection || tcpHint != 0) {
-			conn, sender, lastErr = ep.DialTCPWithSender(ctx, ap, dialCfg)
-		} else {
-			conn, lastErr = ep.DialTCP(ctx, ap)
-		}
-		if cancel != nil {
-			cancel()
-		}
-		if lastErr == nil {
-			break
+			ctx := context.Background()
+			var cancel context.CancelFunc
+			if timeout > 0 {
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+			}
+			if useTFO {
+				conn, tfoSent, sender, lastErr = ep.DialTCPFastOpen(ctx, ap, dialCfg, tfoPayload)
+			} else if !dualStack && (useInjection || tcpHint != 0) {
+				conn, sender, lastErr = ep.DialTCPWithSender(ctx, ap, dialCfg)
+			} else {
+				conn, lastErr = ep.DialTCP(ctx, ap)
+			}
+			if cancel != nil {
+				cancel()
+			}
+			if lastErr == nil {
+				break
+			}
 		}
 	}
 	if conn == nil {
@@ -307,7 +422,7 @@ func writeTunnelPayload(conn net.Conn, header []byte, offset, length int, tcpHin
 	if len(header) == 0 {
 		return nil
 	}
-	if length == 0 || tcpHint&config.TCPHintFrag == 0 {
+	if length == 0 || tcpHint&(config.TCPHintFrag|config.TCPHintRandFlow) == 0 {
 		_, err := conn.Write(header)
 		return err
 	}
@@ -317,7 +432,7 @@ func writeTunnelPayload(conn net.Conn, header []byte, offset, length int, tcpHin
 
 	segOffset := 0
 	cut := min(offset+length/2, len(header))
-	if cut > 4 {
+	if tcpHint&config.TCPHintFrag != 0 && cut > 4 {
 		if _, err := conn.Write(header[:1]); err != nil {
 			return err
 		}
@@ -353,21 +468,52 @@ func dialUserspace(outbound *config.Outbound, raddrs []*net.TCPAddr, host string
 		slog.Debug("dial userspace without host span", "offset", offset, "length", length, "headerLen", headerLen)
 		tcpHint = 0
 	}
+	randFlow := tcpHint&config.TCPHintRandFlow != 0
 
 	var raddr, laddr *net.TCPAddr
 	raddrIndex := mathrand.IntN(len(raddrs))
 	raddrsLen := len(raddrs)
-	for i := range raddrsLen {
-		raddr = raddrs[(i+raddrIndex)%raddrsLen]
-		if device != "" {
-			if laddr, err = netutil.GetLocalTCPAddr(device, raddr.IP.To4() == nil); err != nil {
-				return nil, nil, err
-			}
+	if raddrsLen > 1 && !tfo && !randFlow && outbound.MTU == 0 {
+		ordered := make([]*net.TCPAddr, raddrsLen)
+		for i := range raddrsLen {
+			ordered[i] = raddrs[(i+raddrIndex)%raddrsLen]
 		}
+		ctx := context.Background()
+		var cancel context.CancelFunc
+		if timeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+		}
+		conn, err = staggeredDial(ctx, ordered, func(dctx context.Context, target *net.TCPAddr) (net.Conn, error) {
+			var local *net.TCPAddr
+			if device != "" {
+				var lerr error
+				local, lerr = netutil.GetLocalTCPAddr(device, target.IP.To4() == nil)
+				if lerr != nil {
+					return nil, lerr
+				}
+			}
+			d := net.Dialer{LocalAddr: local, Timeout: timeout}
+			if keepalive {
+				d.KeepAlive = 30 * time.Second
+			}
+			return d.DialContext(dctx, "tcp", target.String())
+		})
+		if cancel != nil {
+			cancel()
+		}
+	} else {
+		for i := range raddrsLen {
+			raddr = raddrs[(i+raddrIndex)%raddrsLen]
+			if device != "" {
+				if laddr, err = netutil.GetLocalTCPAddr(device, raddr.IP.To4() == nil); err != nil {
+					return nil, nil, err
+				}
+			}
 
-		conn, err = packet.DialWithOption(laddr, raddr, 0, int(outbound.MTU), tfo, keepalive, timeout)
-		if err == nil || !netutil.IsNormalError(err) {
-			break
+			conn, err = packet.DialUserspace(laddr, raddr, 0, int(outbound.MTU), tfo, keepalive, randFlow, timeout)
+			if err == nil || !netutil.IsNormalError(err) {
+				break
+			}
 		}
 	}
 
@@ -412,7 +558,14 @@ func dialUserspace(outbound *config.Outbound, raddrs []*net.TCPAddr, host string
 		}
 		tfoLen = min(tfoLen, safeMSS(outbound.MTU), headerLen)
 
-		if _, err = conn.Write(header[:tfoLen]); err != nil {
+		if randFlow {
+			_ = setIPv6AutoFlowLabel(conn, true)
+		}
+		_, err = conn.Write(header[:tfoLen])
+		if randFlow {
+			_ = setIPv6AutoFlowLabel(conn, false)
+		}
+		if err != nil {
 			conn.Close()
 			return nil, nil, err
 		}
@@ -442,29 +595,52 @@ func writeUserspacePayload(conn net.Conn, header []byte, offset, length int, tcp
 		return err
 	}
 
+	randFlow := tcpHint&config.TCPHintRandFlow != 0
+	var flowActive bool
+	nextFlow := func() {
+		if !randFlow {
+			return
+		}
+		flowActive = !flowActive
+		_ = setIPv6AutoFlowLabel(conn, flowActive)
+	}
+	if randFlow {
+		defer func() {
+			if flowActive {
+				_ = setIPv6AutoFlowLabel(conn, false)
+			}
+		}()
+	}
+
 	if tcpHint&config.TCPHintOOB != 0 {
 		segOffset := 0
 		cut := min(offset+length/2, headerLen)
 		oob := []byte{0}
 		var err error
 		if tcpHint&config.TCPHintTTL != 0 && offset >= 0 && offset+2 <= cut {
+			nextFlow()
 			err = sendWithOption(conn, header[:offset], header[offset:offset+2], 0, int(ttl))
 			if err == nil {
+				nextFlow()
 				err = sendWithOption(conn, header[offset+2:cut], oob, 0, 64)
 			}
 			segOffset = cut
 		} else if tcpHint&config.TCPHintFrag != 0 && cut > 1 {
+			nextFlow()
 			if _, err = conn.Write(header[:1]); err == nil {
 				time.Sleep(time.Millisecond)
+				nextFlow()
 				err = sendWithOption(conn, header[1:cut], oob, 0, 0)
 			}
 			segOffset = cut
 		} else if cut > 0 {
+			nextFlow()
 			err = sendWithOption(conn, header[:cut], oob, 0, 0)
 			segOffset = cut
 		}
 
 		if err == nil && segOffset < headerLen {
+			nextFlow()
 			_, err = conn.Write(header[segOffset:])
 		}
 		return err
@@ -474,10 +650,12 @@ func writeUserspacePayload(conn net.Conn, header []byte, offset, length int, tcp
 		fakePayload, cut := netutil.FakePayload(header, offset, length, tcpHint&config.TCPHintRand != 0)
 		fakePayLen := min(len(fakePayload), cut)
 
+		nextFlow()
 		if err := packet.SendWithFakePayload(conn, fakePayload[:fakePayLen], header[:fakePayLen], tcpHint, int(ttl)); err != nil {
 			return err
 		}
 		if fakePayLen < headerLen {
+			nextFlow()
 			if _, err := conn.Write(header[fakePayLen:]); err != nil {
 				return err
 			}
@@ -490,20 +668,38 @@ func writeUserspacePayload(conn net.Conn, header []byte, offset, length int, tcp
 		cut := offset + length/2
 		var err error
 		if cut > 4 {
+			nextFlow()
 			if err = sendWithOption(conn, header[:1], nil, randomFragTOS(), 0); err == nil {
+				nextFlow()
 				err = sendWithOption(conn, header[1:4], nil, randomFragTOS(), 0)
 			}
 			segOffset += 4
 		}
 		if err == nil {
+			nextFlow()
 			err = sendWithOption(conn, header[segOffset:cut], nil, randomFragTOS(), 0)
 		}
 		if err == nil {
+			nextFlow()
 			err = sendWithOption(conn, header[cut:], nil, randomFragTOS(), 0)
 		}
 		return err
 	}
 
+	if randFlow {
+		cut := min(offset+length/2, headerLen)
+		if cut > 0 && cut < headerLen {
+			nextFlow()
+			if _, err := conn.Write(header[:cut]); err != nil {
+				return err
+			}
+			nextFlow()
+			_, err := conn.Write(header[cut:])
+			return err
+		}
+	}
+
+	nextFlow()
 	_, err := conn.Write(header)
 	return err
 }
@@ -726,6 +922,24 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
+func (c *prefixConn) WriteTo(w io.Writer) (int64, error) {
+	var written int64
+	if len(c.prefix) > 0 {
+		n, err := w.Write(c.prefix)
+		written += int64(n)
+		c.prefix = c.prefix[n:]
+		if err != nil {
+			return written, err
+		}
+	}
+	n, err := io.Copy(w, c.Conn)
+	return written + n, err
+}
+
+func (c *prefixConn) ReadFrom(r io.Reader) (int64, error) {
+	return io.Copy(c.Conn, r)
+}
+
 func (c *prefixConn) SyscallConn() (syscall.RawConn, error) {
 	sc, ok := c.Conn.(syscall.Conn)
 	if !ok {
@@ -945,9 +1159,11 @@ func keepUserspace(outbound *config.Outbound, client, conn net.Conn) {
 	errCh := make(chan error, 2)
 
 	go func() {
-		var b [1460]byte
+		bufPtr := netutil.GetCopyBuf()
+		defer netutil.PutCopyBuf(bufPtr)
+		b := *bufPtr
 		for {
-			n, err := client.Read(b[:])
+			n, err := client.Read(b)
 			if err != nil {
 				conn.Close()
 				errCh <- err
@@ -986,9 +1202,11 @@ func keep(outbound *config.Outbound, client, conn net.Conn, sender packet.Packet
 	errCh := make(chan error, 2)
 
 	go func() {
-		var b [1460]byte
+		bufPtr := netutil.GetCopyBuf()
+		defer netutil.PutCopyBuf(bufPtr)
+		b := *bufPtr
 		for {
-			n, err := client.Read(b[:])
+			n, err := client.Read(b)
 			if err != nil {
 				conn.Close()
 				errCh <- err

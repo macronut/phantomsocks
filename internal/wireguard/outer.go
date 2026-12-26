@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/macronut/phantomsocks/internal/packet"
 	"golang.zx2c4.com/wireguard/conn"
@@ -35,6 +36,7 @@ func newOuterBind(address string, dial DialUDP, initOpts packet.UDPOptions) (*ou
 	peer := netip.AddrPortFrom(ip, uint16(port))
 	return &outerBind{
 		peer:     peer,
+		peerEp:   &conn.StdNetEndpoint{AddrPort: peer},
 		dial:     func() (net.Conn, error) { return dial(host, int(port)) },
 		initOpts: initOpts,
 	}, peer, nil
@@ -43,18 +45,20 @@ func newOuterBind(address string, dial DialUDP, initOpts packet.UDPOptions) (*ou
 type outerBind struct {
 	bindDefaults
 	peer     netip.AddrPort
+	peerEp   *conn.StdNetEndpoint
 	dial     func() (net.Conn, error)
 	initOpts packet.UDPOptions
 	mu       sync.Mutex
-	session  *outerSession
+	session  atomic.Pointer[outerSession]
 }
 
 type outerSession struct {
-	send    sync.Mutex
-	mu      sync.Mutex
-	current *datagrams
+	dialMu  sync.Mutex
+	sendMu  sync.Mutex
+	current atomic.Pointer[datagrams]
 	ready   chan struct{}
 	done    chan struct{}
+	closed  atomic.Bool
 }
 
 type datagrams struct{ net.Conn }
@@ -62,19 +66,18 @@ type datagrams struct{ net.Conn }
 func (b *outerBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.session != nil {
+	if b.session.Load() != nil {
 		return nil, 0, conn.ErrBindAlreadyOpen
 	}
 	if port != 0 {
 		return nil, 0, errors.New("outer UDP session cannot bind a fixed port")
 	}
 	s := &outerSession{ready: make(chan struct{}, 1), done: make(chan struct{})}
-	b.session = s
+	b.session.Store(s)
+	peerEp := b.peerEp
 	recv := func(buf [][]byte, sizes []int, peers []conn.Endpoint) (int, error) {
 		for {
-			s.mu.Lock()
-			c := s.current
-			s.mu.Unlock()
+			c := s.current.Load()
 			if c == nil {
 				select {
 				case <-s.done:
@@ -89,7 +92,7 @@ func (b *outerBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 				continue
 			}
 			sizes[0] = n
-			peers[0] = &conn.StdNetEndpoint{AddrPort: b.peer}
+			peers[0] = peerEp
 			return 1, nil
 		}
 	}
@@ -98,29 +101,59 @@ func (b *outerBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 
 // A delayed error from an old reader must not close a replacement session.
 func (s *outerSession) drop(c *datagrams) {
-	s.mu.Lock()
-	if c == nil || s.current != c {
-		s.mu.Unlock()
+	if c == nil {
 		return
 	}
-	s.current = nil
-	s.mu.Unlock()
-	c.Close()
+	if s.current.CompareAndSwap(c, nil) {
+		c.Close()
+	}
 }
 
 func (b *outerBind) Close() error {
 	b.mu.Lock()
-	s := b.session
-	b.session = nil
+	s := b.session.Swap(nil)
 	b.mu.Unlock()
 	if s != nil {
-		s.mu.Lock()
+		s.closed.Store(true)
 		close(s.done)
-		c := s.current
-		s.mu.Unlock()
-		s.drop(c)
+		if c := s.current.Swap(nil); c != nil {
+			c.Close()
+		}
 	}
 	return nil
+}
+
+func (b *outerBind) ensureConn(s *outerSession) (*datagrams, error) {
+	if c := s.current.Load(); c != nil {
+		return c, nil
+	}
+	s.dialMu.Lock()
+	defer s.dialMu.Unlock()
+	if c := s.current.Load(); c != nil {
+		return c, nil
+	}
+	if s.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	socket, err := b.dial()
+	if err != nil {
+		return nil, err
+	}
+	c := &datagrams{socket}
+	if s.closed.Load() {
+		c.Close()
+		return nil, net.ErrClosed
+	}
+	s.current.Store(c)
+	if s.closed.Load() {
+		s.drop(c)
+		return nil, net.ErrClosed
+	}
+	select {
+	case s.ready <- struct{}{}:
+	default:
+	}
+	return c, nil
 }
 
 func (b *outerBind) Send(buf [][]byte, peer conn.Endpoint) error {
@@ -128,43 +161,16 @@ func (b *outerBind) Send(buf [][]byte, peer conn.Endpoint) error {
 	if !ok || dst.AddrPort != b.peer {
 		return conn.ErrWrongEndpointType
 	}
-	b.mu.Lock()
-	s := b.session
-	b.mu.Unlock()
+	s := b.session.Load()
 	if s == nil {
 		return net.ErrClosed
 	}
-	s.send.Lock()
-	defer s.send.Unlock()
-	s.mu.Lock()
-	c := s.current
-	s.mu.Unlock()
-	if c == nil {
-		select {
-		case <-s.done:
-			return net.ErrClosed
-		default:
-		}
-		socket, err := b.dial()
-		if err != nil {
-			return err
-		}
-		c = &datagrams{socket}
-		s.mu.Lock()
-		select {
-		case <-s.done:
-			s.mu.Unlock()
-			c.Close()
-			return net.ErrClosed
-		default:
-			s.current = c
-		}
-		s.mu.Unlock()
-		select {
-		case s.ready <- struct{}{}:
-		default:
-		}
+	c, err := b.ensureConn(s)
+	if err != nil {
+		return err
 	}
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
 	for _, p := range buf {
 		if b.initOpts.Enabled() && isWGInitiation(p) {
 			_ = packet.SendUDPInitPackets(func(d []byte) error {

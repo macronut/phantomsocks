@@ -1,13 +1,14 @@
 package portmap
 
 import (
-	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net"
 	"os/exec"
 	"strings"
+	"time"
 
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/socks5"
 )
 
@@ -26,25 +27,24 @@ func tcpRelay(incoming net.Conn, address, script string) {
 
 	if script != "" {
 		args := strings.Fields(script)
-		cmd := exec.Command(args[0])
-		cmd.Args = args
-		if out, err := cmd.CombinedOutput(); err != nil {
-			slog.Error("portmap script failed", "cmd", cmd.String(), "output", string(out), "err", err)
-			return
+		if len(args) > 0 {
+			cmd := exec.Command(args[0])
+			cmd.Args = args
+			if out, err := cmd.CombinedOutput(); err != nil {
+				slog.Error("portmap script failed", "cmd", cmd.String(), "output", string(out), "err", err)
+				return
+			}
 		}
 	}
 
-	remote, err := net.Dial("tcp", address)
+	remote, err := net.DialTimeout("tcp", address, 10*time.Second)
 	if err != nil {
 		slog.Error("portmap dial failed", "address", address, "err", err)
 		return
 	}
 	defer remote.Close()
 
-	go io.Copy(remote, incoming)
-	if _, err = io.Copy(incoming, remote); err != nil {
-		return
-	}
+	_ = netutil.Relay(incoming, remote)
 }
 
 // ServeTCP forwards inbound TCP connections from listen to one of the comma-separated target addresses.
@@ -80,6 +80,9 @@ func ServeTCP(listen, address, script string) error {
 		}
 	}
 
+	if listen == "" {
+		return nil
+	}
 	var (
 		listener net.Listener
 		err      error

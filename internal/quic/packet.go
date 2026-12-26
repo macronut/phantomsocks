@@ -8,6 +8,21 @@ import (
 	"errors"
 )
 
+var (
+	errNotLongHeader    = errors.New("not long header")
+	errNotInitial       = errors.New("not initial")
+	errShortDCID        = errors.New("short dcid")
+	errShortSCIDLen     = errors.New("short scid len")
+	errShortSCID        = errors.New("short scid")
+	errShortToken       = errors.New("short token")
+	errShortPayload     = errors.New("short payload")
+	errShortCiphertext  = errors.New("short ciphertext")
+	errInitialNotFound  = errors.New("Initial not found")
+	errPadInitial       = errors.New("unable to pad Initial")
+	errInitialTooLarge  = errors.New("rewritten Initial exceeds packet size")
+	errPreserveInitSize = errors.New("unable to preserve Initial packet size")
+)
+
 type initialParse struct {
 	version    uint32
 	dcid       []byte
@@ -37,27 +52,27 @@ func longPacketType(first byte, version uint32) byte {
 
 func parseInitialPacket(data []byte) (*initialParse, error) {
 	if len(data) < 7 || data[0]&0x80 == 0 {
-		return nil, errors.New("not long header")
+		return nil, errNotLongHeader
 	}
 	version := binary.BigEndian.Uint32(data[1:5])
 	if longPacketType(data[0], version) != quicPacketInitial {
-		return nil, errors.New("not initial")
+		return nil, errNotInitial
 	}
 	pos := 5
 	dcidLen := int(data[pos])
 	pos++
 	if pos+dcidLen > len(data) {
-		return nil, errors.New("short dcid")
+		return nil, errShortDCID
 	}
 	dcid := data[pos : pos+dcidLen]
 	pos += dcidLen
 	if pos >= len(data) {
-		return nil, errors.New("short scid len")
+		return nil, errShortSCIDLen
 	}
 	scidLen := int(data[pos])
 	pos++
 	if pos+scidLen > len(data) {
-		return nil, errors.New("short scid")
+		return nil, errShortSCID
 	}
 	scid := data[pos : pos+scidLen]
 	pos += scidLen
@@ -67,7 +82,7 @@ func parseInitialPacket(data []byte) (*initialParse, error) {
 	}
 	pos += n
 	if pos+int(tokenLen) > len(data) {
-		return nil, errors.New("short token")
+		return nil, errShortToken
 	}
 	token := data[pos : pos+int(tokenLen)]
 	pos += int(tokenLen)
@@ -78,7 +93,7 @@ func parseInitialPacket(data []byte) (*initialParse, error) {
 	pos += n
 	pnOffset := pos
 	if pnOffset+int(payloadLen) > len(data) {
-		return nil, errors.New("short payload")
+		return nil, errShortPayload
 	}
 	packetLen := pnOffset + int(payloadLen)
 	return &initialParse{
@@ -92,11 +107,7 @@ func parseInitialPacket(data []byte) (*initialParse, error) {
 	}, nil
 }
 
-func decryptInitialWithExpected(data, key, iv, hp []byte, expected uint64) (plaintext []byte, pn uint64, pnLen int, err error) {
-	pkt, err := parseInitialPacket(data)
-	if err != nil {
-		return nil, 0, 0, err
-	}
+func decryptInitialParsed(data []byte, pkt *initialParse, key, iv, hp []byte, expected uint64) (plaintext []byte, pn uint64, pnLen int, err error) {
 	packet := bytes.Clone(data[:pkt.packetLen])
 	pnLen, err = removeHeaderProtection(packet, pkt.pnOffset, hp)
 	if err != nil {
@@ -104,7 +115,7 @@ func decryptInitialWithExpected(data, key, iv, hp []byte, expected uint64) (plai
 	}
 	headerEnd := pkt.pnOffset + pnLen
 	if headerEnd+pkt.payloadLen-pnLen > len(packet) {
-		return nil, 0, 0, errors.New("short ciphertext")
+		return nil, 0, 0, errShortCiphertext
 	}
 	pn = decodePacketNumber(packet, pkt.pnOffset, pnLen, expected)
 	aad := packet[:headerEnd]
@@ -122,6 +133,14 @@ func decryptInitialWithExpected(data, key, iv, hp []byte, expected uint64) (plai
 		return nil, 0, 0, err
 	}
 	return plaintext, pn, pnLen, nil
+}
+
+func decryptInitialWithExpected(data, key, iv, hp []byte, expected uint64) (plaintext []byte, pn uint64, pnLen int, err error) {
+	pkt, err := parseInitialPacket(data)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return decryptInitialParsed(data, pkt, key, iv, hp, expected)
 }
 
 func decryptInitial(data, key, iv, hp []byte) (plaintext []byte, pn uint64, err error) {
@@ -175,20 +194,20 @@ func encryptInitial(version uint32, dcid, scid, token []byte, pn uint64, plainte
 
 func longPacketEnd(data []byte) (packetType byte, end int, err error) {
 	if len(data) < 7 || data[0]&0x80 == 0 {
-		return 0, 0, errors.New("not long header")
+		return 0, 0, errNotLongHeader
 	}
 	version := binary.BigEndian.Uint32(data[1:5])
 	pos := 5
 	dcidLen := int(data[pos])
 	pos++
 	if dcidLen > 20 || pos+dcidLen >= len(data) {
-		return 0, 0, errors.New("short dcid")
+		return 0, 0, errShortDCID
 	}
 	pos += dcidLen
 	scidLen := int(data[pos])
 	pos++
 	if scidLen > 20 || pos+scidLen > len(data) {
-		return 0, 0, errors.New("short scid")
+		return 0, 0, errShortSCID
 	}
 	pos += scidLen
 	if version == 0 {
@@ -205,7 +224,7 @@ func longPacketEnd(data []byte) (packetType byte, end int, err error) {
 		}
 		pos += n
 		if tokenLen > uint64(len(data)-pos) {
-			return 0, 0, errors.New("short token")
+			return 0, 0, errShortToken
 		}
 		pos += int(tokenLen)
 	}
@@ -215,7 +234,7 @@ func longPacketEnd(data []byte) (packetType byte, end int, err error) {
 	}
 	pos += n
 	if payloadLen > uint64(len(data)-pos) {
-		return 0, 0, errors.New("short payload")
+		return 0, 0, errShortPayload
 	}
 	return packetType, pos + int(payloadLen), nil
 }
@@ -223,7 +242,7 @@ func longPacketEnd(data []byte) (packetType byte, end int, err error) {
 func locateInitial(data []byte) (prefix, packet, suffix []byte, retry bool, err error) {
 	for off := 0; off < len(data); {
 		if data[off]&0x80 == 0 {
-			return nil, nil, nil, false, errors.New("Initial not found")
+			return nil, nil, nil, false, errInitialNotFound
 		}
 		packetType, end, err := longPacketEnd(data[off:])
 		if err != nil {
@@ -238,48 +257,81 @@ func locateInitial(data []byte) (prefix, packet, suffix []byte, retry bool, err 
 		}
 		off = end
 	}
-	return nil, nil, nil, false, errors.New("Initial not found")
+	return nil, nil, nil, false, errInitialNotFound
+}
+
+func varintEncodedLen(v uint64) int {
+	switch {
+	case v <= 63:
+		return 1
+	case v <= 16383:
+		return 2
+	case v <= 1073741823:
+		return 4
+	default:
+		return 8
+	}
+}
+
+func initialPacketSize(pkt *initialParse, pnLen, plainLen int) int {
+	payloadLen := pnLen + plainLen + 16
+	headerPrefix := 7 + len(pkt.dcid) + len(pkt.scid) + varintEncodedLen(uint64(len(pkt.token))) + len(pkt.token)
+	return headerPrefix + varintEncodedLen(uint64(payloadLen)) + payloadLen
 }
 
 func encryptPaddedInitial(pkt *initialParse, pn uint64, pnLen int, plaintext, key, iv, hp []byte, otherDatagramBytes int) ([]byte, error) {
+	if pnLen < 1 || pnLen > 4 {
+		pnLen = packetNumberLen(pn)
+	}
 	padding := 0
 	for range 3 {
-		padded := make([]byte, len(plaintext)+padding)
-		copy(padded, plaintext)
-		encrypted, err := encryptInitialWithPNLen(
-			pkt.version, pkt.dcid, pkt.scid, pkt.token, pn, pnLen, padded, key, iv, hp,
-		)
-		if err != nil {
-			return nil, err
-		}
-		missing := MinimumInitialDatagramSize - otherDatagramBytes - len(encrypted)
+		size := initialPacketSize(pkt, pnLen, len(plaintext)+padding)
+		missing := MinimumInitialDatagramSize - otherDatagramBytes - size
 		if missing <= 0 {
-			return encrypted, nil
+			break
 		}
 		padding += missing
 	}
-	return nil, errors.New("unable to pad Initial")
+	if initialPacketSize(pkt, pnLen, len(plaintext)+padding)+otherDatagramBytes < MinimumInitialDatagramSize {
+		return nil, errPadInitial
+	}
+	buf := plaintext
+	if padding > 0 {
+		buf = make([]byte, len(plaintext)+padding)
+		copy(buf, plaintext)
+	}
+	return encryptInitialWithPNLen(
+		pkt.version, pkt.dcid, pkt.scid, pkt.token, pn, pnLen, buf, key, iv, hp,
+	)
 }
 
 func encryptInitialToPacketSize(pkt *initialParse, pn uint64, pnLen int, plaintext, key, iv, hp []byte, targetSize int) ([]byte, error) {
+	if pnLen < 1 || pnLen > 4 {
+		pnLen = packetNumberLen(pn)
+	}
 	padding := 0
+	matched := false
 	for range 8 {
-		padded := make([]byte, len(plaintext)+padding)
-		copy(padded, plaintext)
-		encrypted, err := encryptInitialWithPNLen(
-			pkt.version, pkt.dcid, pkt.scid, pkt.token, pn, pnLen, padded, key, iv, hp,
-		)
-		if err != nil {
-			return nil, err
+		size := initialPacketSize(pkt, pnLen, len(plaintext)+padding)
+		if size == targetSize {
+			matched = true
+			break
 		}
-		if len(encrypted) == targetSize {
-			return encrypted, nil
-		}
-		adjustment := targetSize - len(encrypted)
+		adjustment := targetSize - size
 		if padding+adjustment < 0 {
-			return nil, errors.New("rewritten Initial exceeds packet size")
+			return nil, errInitialTooLarge
 		}
 		padding += adjustment
 	}
-	return nil, errors.New("unable to preserve Initial packet size")
+	if !matched {
+		return nil, errPreserveInitSize
+	}
+	buf := plaintext
+	if padding > 0 {
+		buf = make([]byte, len(plaintext)+padding)
+		copy(buf, plaintext)
+	}
+	return encryptInitialWithPNLen(
+		pkt.version, pkt.dcid, pkt.scid, pkt.token, pn, pnLen, buf, key, iv, hp,
+	)
 }

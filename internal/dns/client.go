@@ -288,14 +288,32 @@ func LookupHTTPS(request []byte, u *url.URL, serverName string) ([]byte, error) 
 	})
 }
 
+func readDoHResponse(resp *http.Response) ([]byte, error) {
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("DoH unexpected status: %s", resp.Status)
+	}
+	const maxDNSWire = 0xFFFF
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDNSWire+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxDNSWire {
+		return nil, fmt.Errorf("DoH response exceeds %d bytes", maxDNSWire)
+	}
+	return body, nil
+}
+
 func lookupHTTPS(request []byte, u *url.URL, tlsConfig *tls.Config) ([]byte, error) {
+	tr := &http.Transport{
+		TLSClientConfig:   tlsConfig,
+		ForceAttemptHTTP2: true,
+		DisableKeepAlives: true,
+	}
+	defer tr.CloseIdleConnections()
+
 	client := &http.Client{
-		Timeout: dnsDialTimeout,
-		Transport: &http.Transport{
-			TLSClientConfig:   tlsConfig,
-			ForceAttemptHTTP2: true,
-			DisableKeepAlives: true,
-		},
+		Timeout:   dnsDialTimeout,
+		Transport: tr,
 	}
 
 	endpoint := fmt.Sprintf("https://%s%s", u.Host, u.Path)
@@ -313,12 +331,7 @@ func lookupHTTPS(request []byte, u *url.URL, tlsConfig *tls.Config) ([]byte, err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-
-	return body, nil
+	return readDoHResponse(resp)
 }
 
 // LookupTFO sends a DNS request over TCP Fast Open using dialFn.

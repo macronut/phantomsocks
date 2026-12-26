@@ -5,7 +5,6 @@ package dns
 import (
 	"context"
 	"crypto/tls"
-	"io"
 	"net/http"
 	"sync"
 
@@ -104,5 +103,5 @@ func (u *Upstream) lookupHTTPS3(request []byte, dialers *Dialers) ([]byte, error
 	}
 	defer resp.Body.Close()
 
-	return io.ReadAll(resp.Body)
+	return readDoHResponse(resp)
 }

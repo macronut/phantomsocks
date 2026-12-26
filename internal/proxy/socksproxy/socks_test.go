@@ -114,3 +114,14 @@ func TestSOCKSProxyRejectsFailedHandshake(t *testing.T) {
 		t.Fatalf("bad rejection: %x", conn.written.Bytes())
 	}
 }
+
+func TestServeSOCKS4MissingNullTerminator(t *testing.T) {
+	// VER=4, CMD=1, PORT=443, IP=0.0.0.1, UserID="abc" (no terminating null byte).
+	req := []byte{0x04, 0x01, 0x01, 0xbb, 0x00, 0x00, 0x00, 0x01, 'a', 'b', 'c'}
+	conn := &testConn{Reader: bytes.NewReader(req)}
+	Serve(conn)
+	got := conn.written.Bytes()
+	if len(got) < 2 || got[0] != 0 || got[1] != 91 {
+		t.Fatalf("expected SOCKS4 reject (0, 91), got %x", got)
+	}
+}

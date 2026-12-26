@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/control"
@@ -61,7 +62,7 @@ var (
 	running      bool
 	activeConfig config.ServiceConfig
 	activeTUN    tunCloser
-	activeBridge packetBridge
+	activeBridge atomic.Pointer[packetBridge]
 
 	logMu      sync.RWMutex
 	logHandler LogHandler
@@ -240,7 +241,7 @@ func Start(configJSON, workDir string, tunFD, mtu int, dnsAddr string) error {
 
 	activeConfig = cfg
 	activeTUN = srv
-	activeBridge = nil
+	activeBridge.Store(nil)
 	running = true
 	slog.Info("mobile service started", "mode", "fd", "mtu", mtu, "dns", dnsAddr)
 	return nil
@@ -298,7 +299,7 @@ func StartPacketTunnel(configJSON, workDir string, mtu int, dnsAddr string, writ
 
 	activeConfig = cfg
 	activeTUN = bridge
-	activeBridge = bridge
+	activeBridge.Store(&bridge)
 	running = true
 	slog.Info("mobile service started", "mode", "packet-flow", "mtu", mtu, "dns", dnsAddr)
 	return nil
@@ -307,19 +308,16 @@ func StartPacketTunnel(configJSON, workDir string, mtu int, dnsAddr string, writ
 // WritePacket injects a single raw L3 IPv4/IPv6 packet (for example from
 // Apple's NEPacketTunnelFlow.readPackets) into the running packet-flow stack.
 func WritePacket(packet []byte) error {
-	mu.Lock()
-	bridge := activeBridge
-	mu.Unlock()
-
-	if bridge == nil {
+	bp := activeBridge.Load()
+	if bp == nil || *bp == nil {
 		return ErrNotRunning
 	}
-	return bridge.InjectInbound(packet)
+	return (*bp).InjectInbound(packet)
 }
 
 func applyDefaultMemoryLimit() {
 	if runtime.GOOS == "ios" {
-		debug.SetGCPercent(20)
+		debug.SetGCPercent(50)
 		debug.SetMemoryLimit(defaultIOSMemoryLimitBytes)
 		return
 	}
@@ -335,12 +333,12 @@ func Stop() error {
 		return nil
 	}
 
+	activeBridge.Store(nil)
 	var closeErr error
 	if activeTUN != nil {
 		closeErr = activeTUN.Close()
 		activeTUN = nil
 	}
-	activeBridge = nil
 	config.Reset()
 	activeConfig = config.ServiceConfig{}
 	running = false
@@ -477,7 +475,7 @@ func applyConfigLocked(cfg config.ServiceConfig) error {
 			return fmt.Errorf("invalid vaddrprefix %q: %w", cfg.VirtualAddrPrefix, err)
 		}
 	} else {
-		dns.VirtualAddrPrefix = dns.DefaultVirtualAddrPrefix
+		_ = dns.SetVirtualAddrPrefix(dns.DefaultVirtualAddrPrefix.String())
 	}
 	config.Reset()
 	config.CreateDNS(cfg.DNS)

@@ -2,7 +2,6 @@ package httpproxy
 
 import (
 	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -12,11 +11,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/dns"
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/proxy"
-	"github.com/macronut/phantomsocks/internal/quic"
 )
 
 const connectUDPPrefix = "/.well-known/masque/udp/"
@@ -82,12 +82,7 @@ func writeHTTPError(w io.Writer, status int, text string) {
 	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status, text)
 }
 
-func serveConnectUDP(client net.Conn, initial []byte) {
-	br := bufio.NewReader(io.MultiReader(bytes.NewReader(initial), client))
-	req, err := http.ReadRequest(br)
-	if err != nil {
-		return
-	}
+func serveConnectUDPRequest(client net.Conn, br *bufio.Reader, req *http.Request) {
 	_ = req.Body.Close()
 
 	if !proxy.HeaderContainsToken(req.Header.Values("Connection"), "upgrade") ||
@@ -118,40 +113,51 @@ func serveConnectUDP(client net.Conn, initial []byte) {
 	}
 
 	capsuleConn := proxy.NewCapsuleConnectUDPConn(client, br, client.RemoteAddr())
-	done := make(chan struct{}, 2)
+	const connectUDPIdleTimeout = 2 * time.Minute
+	clientDL := netutil.NewDeadlineThrottler(connectUDPIdleTimeout)
+	upstreamDL := netutil.NewDeadlineThrottler(connectUDPIdleTimeout)
+	_ = clientDL.ForceRead(client)
+	_ = upstreamDL.ForceRead(upstream)
 
-	// Client DATAGRAM capsules -> upstream UDP.
-	go func() {
-		defer func() { done <- struct{}{} }()
-		buf := make([]byte, quic.UDPPacketSize+1500)
-		for {
-			n, err := capsuleConn.Read(buf)
-			if err != nil {
-				return
-			}
-			if _, err := upstream.Write(buf[:n]); err != nil {
-				return
-			}
-		}
-	}()
+	done := make(chan struct{}, 1)
 
 	// Upstream UDP -> client DATAGRAM capsules.
 	go func() {
-		defer func() { done <- struct{}{} }()
-		buf := make([]byte, quic.UDPPacketSize+1500)
+		defer func() {
+			_ = client.Close()
+			done <- struct{}{}
+		}()
+		bufPtr := netutil.GetUDPBuf()
+		defer netutil.PutUDPBuf(bufPtr)
+		buf := *bufPtr
 		for {
 			n, err := upstream.Read(buf)
 			if err != nil {
 				return
 			}
-			reply := buf[:n]
-			if _, err := capsuleConn.Write(reply); err != nil {
+			_ = upstreamDL.RefreshRead(upstream)
+			_ = clientDL.RefreshRead(client)
+			if _, err := capsuleConn.Write(buf[:n]); err != nil {
 				return
 			}
 		}
 	}()
 
-	<-done
+	// Client DATAGRAM capsules -> upstream UDP (on caller goroutine).
+	bufPtr := netutil.GetUDPBuf()
+	buf := *bufPtr
+	for {
+		n, err := capsuleConn.Read(buf)
+		if err != nil {
+			break
+		}
+		_ = clientDL.RefreshRead(client)
+		_ = upstreamDL.RefreshRead(upstream)
+		if _, err := upstream.Write(buf[:n]); err != nil {
+			break
+		}
+	}
+	netutil.PutUDPBuf(bufPtr)
 	_ = upstream.Close()
 	_ = client.Close()
 	<-done

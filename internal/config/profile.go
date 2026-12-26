@@ -135,6 +135,14 @@ func LoadProfile(filename string) error {
 	}
 	defer conf.Close()
 
+	profileLoadMu.Lock()
+	defer profileLoadMu.Unlock()
+
+	if DefaultProfile == nil {
+		DefaultProfile = new(Profile)
+	}
+	staged := DefaultProfile.clone()
+
 	scanner := bufio.NewScanner(conf)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxProfileLineBytes)
 	currentOutbound := DefaultOutbound
@@ -155,7 +163,7 @@ func LoadProfile(filename string) error {
 			continue
 		}
 		if hasEq {
-			if err := applyProfileAssignment(line, l, key, val, currentOutbound); err != nil {
+			if err := applyProfileAssignment(staged, line, l, key, val, currentOutbound); err != nil {
 				return err
 			}
 			continue
@@ -172,7 +180,7 @@ func LoadProfile(filename string) error {
 			}
 			continue
 		}
-		addProfileRoute(key, currentOutbound)
+		addProfileRoute(staged, key, currentOutbound)
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -180,12 +188,13 @@ func LoadProfile(filename string) error {
 		return err
 	}
 
-	slices.SortStableFunc(DefaultProfile.IPv4Ranges, func(a, b ipv4Range) int {
+	slices.SortStableFunc(staged.IPv4Ranges, func(a, b ipv4Range) int {
 		return cmp.Compare(a.start, b.start)
 	})
-	slices.SortStableFunc(DefaultProfile.IPv6Ranges, func(a, b ipv6Range) int {
+	slices.SortStableFunc(staged.IPv6Ranges, func(a, b ipv6Range) int {
 		return cmp.Compare(a.start, b.start)
 	})
+	DefaultProfile.replaceFrom(staged)
 
 	slog.Info("loaded profile", "file", filename)
 	return nil
@@ -200,7 +209,7 @@ func oversizedRule(name, filename string) bool {
 	return true
 }
 
-func applyProfileAssignment(line, entry, key, val string, currentOutbound *Outbound) error {
+func applyProfileAssignment(p *Profile, line, entry, key, val string, currentOutbound *Outbound) error {
 	switch {
 	case key == "dns-min-ttl":
 		slog.Debug("profile dns-min-ttl", "line", line)
@@ -234,19 +243,19 @@ func applyProfileAssignment(line, entry, key, val string, currentOutbound *Outbo
 		if records := dns.LoadCache(quote); records != nil {
 			dns.StoreCache(key, records)
 		}
-		if outbound, ok := DefaultProfile.domainMap[quote]; ok {
-			DefaultProfile.setDomain(key, outbound)
+		if outbound, ok := p.domainMap[quote]; ok {
+			p.setDomain(key, outbound)
 		}
 	default:
-		addProfileRecords(key, val, currentOutbound)
+		addProfileRecords(p, key, val, currentOutbound)
 	}
 	return nil
 }
 
-func addProfileRecords(key, val string, currentOutbound *Outbound) {
+func addProfileRecords(p *Profile, key, val string, currentOutbound *Outbound) {
 	ip := net.ParseIP(key)
 	records := new(dns.Records)
-	if currentOutbound.Hints.IP&IPHintFakeIP != 0 {
+	if currentOutbound != nil && currentOutbound.Hints.IP&IPHintFakeIP != 0 {
 		records.Index = AddDNSLie(key, currentOutbound)
 		records.ALPN = currentOutbound.Hints.HTTP & HTTPHintALPN
 	}
@@ -292,13 +301,13 @@ func addProfileRecords(key, val string, currentOutbound *Outbound) {
 	if ip != nil {
 		target = ip.String()
 	}
-	DefaultProfile.setDomain(target, currentOutbound)
+	p.setDomain(target, currentOutbound)
 	dns.StoreCache(target, records)
 }
 
-func addProfileRoute(key string, currentOutbound *Outbound) {
+func addProfileRoute(p *Profile, key string, currentOutbound *Outbound) {
 	if addr, err := net.ResolveTCPAddr("tcp", key); err == nil {
-		DefaultProfile.setDomain(addr.String(), currentOutbound)
+		p.setDomain(addr.String(), currentOutbound)
 		return
 	}
 
@@ -306,28 +315,28 @@ func addProfileRoute(key string, currentOutbound *Outbound) {
 		if prefix.Addr().Is4() {
 			length := uint32(1) << (32 - prefix.Bits())
 			start := binary.BigEndian.Uint32(prefix.Masked().Addr().AsSlice())
-			DefaultProfile.IPv4Ranges = append(
-				DefaultProfile.IPv4Ranges,
+			p.IPv4Ranges = append(
+				p.IPv4Ranges,
 				ipv4Range{start: start, end: start + length, outbound: currentOutbound},
 			)
 		} else if prefix.Addr().Is6() {
 			// The fast range index below only stores the upper 64 bits.
 			if bits := prefix.Bits(); bits > 64 {
-				if DefaultProfile.longIPv6 == nil {
-					DefaultProfile.longIPv6 = make(map[netip.Prefix]*Outbound)
+				if p.longIPv6 == nil {
+					p.longIPv6 = make(map[netip.Prefix]*Outbound)
 				}
-				DefaultProfile.longIPv6[prefix.Masked()] = currentOutbound
-				if !slices.Contains(DefaultProfile.longIPv6Bits, bits) {
-					DefaultProfile.longIPv6Bits = append(DefaultProfile.longIPv6Bits, bits)
-					slices.Sort(DefaultProfile.longIPv6Bits)
-					slices.Reverse(DefaultProfile.longIPv6Bits)
+				p.longIPv6[prefix.Masked()] = currentOutbound
+				if !slices.Contains(p.longIPv6Bits, bits) {
+					p.longIPv6Bits = append(p.longIPv6Bits, bits)
+					slices.Sort(p.longIPv6Bits)
+					slices.Reverse(p.longIPv6Bits)
 				}
 				return
 			}
 			length := uint64(1) << (64 - prefix.Bits())
 			start := binary.BigEndian.Uint64(prefix.Masked().Addr().AsSlice()[:16])
-			DefaultProfile.IPv6Ranges = append(
-				DefaultProfile.IPv6Ranges,
+			p.IPv6Ranges = append(
+				p.IPv6Ranges,
 				ipv6Range{start: start, end: start + length, outbound: currentOutbound},
 			)
 		}
@@ -335,15 +344,15 @@ func addProfileRoute(key string, currentOutbound *Outbound) {
 	}
 
 	if ip := net.ParseIP(key); ip != nil {
-		DefaultProfile.setDomain(ip.String(), currentOutbound)
+		p.setDomain(ip.String(), currentOutbound)
 		return
 	}
 
-	if currentOutbound.DNS != nil || currentOutbound.Protocol != 0 || currentOutbound.UsesTunnel() {
-		DefaultProfile.setDomain(key, currentOutbound)
+	if currentOutbound != nil && (currentOutbound.DNS != nil || currentOutbound.Protocol != 0 || currentOutbound.UsesTunnel()) {
+		p.setDomain(key, currentOutbound)
 		dns.StoreCache(key, new(dns.Records))
 	} else {
-		DefaultProfile.setDomain(key, nil)
+		p.setDomain(key, nil)
 	}
 }
 

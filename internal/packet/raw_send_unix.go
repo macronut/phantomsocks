@@ -5,6 +5,7 @@ package packet
 import (
 	"fmt"
 	"net"
+	"sync"
 	"syscall"
 
 	"github.com/google/gopacket"
@@ -12,15 +13,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var ipv6ZoneIDCache sync.Map // map[string]uint32
+
 func resolveIPv6ZoneID(zone string) uint32 {
 	if zone == "" {
 		return 0
+	}
+	if cached, ok := ipv6ZoneIDCache.Load(zone); ok {
+		return cached.(uint32)
 	}
 	iface, err := net.InterfaceByName(zone)
 	if err != nil {
 		return 0
 	}
-	return uint32(iface.Index)
+	id := uint32(iface.Index)
+	ipv6ZoneIDCache.Store(zone, id)
+	return id
 }
 
 func sendRawIPv4Packet(network string, laddr, raddr net.IP, setTTL bool, ttl uint8, payload []byte, count int) error {
@@ -130,7 +138,8 @@ func sendRawIPTCP(
 	options gopacket.SerializeOptions,
 	count int,
 ) error {
-	buffer := gopacket.NewSerializeBuffer()
+	buffer := getSerializeBuffer()
+	defer putSerializeBuffer(buffer)
 	tcpLayer.SetNetworkLayerForChecksum(ipLayer)
 	if err := gopacket.SerializeLayers(buffer, options, tcpLayer, gopacket.Payload(payload)); err != nil {
 		return err
@@ -147,7 +156,8 @@ func sendRawIPUDP(laddr, raddr *net.UDPAddr, payload []byte, ttl uint8) error {
 		DstPort: layers.UDPPort(raddr.Port),
 	}
 
-	buffer := gopacket.NewSerializeBuffer()
+	buffer := getSerializeBuffer()
+	defer putSerializeBuffer(buffer)
 	options := gopacket.SerializeOptions{
 		FixLengths:       true,
 		ComputeChecksums: true,

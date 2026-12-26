@@ -29,12 +29,13 @@ const (
 	h2WindowUpdateThreshold uint32 = 1 << 20
 )
 
-// h2StreamPipe is a bounded-by-HTTP/2-flow-control byte buffer connecting the
-// HTTP/2 frame reader loop to readCapsules.
+// h2StreamPipe is a bounded-by-HTTP/2-flow-control chunked byte queue connecting the
+// HTTP/2 frame reader loop to readCapsules without retaining multi-MiB backing buffers.
 type h2StreamPipe struct {
 	mu     sync.Mutex
 	cond   *sync.Cond
-	buf    bytes.Buffer
+	chunks [][]byte
+	head   int
 	closed bool
 	err    error
 }
@@ -46,12 +47,16 @@ func newH2StreamPipe() *h2StreamPipe {
 }
 
 func (p *h2StreamPipe) push(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	cp := bytes.Clone(data)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return net.ErrClosed
 	}
-	_, _ = p.buf.Write(data)
+	p.chunks = append(p.chunks, cp)
 	p.cond.Signal()
 	return nil
 }
@@ -69,7 +74,7 @@ func (p *h2StreamPipe) closeWithError(err error) {
 func (p *h2StreamPipe) Read(dst []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for p.buf.Len() == 0 {
+	for len(p.chunks) == 0 {
 		if p.closed {
 			if p.err != nil {
 				return 0, p.err
@@ -78,7 +83,22 @@ func (p *h2StreamPipe) Read(dst []byte) (int, error) {
 		}
 		p.cond.Wait()
 	}
-	return p.buf.Read(dst)
+	n := 0
+	for len(p.chunks) > 0 && n < len(dst) {
+		cur := p.chunks[0][p.head:]
+		copied := copy(dst[n:], cur)
+		n += copied
+		p.head += copied
+		if p.head >= len(p.chunks[0]) {
+			p.chunks[0] = nil
+			p.chunks = p.chunks[1:]
+			p.head = 0
+		}
+	}
+	if len(p.chunks) == 0 {
+		p.chunks = p.chunks[:0]
+	}
+	return n, nil
 }
 
 type h2Frames struct {
@@ -108,6 +128,9 @@ type h2ConnectIPStream struct {
 	winMu              sync.Mutex
 	connRecvConsumed   uint32
 	streamRecvConsumed uint32
+	pendingConnWin     uint32
+	pendingStreamWin   uint32
+	winUpdating        bool
 
 	pingMu    sync.Mutex
 	pingAckCh chan [8]byte
@@ -130,6 +153,7 @@ func openH2ConnectIPStream(
 	br := bufio.NewReaderSize(tlsConn, 32*1024)
 	fr := http2.NewFramer(bw, br)
 	fr.SetMaxReadFrameSize(1 << 20)
+	fr.SetReuseFrames()
 	fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 
 	s := &h2ConnectIPStream{
@@ -424,29 +448,61 @@ func (s *h2ConnectIPStream) consumeRecvWindow(connDelta, streamDelta uint32) {
 	s.winMu.Lock()
 	s.connRecvConsumed += connDelta
 	s.streamRecvConsumed += streamDelta
-	var sendConn, sendStream uint32
 	if s.connRecvConsumed >= h2WindowUpdateThreshold {
-		sendConn = s.connRecvConsumed
+		s.pendingConnWin += s.connRecvConsumed
 		s.connRecvConsumed = 0
 	}
 	if s.streamRecvConsumed >= h2WindowUpdateThreshold {
-		sendStream = s.streamRecvConsumed
+		s.pendingStreamWin += s.streamRecvConsumed
 		s.streamRecvConsumed = 0
+	}
+	shouldStart := !s.winUpdating && (s.pendingConnWin > 0 || s.pendingStreamWin > 0)
+	if shouldStart {
+		s.winUpdating = true
 	}
 	s.winMu.Unlock()
 
-	if sendConn == 0 && sendStream == 0 {
+	if !shouldStart {
 		return
 	}
-	s.writeMu.Lock()
-	if sendConn > 0 {
-		_ = s.fr.WriteWindowUpdate(0, sendConn)
+	go s.flushWindowUpdates()
+}
+
+func (s *h2ConnectIPStream) flushWindowUpdates() {
+	for {
+		select {
+		case <-s.done:
+			s.winMu.Lock()
+			s.pendingConnWin = 0
+			s.pendingStreamWin = 0
+			s.winUpdating = false
+			s.winMu.Unlock()
+			return
+		default:
+		}
+
+		s.winMu.Lock()
+		connInc := s.pendingConnWin
+		streamInc := s.pendingStreamWin
+		s.pendingConnWin = 0
+		s.pendingStreamWin = 0
+		if connInc == 0 && streamInc == 0 {
+			s.winUpdating = false
+			s.winMu.Unlock()
+			return
+		}
+		s.winMu.Unlock()
+
+		s.writeMu.Lock()
+		if connInc > 0 {
+			_ = s.fr.WriteWindowUpdate(0, connInc)
+		}
+		if streamInc > 0 {
+			_ = s.fr.WriteWindowUpdate(h2ConnectIPStreamID, streamInc)
+		}
+		_ = s.bw.Flush()
+		s.writeMu.Unlock()
 	}
-	if sendStream > 0 {
-		_ = s.fr.WriteWindowUpdate(h2ConnectIPStreamID, sendStream)
-	}
-	_ = s.bw.Flush()
-	s.writeMu.Unlock()
 }
 
 func (s *h2ConnectIPStream) readLoop() {

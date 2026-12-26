@@ -17,19 +17,20 @@ func TestBuildLinuxRandFlowIPv6Segment(t *testing.T) {
 	raddr := &net.TCPAddr{IP: net.ParseIP("2001:db8::20"), Port: 443}
 	payload := []byte("hello-linux-randflow")
 
-	raw1, err := buildLinuxRandFlowIPv6Segment(laddr, raddr, 1000, 2000, true, 0x12345678, 0, payload)
+	var tracker RandFlowTracker
+	raw1, err := buildLinuxRandFlowIPv6Segment(laddr, raddr, 1000, 2000, true, 0x12345678, 0, tracker.NextFlowLabel(), payload)
 	if err != nil {
 		t.Fatalf("buildLinuxRandFlowIPv6Segment #1: %v", err)
 	}
-	raw2, err := buildLinuxRandFlowIPv6Segment(laddr, raddr, 1000, 2000, true, 0x12345678, 64, payload)
+	raw2, err := buildLinuxRandFlowIPv6Segment(laddr, raddr, 1000, 2000, true, 0x12345678, 64, tracker.NextFlowLabel(), payload)
 	if err != nil {
 		t.Fatalf("buildLinuxRandFlowIPv6Segment #2: %v", err)
 	}
 
 	fl1 := binary.BigEndian.Uint32(raw1[0:4]) & 0x000fffff
 	fl2 := binary.BigEndian.Uint32(raw2[0:4]) & 0x000fffff
-	if fl1 == 0 || fl2 == 0 {
-		t.Fatalf("expected non-zero FlowLabels, got %#x and %#x", fl1, fl2)
+	if fl1 == 0 || fl2 == 0 || fl1 == fl2 {
+		t.Fatalf("expected distinct non-zero FlowLabels, got %#x and %#x", fl1, fl2)
 	}
 
 	pkt := gopacket.NewPacket(raw1, layers.LayerTypeIPv6, gopacket.Default)

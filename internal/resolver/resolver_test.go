@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/dns"
@@ -233,5 +234,87 @@ example.com
 	}
 	if got := initialDatagrams.Load(); got < 2 {
 		t.Fatalf("expected fragmented QUIC Initial (>=2 datagrams), server received %d", got)
+	}
+}
+
+func TestNSLookupExpiredNODATAUsesFallback(t *testing.T) {
+	origCache := dns.Cache
+	dns.CacheMutex.Lock()
+	dns.Cache = make(map[string]*dns.Records)
+	dns.CacheMutex.Unlock()
+	t.Cleanup(func() {
+		dns.CacheMutex.Lock()
+		dns.Cache = origCache
+		dns.CacheMutex.Unlock()
+	})
+
+	// Start a local UDP DNS server returning NODATA (ANCOUNT=0).
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			resp := make([]byte, n)
+			copy(resp, buf[:n])
+			resp[2] |= 0x80 // QR=1
+			resp[6], resp[7] = 0, 0
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	const domain = "nodata-fallback.example"
+	stale := &dns.Records{
+		IPv4Hint: &dns.RecordAddresses{
+			TTL:       time.Now().Unix() - 10,
+			Addresses: []net.IP{net.IPv4(198, 51, 100, 99)},
+		},
+	}
+	dns.StoreCache(domain, stale)
+
+	fallbackIP := net.IPv4(203, 0, 113, 7)
+	up, err := dns.NewUpstreamWithParams(dns.UpstreamParams{
+		Name:     "test",
+		Protocol: "udp",
+		Address:  pc.LocalAddr().String(),
+		Fallback: fallbackIP.String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ob := &config.Outbound{DNS: up, Hints: config.Hints{IP: config.IPHintIPv4}}
+	_, addrs := NSLookup(ob, domain, 1)
+	if len(addrs) != 1 || !addrs[0].Equal(fallbackIP) {
+		t.Fatalf("expected fallback IP %v after expired NODATA refresh, got %v", fallbackIP, addrs)
+	}
+}
+
+func TestServerOptionsDedupKeyDistinct(t *testing.T) {
+	u1, err := dns.NewUpstreamWithParams(dns.UpstreamParams{
+		Name:     "u1",
+		Protocol: "udp",
+		Address:  "127.0.0.1:5353",
+		ECS:      "1.2.3.0/24",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2, err := dns.NewUpstreamWithParams(dns.UpstreamParams{
+		Name:     "u2",
+		Protocol: "udp",
+		Address:  "127.0.0.1:5353",
+		ECS:      "5.6.7.0/24",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u1.Options.DedupKey() == u2.Options.DedupKey() {
+		t.Fatal("expected distinct DedupKey for different ECS params")
 	}
 }

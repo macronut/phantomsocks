@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 func TestGetQName(t *testing.T) {
@@ -378,4 +379,127 @@ func FuzzGetQName(f *testing.F) {
 			t.Fatalf("invalid parsed bounds: %q, %d", name, end)
 		}
 	})
+}
+
+func TestFakeIPTTLExpirationAndReuse(t *testing.T) {
+	origPrefix := VirtualAddrPrefix
+	origCache := Cache
+	liesLock.Lock()
+	origLies := lies
+	origNext := liesNext
+	lies = []Lie{{Name: "phantom.socks"}}
+	liesNext = 0
+	liesLock.Unlock()
+	CacheMutex.Lock()
+	Cache = make(map[string]*Records)
+	CacheMutex.Unlock()
+	t.Cleanup(func() {
+		VirtualAddrPrefix = origPrefix
+		CacheMutex.Lock()
+		Cache = origCache
+		CacheMutex.Unlock()
+		liesLock.Lock()
+		lies = origLies
+		liesNext = origNext
+		liesLock.Unlock()
+	})
+
+	if err := SetVirtualAddrPrefix("198.18.0.0/30"); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+
+	// Pinned slot (TTL=0) + dynamic slot (TTL=600) fill the pool.
+	idxPinned := AddLie("pinned.example", "outPin")
+	idxDyn := AddLieWithTTL("a.example", "outA", FakeIPTTL)
+	if idxPinned == 0 || idxDyn == 0 || idxPinned == idxDyn {
+		t.Fatalf("unexpected initial indices: pinned=%d dyn=%d", idxPinned, idxDyn)
+	}
+
+	// While both slots are active/unexpired, allocation must refuse to hijack them.
+	if got := AddLieWithTTL("overflow.example", "outOverflow", FakeIPTTL); got != 0 {
+		t.Fatalf("expected 0 when all slots are unexpired or pinned, got %d", got)
+	}
+
+	// Mark dynamic slot's DNS TTL as expired -> it must be recycled; pinned slot must remain intact.
+	liesLock.Lock()
+	lies[idxDyn].Expires = now - 1
+	liesLock.Unlock()
+
+	if MatchLie(idxDyn, "a.example", now) {
+		t.Fatal("expired FakeIP slot must report invalid")
+	}
+	if !MatchLie(idxPinned, "pinned.example", now) {
+		t.Fatal("pinned FakeIP slot must remain valid")
+	}
+
+	idxReused := AddLieWithTTL("b.example", "outB", FakeIPTTL)
+	if idxReused != idxDyn {
+		t.Fatalf("expected expired slot %d to be reused, got %d", idxDyn, idxReused)
+	}
+	if !MatchLie(idxReused, "b.example", now) {
+		t.Fatal("reused slot should be valid for b.example")
+	}
+	if MatchLie(idxReused, "a.example", now) {
+		t.Fatal("reused slot must not be valid for old domain a.example")
+	}
+
+	// Verify evictCacheLocked removes expired dynamic FakeIP cache entry while preserving pinned entry.
+	CacheMutex.Lock()
+	Cache["old.example"] = &Records{Index: idxReused}
+	Cache["pinned.example"] = &Records{Index: idxPinned}
+	evictCacheLocked(now)
+	_, hasOld := Cache["old.example"]
+	_, hasPinned := Cache["pinned.example"]
+	CacheMutex.Unlock()
+	if hasOld {
+		t.Fatal("expected stale FakeIP cache entry to be evicted")
+	}
+	if !hasPinned {
+		t.Fatal("expected pinned FakeIP cache entry to be preserved")
+	}
+}
+
+func TestParseFakeIPIndexIPv6Prefixes(t *testing.T) {
+	for _, nonFake := range []string{"::1", "::", "64:ff9b::1.1.1.1", "2001:db8::1"} {
+		ip := net.ParseIP(nonFake)
+		if idx, ok := ParseFakeIPIndex(ip); ok {
+			t.Fatalf("ParseFakeIPIndex(%s) = (%d, true), want false", nonFake, idx)
+		}
+	}
+
+	ip := net.ParseIP("fd00:fabe::5")
+	if idx, ok := ParseFakeIPIndex(ip); !ok || idx != 5 {
+		t.Fatalf("ParseFakeIPIndex(%s) = (%d, %v), want (5, true)", ip, idx, ok)
+	}
+}
+
+func TestReadDoHResponseValidation(t *testing.T) {
+	respErr := &http.Response{
+		StatusCode: http.StatusBadGateway,
+		Status:     "502 Bad Gateway",
+		Body:       io.NopCloser(strings.NewReader("<html>error</html>")),
+	}
+	if _, err := readDoHResponse(respErr); err == nil {
+		t.Fatal("expected error for HTTP 502 DoH response")
+	}
+
+	respTooBig := &http.Response{
+		StatusCode: http.StatusOK,
+		Status:     "200 OK",
+		Body:       io.NopCloser(strings.NewReader(strings.Repeat("x", 0xFFFF+10))),
+	}
+	if _, err := readDoHResponse(respTooBig); err == nil {
+		t.Fatal("expected error for oversized DoH response")
+	}
+
+	respOK := &http.Response{
+		StatusCode: http.StatusOK,
+		Status:     "200 OK",
+		Body:       io.NopCloser(strings.NewReader("ok")),
+	}
+	got, err := readDoHResponse(respOK)
+	if err != nil || string(got) != "ok" {
+		t.Fatalf("readDoHResponse OK = (%q, %v), want (\"ok\", nil)", got, err)
+	}
 }

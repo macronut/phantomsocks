@@ -3,6 +3,7 @@ package socksproxy
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -11,15 +12,25 @@ import (
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/dns"
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/proxy"
 	"github.com/macronut/phantomsocks/internal/quic"
 	"github.com/macronut/phantomsocks/internal/socks5"
 )
 
+const (
+	socksUDPIdleTimeout   = 2 * time.Minute
+	socksUDPSetupTimeout  = 15 * time.Second
+	socksUDPMaxSessions   = 4096
+	socksUDPMaxDialWorker = 64
+	socksUDPMaxQueued     = 32
+)
+
 type udpSessionKey struct {
-	src  netip.AddrPort
-	host string
-	port int
+	src     netip.AddrPort
+	dstAddr netip.Addr
+	host    string
+	port    int
 }
 
 func makeUDPSessionKey(ap netip.AddrPort, host string, port int) udpSessionKey {
@@ -29,10 +40,51 @@ func makeUDPSessionKey(ap netip.AddrPort, host string, port int) udpSessionKey {
 	return udpSessionKey{src: ap, host: host, port: port}
 }
 
+func makeRawUDPSessionKey(ap netip.AddrPort, ip net.IP, host string, port int) udpSessionKey {
+	if ap.Addr().Is4In6() {
+		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	}
+	if len(ip) > 0 && host == "" {
+		if dst, ok := netip.AddrFromSlice(ip); ok {
+			return udpSessionKey{src: ap, dstAddr: dst.Unmap(), port: port}
+		}
+	}
+	return udpSessionKey{src: ap, host: host, port: port}
+}
+
 type udpSession struct {
 	proxy.UDPSession
 	// header echoed back to the client, empty for the socks4 format
-	header []byte
+	header   []byte
+	deadline *netutil.DeadlineThrottler
+
+	mu      sync.Mutex
+	ready   bool
+	closed  bool
+	pending [][]byte
+}
+
+func (s *udpSession) enqueueOrWrite(payload []byte) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return net.ErrClosed
+	}
+	if !s.ready {
+		if len(s.pending) < socksUDPMaxQueued {
+			s.pending = append(s.pending, bytes.Clone(payload))
+		}
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+	if err := s.WriteUpstream(payload); err != nil {
+		return err
+	}
+	if s.deadline != nil {
+		_ = s.deadline.RefreshRead(s.Conn)
+	}
+	return nil
 }
 
 type udpPending struct {
@@ -44,31 +96,53 @@ type udpPending struct {
 	outbound *config.Outbound
 }
 
-func udpRunSession(local *net.UDPConn, srcAddr netip.AddrPort, key udpSessionKey, session udpSession, connLock *sync.Mutex, connMap map[udpSessionKey]udpSession) {
+func udpRunSession(local *net.UDPConn, srcAddr netip.AddrPort, key udpSessionKey, session *udpSession, connLock *sync.Mutex, connMap map[udpSessionKey]*udpSession) {
 	hdrLen := len(session.header)
-	data := make([]byte, quic.UDPPacketSize+256)
+	bufPtr := netutil.GetUDPBuf()
+	defer netutil.PutUDPBuf(bufPtr)
+	data := *bufPtr
 	copy(data, session.header)
 
-	session.Conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
+	_ = session.deadline.ForceRead(session.Conn)
 	for {
-		n, err := session.Conn.Read(data[hdrLen:])
+		n, err := session.Conn.Read(data[hdrLen : hdrLen+quic.UDPPacketSize])
 		if err != nil {
+			session.mu.Lock()
+			session.closed = true
+			session.mu.Unlock()
 			connLock.Lock()
-			delete(connMap, key)
+			if cur, ok := connMap[key]; ok && cur == session {
+				delete(connMap, key)
+			}
 			connLock.Unlock()
 			session.Conn.Close()
 			return
 		}
-		session.Conn.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		_ = session.deadline.RefreshRead(session.Conn)
 		reply := session.RewriteServer(data[hdrLen : hdrLen+n])
-		copy(data[hdrLen:], reply)
-		local.WriteToUDPAddrPort(data[:hdrLen+len(reply)], srcAddr)
+		if hdrLen+len(reply) <= len(data) {
+			if len(reply) > 0 && &reply[0] != &data[hdrLen] {
+				copy(data[hdrLen:], reply)
+			}
+			_, _ = local.WriteToUDPAddrPort(data[:hdrLen+len(reply)], srcAddr)
+		} else {
+			out := make([]byte, hdrLen+len(reply))
+			copy(out, session.header)
+			copy(out[hdrLen:], reply)
+			_, _ = local.WriteToUDPAddrPort(out, srcAddr)
+		}
 	}
 }
 
-func udpStartSession(local *net.UDPConn, srcAddr netip.AddrPort, key udpSessionKey, header []byte, host string, port int, outbound *config.Outbound, initialDatagrams [][]byte, connLock *sync.Mutex, connMap map[udpSessionKey]udpSession) {
+func udpStartSessionAsync(local *net.UDPConn, srcAddr netip.AddrPort, key udpSessionKey, header []byte, host string, port int, outbound *config.Outbound, initialDatagrams [][]byte, connLock *sync.Mutex, connMap map[udpSessionKey]*udpSession, dialSem chan struct{}) {
 	if len(initialDatagrams) == 0 {
 		return
+	}
+
+	dl := netutil.NewDeadlineThrottler(socksUDPIdleTimeout)
+	session := &udpSession{
+		header:   bytes.Clone(header),
+		deadline: &dl,
 	}
 
 	connLock.Lock()
@@ -76,43 +150,88 @@ func udpStartSession(local *net.UDPConn, srcAddr netip.AddrPort, key udpSessionK
 		connLock.Unlock()
 		return
 	}
-	connLock.Unlock()
-
-	remoteConn, err := proxy.DialUDP(outbound, host, port)
-	if err != nil {
-		slog.Error("SocksU dial failed", "host", host, "port", port, "err", err)
+	if len(connMap) >= socksUDPMaxSessions {
+		connLock.Unlock()
+		slog.Warn("SocksU session limit", "src", srcAddr)
 		return
 	}
-
-	session := udpSession{
-		UDPSession: proxy.NewUDPSession(remoteConn, outbound),
-		header:     bytes.Clone(header),
-	}
-	if err = session.WriteZeroPadding(); err != nil {
-		slog.Error("SocksU zero write failed", "host", host, "port", port, "err", err)
-		remoteConn.Close()
-		return
-	}
-
-	connLock.Lock()
 	connMap[key] = session
 	connLock.Unlock()
 
-	go udpRunSession(local, srcAddr, key, session, connLock, connMap)
-
-	if err = session.FlushInitial(initialDatagrams); err != nil {
-		slog.Error("SocksU flush initial failed", "host", host, "port", port, "err", err)
+	select {
+	case dialSem <- struct{}{}:
+	default:
 		connLock.Lock()
-		delete(connMap, key)
+		if cur, ok := connMap[key]; ok && cur == session {
+			delete(connMap, key)
+		}
 		connLock.Unlock()
-		remoteConn.Close()
+		slog.Warn("SocksU dial concurrency limit", "src", srcAddr, "host", host)
 		return
 	}
 
-	slog.Info("SocksU", "src", srcAddr, "host", host, "port", port, "outbound", outbound, "initials", len(initialDatagrams))
+	go func() {
+		cleanup := func() {
+			session.mu.Lock()
+			session.closed = true
+			session.pending = nil
+			session.mu.Unlock()
+			connLock.Lock()
+			if cur, ok := connMap[key]; ok && cur == session {
+				delete(connMap, key)
+			}
+			connLock.Unlock()
+		}
+
+		remoteConn, err := proxy.DialUDPWithDeadline(outbound, host, port, time.Now().Add(socksUDPSetupTimeout))
+		<-dialSem
+		if err != nil {
+			slog.Error("SocksU dial failed", "host", host, "port", port, "err", err)
+			cleanup()
+			return
+		}
+
+		session.UDPSession = proxy.NewUDPSession(remoteConn, outbound)
+		if err = session.WriteZeroPadding(); err != nil {
+			slog.Error("SocksU zero write failed", "host", host, "port", port, "err", err)
+			remoteConn.Close()
+			cleanup()
+			return
+		}
+
+		if err = session.FlushInitial(initialDatagrams); err != nil {
+			slog.Error("SocksU flush initial failed", "host", host, "port", port, "err", err)
+			remoteConn.Close()
+			cleanup()
+			return
+		}
+
+		for {
+			session.mu.Lock()
+			if len(session.pending) == 0 {
+				session.ready = true
+				session.mu.Unlock()
+				break
+			}
+			queued := session.pending
+			session.pending = nil
+			session.mu.Unlock()
+			for _, pkt := range queued {
+				if err = session.WriteUpstream(pkt); err != nil {
+					slog.Error("SocksU flush queued failed", "host", host, "port", port, "err", err)
+					remoteConn.Close()
+					cleanup()
+					return
+				}
+			}
+		}
+
+		slog.Info("SocksU", "src", srcAddr, "host", host, "port", port, "outbound", outbound, "initials", len(initialDatagrams))
+		udpRunSession(local, srcAddr, key, session, connLock, connMap)
+	}()
 }
 
-func udpContinuePending(local *net.UDPConn, key udpSessionKey, pending *udpPending, payload []byte, now time.Time, connLock *sync.Mutex, connMap map[udpSessionKey]udpSession, pendingMap map[udpSessionKey]*udpPending) {
+func udpContinuePending(local *net.UDPConn, key udpSessionKey, pending *udpPending, payload []byte, now time.Time, connLock *sync.Mutex, connMap map[udpSessionKey]*udpSession, pendingMap map[udpSessionKey]*udpPending, dialSem chan struct{}) {
 	connLock.Lock()
 	if pendingMap[key] != pending {
 		connLock.Unlock()
@@ -144,7 +263,15 @@ func udpContinuePending(local *net.UDPConn, key udpSessionKey, pending *udpPendi
 	connLock.Lock()
 	delete(pendingMap, key)
 	connLock.Unlock()
-	udpStartSession(local, pending.srcAddr, key, pending.header, pending.host, pending.port, pending.outbound, datagrams, connLock, connMap)
+	udpStartSessionAsync(local, pending.srcAddr, key, pending.header, pending.host, pending.port, pending.outbound, datagrams, connLock, connMap, dialSem)
+}
+
+func sweepExpiredUDPPending(pendingMap map[udpSessionKey]*udpPending, now time.Time) {
+	for k, p := range pendingMap {
+		if p.Expired(now) {
+			delete(pendingMap, k)
+		}
+	}
 }
 
 func getUDPTarget(ip net.IP, host string) (string, *config.Outbound) {
@@ -194,15 +321,20 @@ func ServeUDP(address string) {
 	defer local.Close()
 
 	var connLock sync.Mutex
-	connMap := make(map[udpSessionKey]udpSession)
+	connMap := make(map[udpSessionKey]*udpSession)
 	pendingMap := make(map[udpSessionKey]*udpPending)
 	dnsSem := make(chan struct{}, socksDNSConcurrency)
+	dialSem := make(chan struct{}, socksUDPMaxDialWorker)
 	data := make([]byte, quic.UDPPacketSize+256)
 
 	for {
 		n, srcAddr, err := local.ReadFromUDPAddrPort(data)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			slog.Error("SocksU read failed", "err", err)
+			time.Sleep(5 * time.Millisecond)
 			continue
 		}
 
@@ -242,15 +374,6 @@ func ServeUDP(address string) {
 			}
 		}
 
-		host, outbound := getUDPTarget(addr, host)
-		if outbound == nil {
-			continue
-		}
-
-		key := makeUDPSessionKey(srcAddr, host, port)
-		// Synchronous writes finish before the next read. Pending queues clone on insertion.
-		payload := data[hdrLen:n:n]
-
 		if port == 53 && len(header) != 0 {
 			select {
 			case dnsSem <- struct{}{}:
@@ -265,10 +388,13 @@ func ServeUDP(address string) {
 			continue
 		}
 
+		key := makeRawUDPSessionKey(srcAddr, addr, host, port)
+		payload := data[hdrLen:n:n]
+
 		connLock.Lock()
 		if session, ok := connMap[key]; ok {
 			connLock.Unlock()
-			if writeErr := session.WriteUpstream(payload); writeErr != nil {
+			if writeErr := session.enqueueOrWrite(payload); writeErr != nil {
 				slog.Error("SocksU upstream write failed", "err", writeErr)
 			}
 			continue
@@ -277,18 +403,22 @@ func ServeUDP(address string) {
 		now := time.Now()
 		if pending, ok := pendingMap[key]; ok {
 			connLock.Unlock()
-			udpContinuePending(local, key, pending, payload, now, &connLock, connMap, pendingMap)
+			udpContinuePending(local, key, pending, payload, now, &connLock, connMap, pendingMap, dialSem)
 			continue
 		}
 		connLock.Unlock()
 
-		if outbound.Hints.UDP&config.UDPHintAllow == 0 {
+		targetHost, outbound := getUDPTarget(addr, host)
+		if outbound == nil || outbound.Hints.UDP&config.UDPHintAllow == 0 {
 			continue
 		}
 
 		if outbound.Hints.QUIC&config.QUICHintFrag != 0 && quic.IsInitialDatagram(payload) {
 			connLock.Lock()
-			if len(connMap)+len(pendingMap) >= quic.PendingLimit {
+			if len(pendingMap) >= quic.PendingLimit || len(connMap)+len(pendingMap) >= socksUDPMaxSessions {
+				sweepExpiredUDPPending(pendingMap, now)
+			}
+			if len(pendingMap) >= quic.PendingLimit || len(connMap)+len(pendingMap) >= socksUDPMaxSessions {
 				connLock.Unlock()
 				slog.Warn("SocksU pending session limit", "src", srcAddr)
 				continue
@@ -296,16 +426,16 @@ func ServeUDP(address string) {
 			pending := &udpPending{
 				srcAddr:  srcAddr,
 				header:   bytes.Clone(header),
-				host:     host,
+				host:     targetHost,
 				port:     port,
 				outbound: outbound,
 			}
 			pendingMap[key] = pending
 			connLock.Unlock()
-			udpContinuePending(local, key, pending, payload, now, &connLock, connMap, pendingMap)
+			udpContinuePending(local, key, pending, payload, now, &connLock, connMap, pendingMap, dialSem)
 			continue
 		}
 
-		udpStartSession(local, srcAddr, key, header, host, port, outbound, [][]byte{payload}, &connLock, connMap)
+		udpStartSessionAsync(local, srcAddr, key, header, targetHost, port, outbound, [][]byte{bytes.Clone(payload)}, &connLock, connMap, dialSem)
 	}
 }

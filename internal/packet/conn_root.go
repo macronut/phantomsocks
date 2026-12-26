@@ -4,6 +4,7 @@ package packet
 
 import (
 	"encoding/binary"
+	"sync"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
@@ -218,6 +219,26 @@ func patchBadOptTCP(ipLayer gopacket.NetworkLayer, tcpBytes []byte, tcpHint uint
 	}
 }
 
+var serializeBufPool = sync.Pool{
+	New: func() any {
+		return gopacket.NewSerializeBuffer()
+	},
+}
+
+func getSerializeBuffer() gopacket.SerializeBuffer {
+	sb := serializeBufPool.Get().(gopacket.SerializeBuffer)
+	_ = sb.Clear()
+	return sb
+}
+
+func putSerializeBuffer(sb gopacket.SerializeBuffer) {
+	if sb == nil {
+		return
+	}
+	_ = sb.Clear()
+	serializeBufPool.Put(sb)
+}
+
 // serializePacketLayers serializes optional Ethernet link + IP + TCP + payload with optional TTL override.
 func serializePacketLayers(
 	link *layers.Ethernet,
@@ -228,7 +249,8 @@ func serializePacketLayers(
 	ttl uint8,
 	options gopacket.SerializeOptions,
 ) []byte {
-	buffer := gopacket.NewSerializeBuffer()
+	buffer := getSerializeBuffer()
+	defer putSerializeBuffer(buffer)
 	tcpLayer.SetNetworkLayerForChecksum(ipLayer)
 
 	switch ip := ipLayer.(type) {
@@ -252,7 +274,7 @@ func serializePacketLayers(
 		}
 	}
 
-	raw := buffer.Bytes()
+	raw := append([]byte(nil), buffer.Bytes()...)
 	if badOptBytes(tcpHint) != nil && tcpHint&(TCPHintWMD5|TCPHintWTIME) == 0 {
 		tcpStart := 0
 		if link != nil {

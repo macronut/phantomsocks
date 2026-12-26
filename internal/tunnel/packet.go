@@ -109,7 +109,7 @@ func (tcpHandshakeObserver) CheckOutput(pkt *stack.PacketBuffer, _ *stack.Route,
 
 	if capture.randFlow && pkt.Data().Size() > 0 && h.Flags()&header.TCPFlagSyn == 0 && capture.randFlows.Contains(h.SequenceNumber()) {
 		if ip := pkt.NetworkHeader().Slice(); len(ip) >= header.IPv6MinimumSize {
-			packet.SetIPv6FlowLabel(ip, packet.RandomFlowLabel())
+			packet.SetIPv6FlowLabel(ip, capture.randFlows.NextFlowLabel())
 		}
 	}
 

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"log/slog"
+	"slices"
 )
 
 func clientHelloComplete(clientHello []byte) bool {
@@ -200,8 +201,12 @@ func mergeInitialCryptoFrames(plaintext []byte, stream *[]byte, covered *[]bool)
 		}
 		streamEnd := int(offset + length)
 		if streamEnd > len(*stream) {
-			*stream = append(*stream, make([]byte, streamEnd-len(*stream))...)
-			*covered = append(*covered, make([]bool, streamEnd-len(*covered))...)
+			oldLen := len(*stream)
+			grow := streamEnd - oldLen
+			*stream = slices.Grow(*stream, grow)[:streamEnd]
+			*covered = slices.Grow(*covered, grow)[:streamEnd]
+			clear((*stream)[oldLen:streamEnd])
+			clear((*covered)[oldLen:streamEnd])
 		}
 		for index, value := range plaintext[pos : pos+int(length)] {
 			target := int(offset) + index

@@ -27,10 +27,12 @@ func TestWinDivertTFOCookieCacheTTL(t *testing.T) {
 	}
 
 	// Expired entries must be evicted on load.
-	tfoCookies.Store(dst, winDivertTFOCookie{
+	tfoCookiesMu.Lock()
+	tfoCookies[dst] = winDivertTFOCookie{
 		cookie:  want,
 		expires: time.Now().Add(-time.Second),
-	})
+	}
+	tfoCookiesMu.Unlock()
 	if _, ok := loadWinDivertTFOCookie(dst); ok {
 		t.Fatal("expected expired cookie to be evicted")
 	}

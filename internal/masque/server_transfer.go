@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"sync"
 )
 
 type inboundCapsule struct {
@@ -41,17 +42,20 @@ func readClientCapsules(ctx context.Context, r io.Reader, events chan<- inboundC
 	}
 }
 
-func writeServerCapsule(w io.Writer, kind capsuleType, data []byte) error {
-	if _, err := w.Write(appendCapsule(nil, kind, data)); err != nil {
-		return err
+func writeServerCapsuleBuf(w io.Writer, writeMu *sync.Mutex, buf []byte, kind capsuleType, data []byte) ([]byte, error) {
+	buf = appendCapsule(buf[:0], kind, data)
+	writeMu.Lock()
+	_, err := w.Write(buf)
+	if err == nil {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
 	}
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
-	}
-	return nil
+	writeMu.Unlock()
+	return buf, err
 }
 
-func (s *server) assign(w io.Writer, data []byte) error {
+func (s *server) assign(w io.Writer, writeMu *sync.Mutex, data []byte) error {
 	requests, err := decodeAddressRequest(bytes.NewReader(data))
 	if err != nil {
 		return err
@@ -73,41 +77,58 @@ func (s *server) assign(w io.Writer, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err = writeServerCapsule(w, capsuleAddressAssign, a); err != nil {
+	var buf []byte
+	if buf, err = writeServerCapsuleBuf(w, writeMu, buf, capsuleAddressAssign, a); err != nil {
 		return err
 	}
 	adv, err := encodeRouteAdvertisement(routes)
 	if err != nil {
 		return err
 	}
-	return writeServerCapsule(w, capsuleRouteAdvertisement, adv)
+	_, err = writeServerCapsuleBuf(w, writeMu, buf, capsuleRouteAdvertisement, adv)
+	return err
 }
 
-// Only this loop writes to the response stream. Both HTTP versions share
-// capsule negotiation and forwarding, including Context ID zero.
+// Decouples inbound capsule/datagram consumption from outbound writes so
+// backpressure on one direction never stalls the other.
 func (s *server) transfer(parent context.Context, proto string, r io.Reader, w io.Writer, stream datagramStream, out <-chan []byte, inject func([]byte) error) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	events := make(chan inboundCapsule)
-	go readClientCapsules(ctx, r, events)
-	var datagrams chan []byte
-	if stream != nil {
-		datagrams = make(chan []byte)
-		go func() {
-			defer cancel()
-			for {
-				dg, err := stream.ReceiveDatagram(ctx)
-				if err != nil {
-					return
+
+	var writeMu sync.Mutex
+	var wg sync.WaitGroup
+
+	// Dedicated outbound writer goroutine with reusable framing buffers.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		dgBuf := make([]byte, 1, s.cfg.MTU+16)
+		capBuf := make([]byte, 0, s.cfg.MTU+32)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case p := <-out:
+				dgBuf = append(dgBuf[:0], 0)
+				dgBuf = append(dgBuf, p...)
+				if stream != nil {
+					err := stream.SendDatagram(dgBuf)
+					if err == nil {
+						continue
+					}
+					if !oversizedDatagram(err) {
+						return
+					}
 				}
-				select {
-				case datagrams <- dg:
-				case <-ctx.Done():
+				var err error
+				if capBuf, err = writeServerCapsuleBuf(w, &writeMu, capBuf, capsuleDatagram, dgBuf); err != nil {
 					return
 				}
 			}
-		}()
-	}
+		}
+	}()
+
 	receive := func(dg []byte) error {
 		id, n, err := parseVarint(dg)
 		if err != nil || id != ipDatagramContextID {
@@ -115,41 +136,51 @@ func (s *server) transfer(parent context.Context, proto string, r io.Reader, w i
 		}
 		return inject(dg[n:])
 	}
+
+	if stream != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer cancel()
+			for {
+				dg, err := stream.ReceiveDatagram(ctx)
+				if err != nil {
+					return
+				}
+				if receive(dg) != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	events := make(chan inboundCapsule, 64)
+	go readClientCapsules(ctx, r, events)
+
 	for {
 		select {
 		case <-ctx.Done():
+			wg.Wait()
 			return
 		case event, ok := <-events:
 			if !ok {
+				cancel()
+				wg.Wait()
 				return
 			}
 			switch event.kind {
 			case capsuleAddressRequest:
-				if proto == connectIPProtocol && s.assign(w, event.data) != nil {
+				if proto == connectIPProtocol && s.assign(w, &writeMu, event.data) != nil {
+					cancel()
+					wg.Wait()
 					return
 				}
 			case capsuleDatagram:
 				if receive(event.data) != nil {
+					cancel()
+					wg.Wait()
 					return
 				}
-			}
-		case dg := <-datagrams:
-			if receive(dg) != nil {
-				return
-			}
-		case p := <-out:
-			dg := append([]byte{0}, p...)
-			if stream != nil {
-				err := stream.SendDatagram(dg)
-				if err == nil {
-					continue
-				}
-				if !oversizedDatagram(err) {
-					return
-				}
-			}
-			if writeServerCapsule(w, capsuleDatagram, dg) != nil {
-				return
 			}
 		}
 	}

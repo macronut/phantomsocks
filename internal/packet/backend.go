@@ -48,6 +48,19 @@ func RandomFlowLabel() uint32 {
 	return mathrand.Uint32N(0xfffff) + 1
 }
 
+// RandomFlowLabelExcluding returns a uniformly random non-zero 20-bit IPv6 FlowLabel
+// in [1, 0xFFFFF] guaranteed to differ from exclude.
+func RandomFlowLabelExcluding(exclude uint32) uint32 {
+	if exclude == 0 || exclude > 0xfffff {
+		return RandomFlowLabel()
+	}
+	v := mathrand.Uint32N(0xffffe) + 1
+	if v >= exclude {
+		v++
+	}
+	return v
+}
+
 // SetIPv6FlowLabel overwrites the low 20-bit FlowLabel field of an IPv6 header in place
 // while preserving Version and Traffic Class bits.
 func SetIPv6FlowLabel(ipHdr []byte, flowLabel uint32) {
@@ -66,9 +79,20 @@ type seqRange struct {
 
 // RandFlowTracker records bounded TCP sequence ranges for per-packet IPv6 FlowLabel randomization.
 type RandFlowTracker struct {
-	mu     sync.Mutex
-	ranges []seqRange
-	count  atomic.Int32
+	mu       sync.Mutex
+	ranges   []seqRange
+	count    atomic.Int32
+	lastFlow uint32
+}
+
+// NextFlowLabel returns a random non-zero FlowLabel guaranteed to differ from
+// the previous FlowLabel issued by this tracker.
+func (t *RandFlowTracker) NextFlowLabel() uint32 {
+	t.mu.Lock()
+	fl := RandomFlowLabelExcluding(t.lastFlow)
+	t.lastFlow = fl
+	t.mu.Unlock()
+	return fl
 }
 
 const maxRandFlowRanges = 64

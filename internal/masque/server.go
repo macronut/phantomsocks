@@ -17,6 +17,8 @@ import (
 
 	"strings"
 	"sync"
+
+	"github.com/macronut/phantomsocks/internal/netutil"
 )
 
 type server struct {
@@ -143,7 +145,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	out := make(chan []byte, 128)
+	out := make(chan []byte, 512)
 	var inject func([]byte) error
 	switch proto {
 	case connectIPProtocol:
@@ -182,7 +184,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		inject = func(p []byte) error { _, err := c.Write(p); return err }
 		go func() {
 			defer cancel()
-			buf := make([]byte, 65535)
+			bufPtr := netutil.GetUDPBuf()
+			defer netutil.PutUDPBuf(bufPtr)
+			buf := (*bufPtr)[:65535]
 			for {
 				n, err := c.Read(buf)
 				if err != nil {

@@ -26,6 +26,7 @@ import (
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/dns"
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/proxy"
 	"github.com/macronut/phantomsocks/internal/proxy/dnsproxy"
 	"github.com/macronut/phantomsocks/internal/quic"
@@ -413,7 +414,10 @@ func (ts *Stack) runUDPSession(localConn *gonet.UDPConn, srcAddr, dstAddr *net.U
 	defer ts.releaseUDPSession(localConn)
 	defer localConn.Close()
 
-	buf := make([]byte, quic.UDPPacketSize)
+	bufPtr := netutil.GetUDPBuf()
+	defer netutil.PutUDPBuf(bufPtr)
+	buf := (*bufPtr)[:quic.UDPPacketSize]
+
 	_ = localConn.SetReadDeadline(time.Now().Add(ts.cfg.UDPSetupTimeout))
 	n, err := localConn.Read(buf)
 	if err != nil || n == 0 {
@@ -479,39 +483,46 @@ func (ts *Stack) runUDPSession(localConn *gonet.UDPConn, srcAddr, dstAddr *net.U
 		return
 	}
 
+	localDL := netutil.NewDeadlineThrottler(ts.cfg.UDPIdleTimeout)
+	remoteDL := netutil.NewDeadlineThrottler(ts.cfg.UDPIdleTimeout)
+	_ = localDL.ForceRead(localConn)
+	_ = remoteDL.ForceRead(remoteConn)
+
 	replyDone := make(chan struct{})
 	go func() {
 		defer close(replyDone)
-		replyBuf := make([]byte, quic.UDPPacketSize)
+		replyBufPtr := netutil.GetUDPBuf()
+		defer netutil.PutUDPBuf(replyBufPtr)
+		replyBuf := (*replyBufPtr)[:quic.UDPPacketSize]
 		for {
-			_ = remoteConn.SetReadDeadline(time.Now().Add(ts.cfg.UDPIdleTimeout))
 			rn, rerr := remoteConn.Read(replyBuf)
 			if rerr != nil {
 				_ = localConn.Close()
 				return
 			}
+			_ = remoteDL.RefreshRead(remoteConn)
 			reply := session.RewriteServer(replyBuf[:rn])
 			if _, werr := localConn.Write(reply); werr != nil {
 				_ = remoteConn.Close()
 				return
 			}
-			_ = localConn.SetReadDeadline(time.Now().Add(ts.cfg.UDPIdleTimeout))
+			_ = localDL.RefreshRead(localConn)
 		}
 	}()
 
 	for {
-		_ = localConn.SetReadDeadline(time.Now().Add(ts.cfg.UDPIdleTimeout))
 		rn, rerr := localConn.Read(buf)
 		if rerr != nil {
 			_ = remoteConn.Close()
 			break
 		}
+		_ = localDL.RefreshRead(localConn)
 		if werr := session.WriteUpstream(buf[:rn]); werr != nil {
 			slog.Debug("TUN(UDP) write upstream failed", "err", werr)
 			_ = remoteConn.Close()
 			break
 		}
-		_ = remoteConn.SetReadDeadline(time.Now().Add(ts.cfg.UDPIdleTimeout))
+		_ = remoteDL.RefreshRead(remoteConn)
 	}
 
 	_ = localConn.Close()

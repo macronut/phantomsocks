@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -16,7 +17,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-const packetBridgeQueueSize = 256
+const packetBridgeQueueSize = 1024
 
 // PacketBridge connects an external packet source/sink (such as Apple's
 // NEPacketTunnelFlow or a Darwin utun socket) to a gVisor tunproxy.Stack.
@@ -26,8 +27,7 @@ type PacketBridge struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu        sync.RWMutex
-	closed    bool
+	closed    atomic.Bool
 	closeOnce sync.Once
 }
 
@@ -78,15 +78,20 @@ func (b *PacketBridge) pumpOutbound(ctx context.Context, onOutbound func(packet 
 		case ipv6.ProtocolNumber:
 			family = 6
 		}
-		view := pkt.ToView()
-		data := view.AsSlice()
-		pkt.DecRef()
-		if family != 0 && len(data) > 0 {
-			out := make([]byte, len(data))
-			copy(out, data)
-			onOutbound(out, family)
+		if family != 0 {
+			size := pkt.Size()
+			if size > 0 {
+				out := make([]byte, size)
+				off := 0
+				for _, sl := range pkt.AsSlices() {
+					off += copy(out[off:], sl)
+				}
+				pkt.DecRef()
+				onOutbound(out[:off], family)
+				continue
+			}
 		}
-		view.Release()
+		pkt.DecRef()
 	}
 }
 
@@ -105,9 +110,7 @@ func (b *PacketBridge) InjectInbound(packet []byte) error {
 		return fmt.Errorf("unsupported IP version %d", packet[0]>>4)
 	}
 
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.closed {
+	if b.closed.Load() {
 		return errors.New("packet bridge is closed")
 	}
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
@@ -125,10 +128,7 @@ func (b *PacketBridge) Close() error {
 	}
 	var closeErr error
 	b.closeOnce.Do(func() {
-		b.mu.Lock()
-		b.closed = true
-		b.mu.Unlock()
-
+		b.closed.Store(true)
 		b.cancel()
 		b.ep.Close()
 		<-b.done

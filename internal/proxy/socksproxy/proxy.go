@@ -72,9 +72,14 @@ func Serve(client net.Conn) {
 
 		if b[0] == 0x04 {
 			if n > 8 && b[1] == 1 {
-				userEnd := 8 + bytes.IndexByte(b[8:n], 0)
+				nullIdx := bytes.IndexByte(b[8:n], 0)
+				if nullIdx < 0 {
+					client.Write([]byte{0, 91, 0, 0, 0, 0, 0, 0})
+					return
+				}
+				userEnd := 8 + nullIdx
 				port = int(binary.BigEndian.Uint16(b[2:4]))
-				if b[4]|b[5]|b[6] == 0 {
+				if b[4]|b[5]|b[6] == 0 && b[7] != 0 {
 					hostEnd := bytes.IndexByte(b[userEnd+1:n], 0)
 					if hostEnd > 0 {
 						host = string(b[userEnd+1 : userEnd+1+hostEnd])

@@ -36,14 +36,18 @@ func buildLinuxRandFlowIPv6Segment(
 	hasTS bool,
 	tsVal uint32,
 	hopLimit uint8,
+	flowLabel uint32,
 	payload []byte,
 ) ([]byte, error) {
 	if hopLimit == 0 {
 		hopLimit = 64
 	}
+	if flowLabel == 0 {
+		flowLabel = RandomFlowLabel()
+	}
 	ip6 := &layers.IPv6{
 		Version:    6,
-		FlowLabel:  RandomFlowLabel(),
+		FlowLabel:  flowLabel,
 		NextHeader: layers.IPProtocolTCP,
 		HopLimit:   hopLimit,
 		SrcIP:      localTCP.IP,
@@ -215,7 +219,7 @@ func (c *linuxRandFlowConn) Write(p []byte) (int, error) {
 			c.localTCP, c.remoteTCP,
 			curSeq+uint32(off), curAck,
 			hasTS, curTS,
-			c.maxTTL, p[off:end],
+			c.maxTTL, c.tracker.NextFlowLabel(), p[off:end],
 		)
 		if err != nil {
 			return queued, err

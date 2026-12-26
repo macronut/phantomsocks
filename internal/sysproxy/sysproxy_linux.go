@@ -2,15 +2,46 @@ package sysproxy
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"errors"
+	"log/slog"
 	"net"
 	"net/url"
 	"os"
+	"sync"
 	"time"
 )
 
-var systemProxy string
+var (
+	sysProxyMu       sync.Mutex
+	sysProxyCancel   context.CancelFunc
+	origResolvPath   string
+	origResolvBackup []byte
+)
+
+func syncResolvFile(ctx context.Context, nameserver, path string) {
+	resolvContent := []byte("nameserver " + nameserver + "\n")
+	writeOnce := func() {
+		content, err := os.ReadFile(path)
+		if err == nil && !bytes.Equal(content, resolvContent) {
+			if err := os.WriteFile(path, resolvContent, 0644); err != nil {
+				slog.Warn("update resolv file failed", "path", path, "err", err)
+			}
+		}
+	}
+	writeOnce()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			writeOnce()
+		}
+	}
+}
 
 // SetProxy configures DNS resolv file syncing on Linux when address uses the dns scheme.
 func SetProxy(dev, address string, enabled bool) error {
@@ -19,24 +50,33 @@ func SetProxy(dev, address string, enabled bool) error {
 		return err
 	}
 
+	sysProxyMu.Lock()
+	defer sysProxyMu.Unlock()
+
+	if sysProxyCancel != nil {
+		sysProxyCancel()
+		sysProxyCancel = nil
+	}
+
 	if !enabled {
-		systemProxy = ""
+		if origResolvPath != "" && origResolvBackup != nil {
+			err = os.WriteFile(origResolvPath, origResolvBackup, 0644)
+			origResolvPath, origResolvBackup = "", nil
+			return err
+		}
 		return nil
 	}
 
-	systemProxy = address
 	switch u.Scheme {
 	case "dns":
-		go func(nameserver, path string) {
-			resolvContent := []byte("nameserver " + nameserver)
-			for systemProxy != "" {
-				content, err := os.ReadFile(path)
-				if err == nil && !bytes.Equal(content, resolvContent) {
-					os.WriteFile(path, resolvContent, 0644)
-				}
-				time.Sleep(10 * time.Second)
+		if origResolvPath == "" {
+			if orig, readErr := os.ReadFile(u.Path); readErr == nil {
+				origResolvPath, origResolvBackup = u.Path, orig
 			}
-		}(u.Host, u.Path)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		sysProxyCancel = cancel
+		go syncResolvFile(ctx, u.Host, u.Path)
 	}
 
 	return nil

@@ -115,7 +115,7 @@ func TestDomainLookup(t *testing.T) {
 	p.setDomain(".a.example.com", child)
 	p.setDomain("x.a.example.com", exact)
 	p.setDomain(".blocked.example.com", nil)
-	if err := applyProfileAssignment("", "", ".io", "[.example.com]", parent); err != nil {
+	if err := applyProfileAssignment(p, "", "", ".io", "[.example.com]", parent); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

@@ -20,7 +20,7 @@ type pcapFrameConn struct {
 }
 
 func (c pcapFrameConn) ReadFrames(onFrame func([]byte)) error {
-	frame, _, err := c.handle.ReadPacketData()
+	frame, _, err := c.handle.ZeroCopyReadPacketData()
 	if err != nil {
 		if errors.Is(err, pcap.NextErrorTimeoutExpired) {
 			return errL2ReadTimeout

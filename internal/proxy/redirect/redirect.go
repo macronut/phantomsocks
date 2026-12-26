@@ -1,8 +1,10 @@
 package redirect
 
 import (
+	"errors"
 	"log/slog"
 	"net"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/dns"
 	"github.com/macronut/phantomsocks/internal/packet"
@@ -16,12 +18,23 @@ func ServeTCP(address string) {
 		slog.Error("redirect listen failed", "address", address, "err", err)
 		panic(err)
 	}
+	var backoff time.Duration
 	for {
 		conn, err := l.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else if backoff < time.Second {
+				backoff *= 2
+			}
 			slog.Error("redirect accept failed", "address", address, "err", err)
-			panic(err)
+			time.Sleep(backoff)
+			continue
 		}
+		backoff = 0
 
 		addr, err := packet.GetOriginalDST(conn.(*net.TCPConn))
 		if err != nil {

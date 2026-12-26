@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 
 	"github.com/macronut/phantomsocks/internal/packet"
@@ -31,6 +32,7 @@ type addressBind struct {
 	ip       netip.Addr
 	initOpts packet.UDPOptions
 	socket   atomic.Pointer[net.UDPConn]
+	sendMu   sync.RWMutex
 }
 
 func (b *addressBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -46,13 +48,19 @@ func (b *addressBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		c.Close()
 		return nil, 0, conn.ErrBindAlreadyOpen
 	}
+	var lastAP netip.AddrPort
+	var lastEp *conn.StdNetEndpoint
 	recv := func(buf [][]byte, sizes []int, peers []conn.Endpoint) (int, error) {
 		n, ap, err := c.ReadFromUDPAddrPort(buf[0])
 		if err != nil {
 			return 0, err
 		}
 		sizes[0] = n
-		peers[0] = &conn.StdNetEndpoint{AddrPort: ap}
+		if lastEp == nil || ap != lastAP {
+			lastAP = ap
+			lastEp = &conn.StdNetEndpoint{AddrPort: ap}
+		}
+		peers[0] = lastEp
 		return 1, nil
 	}
 	return []conn.ReceiveFunc{recv}, uint16(c.LocalAddr().(*net.UDPAddr).Port), nil
@@ -89,11 +97,25 @@ func (b *addressBind) Send(buf [][]byte, peer conn.Endpoint) error {
 	if !ok {
 		return conn.ErrWrongEndpointType
 	}
+	useTTLGuard := b.initOpts.Enabled() && b.initOpts.Hints&packet.UDPHintTTL != 0 && b.initOpts.FakeTTL > 0
 	for _, p := range buf {
 		if b.initOpts.Enabled() && isWGInitiation(p) {
-			_ = packet.SendUDPInitPacketsTo(c, net.UDPAddrFromAddrPort(dst.AddrPort), b.initOpts)
+			if useTTLGuard {
+				b.sendMu.Lock()
+				_ = packet.SendUDPInitPacketsTo(c, net.UDPAddrFromAddrPort(dst.AddrPort), b.initOpts)
+				b.sendMu.Unlock()
+			} else {
+				_ = packet.SendUDPInitPacketsTo(c, net.UDPAddrFromAddrPort(dst.AddrPort), b.initOpts)
+			}
 		}
-		if _, err := c.WriteToUDPAddrPort(p, dst.AddrPort); err != nil {
+		if useTTLGuard {
+			b.sendMu.RLock()
+			_, err := c.WriteToUDPAddrPort(p, dst.AddrPort)
+			b.sendMu.RUnlock()
+			if err != nil {
+				return err
+			}
+		} else if _, err := c.WriteToUDPAddrPort(p, dst.AddrPort); err != nil {
 			return err
 		}
 	}

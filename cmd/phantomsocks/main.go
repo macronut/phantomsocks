@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/dns"
@@ -101,20 +103,36 @@ func listenAndServe(addr, certFile, keyFile string, serve func(net.Conn)) {
 	}
 
 	if allowlist != nil {
+		var backoff time.Duration
 		for {
 			client, err := l.Accept()
 			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
 				slog.Error("accept failed", "addr", addr, "err", err)
-				panic(err)
+				if backoff == 0 {
+					backoff = 5 * time.Millisecond
+				} else {
+					backoff = min(backoff*2, time.Second)
+				}
+				time.Sleep(backoff)
+				continue
 			}
+			backoff = 0
 			if err := sysproxy.SetKeepAlive(client); err != nil {
-				slog.Error("set keep-alive failed", "err", err)
-				panic(err)
+				slog.Warn("set keep-alive failed", "client", client.RemoteAddr(), "err", err)
+				client.Close()
+				continue
 			}
 
-			remoteAddr := client.RemoteAddr()
-			remoteTCPAddr, _ := net.ResolveTCPAddr(remoteAddr.Network(), remoteAddr.String())
-			if _, ok := allowlist[remoteTCPAddr.IP.String()]; ok {
+			var clientIP string
+			if ta, ok := client.RemoteAddr().(*net.TCPAddr); ok && ta != nil {
+				clientIP = ta.IP.String()
+			} else if host, _, err := net.SplitHostPort(client.RemoteAddr().String()); err == nil {
+				clientIP = host
+			}
+			if _, ok := allowlist[clientIP]; ok {
 				go serve(client)
 			} else {
 				client.Close()
@@ -122,15 +140,27 @@ func listenAndServe(addr, certFile, keyFile string, serve func(net.Conn)) {
 		}
 	}
 
+	var backoff time.Duration
 	for {
 		client, err := l.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			slog.Error("accept failed", "addr", addr, "err", err)
-			panic(err)
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff = min(backoff*2, time.Second)
+			}
+			time.Sleep(backoff)
+			continue
 		}
+		backoff = 0
 		if err := sysproxy.SetKeepAlive(client); err != nil {
-			slog.Error("set keep-alive failed", "err", err)
-			panic(err)
+			slog.Warn("set keep-alive failed", "client", client.RemoteAddr(), "err", err)
+			client.Close()
+			continue
 		}
 
 		go serve(client)
@@ -146,12 +176,23 @@ func pacServer(listenAddr, profile, proxyAddr string) {
 	pac := config.GetPAC(proxyAddr, profile)
 	response := fmt.Appendf(nil, "HTTP/1.1 200 OK\r\nContent-Length:%d\r\n\r\n%s", len(pac), pac)
 	slog.Info("listening", "protocol", "pac", "addr", listenAddr)
+	var backoff time.Duration
 	for {
 		client, err := l.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			slog.Error("PAC accept failed", "addr", listenAddr, "err", err)
-			panic(err)
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff = min(backoff*2, time.Second)
+			}
+			time.Sleep(backoff)
+			continue
 		}
+		backoff = 0
 
 		go func() {
 			defer client.Close()
@@ -190,6 +231,12 @@ func startService() {
 	if err := json.Unmarshal(data, &proxyConfig); err != nil {
 		slog.Error("parse config failed", "file", configFile, "err", err)
 		panic(err)
+	}
+
+	if proxyConfig.VirtualAddrPrefix != "" {
+		if err := dns.SetVirtualAddrPrefix(proxyConfig.VirtualAddrPrefix); err != nil {
+			slog.Error("invalid vaddrprefix", "value", proxyConfig.VirtualAddrPrefix, "err", err)
+		}
 	}
 
 	config.CreateDNS(proxyConfig.DNS)
@@ -231,8 +278,16 @@ func startService() {
 			}
 			go func() {
 				slog.Info("listening", "protocol", "doh", "addr", listen)
-				http.HandleFunc("/dns-query", dnsproxy.ServeDoH)
-				if err := http.ListenAndServeTLS(listen, certFile, keyFile, nil); err != nil {
+				mux := http.NewServeMux()
+				mux.HandleFunc("/dns-query", dnsproxy.ServeDoH)
+				srv := &http.Server{
+					Addr:              listen,
+					Handler:           mux,
+					ReadHeaderTimeout: 5 * time.Second,
+					ReadTimeout:       10 * time.Second,
+					IdleTimeout:       60 * time.Second,
+				}
+				if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil {
 					slog.Error("DoH server failed", "addr", listen, "err", err)
 				}
 			}()
@@ -299,12 +354,6 @@ func startService() {
 	}
 
 	sysproxy.SetProxyForDevices(devices, proxyConfig.SystemProxy, true)
-
-	if proxyConfig.VirtualAddrPrefix != "" {
-		if err := dns.SetVirtualAddrPrefix(proxyConfig.VirtualAddrPrefix); err != nil {
-			slog.Error("invalid vaddrprefix", "value", proxyConfig.VirtualAddrPrefix, "err", err)
-		}
-	}
 
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)

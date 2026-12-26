@@ -493,6 +493,12 @@ func (t *Stack) processInboundTFO(raw []byte) ([][]byte, bool) {
 		return nil, false
 	}
 	seg := header.TCP(raw[header.IPv6MinimumSize:])
+	flags := seg.Flags()
+	isRst := flags.Contains(header.TCPFlagRst)
+	isSynAck := flags&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn|header.TCPFlagAck
+	if !isRst && !isSynAck {
+		return nil, false
+	}
 	dataOff := int(seg.DataOffset())
 	if dataOff < header.TCPMinimumSize || dataOff > len(seg) {
 		return nil, false
@@ -509,16 +515,12 @@ func (t *Stack) processInboundTFO(raw []byte) ([][]byte, bool) {
 		return nil, false
 	}
 
-	flags := seg.Flags()
-	if flags.Contains(header.TCPFlagRst) {
+	if isRst {
 		if origSeq, sentLen, ok := h.rstAckInfo(); ok {
 			if rewritten, changed := rewriteIPv6TFORSTAck(raw, origSeq, sentLen); changed {
 				return [][]byte{rewritten}, true
 			}
 		}
-		return nil, false
-	}
-	if flags&(header.TCPFlagSyn|header.TCPFlagAck) != header.TCPFlagSyn|header.TCPFlagAck {
 		return nil, false
 	}
 
@@ -533,7 +535,7 @@ func (t *Stack) processInboundTFO(raw []byte) ([][]byte, bool) {
 
 	if rejected {
 		if rst := buildIPv6TFORST(raw, seg.AckNumber()); rst != nil {
-			_ = t.WriteIPv6Packets(rst)
+			go func() { _ = t.WriteIPv6Packets(rst) }()
 		}
 		h.triggerAbort()
 		return nil, true

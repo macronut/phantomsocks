@@ -5,17 +5,22 @@ package packet
 import (
 	"fmt"
 	"net"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
 
-// sendRawIPv6HeaderPacket transmits a complete IPv6 packet (including the 40-byte IPv6 header)
-// using Linux IPV6_HDRINCL so the caller controls the 20-bit FlowLabel directly.
-func sendRawIPv6HeaderPacket(proto int, raddr net.IP, zone string, rawPacket []byte) error {
-	r16 := raddr.To16()
-	if r16 == nil {
-		return fmt.Errorf("invalid IPv6 destination address %v", raddr)
+var (
+	rawIPv6HdrInclMu  sync.Mutex
+	rawIPv6HdrInclFDs = make(map[int]int)
+)
+
+func getRawIPv6HdrInclFD(proto int) (int, error) {
+	rawIPv6HdrInclMu.Lock()
+	defer rawIPv6HdrInclMu.Unlock()
+	if fd, ok := rawIPv6HdrInclFDs[proto]; ok {
+		return fd, nil
 	}
 
 	syscall.ForkLock.RLock()
@@ -25,12 +30,27 @@ func sendRawIPv6HeaderPacket(proto int, raddr net.IP, zone string, rawPacket []b
 	}
 	syscall.ForkLock.RUnlock()
 	if err != nil {
-		return err
+		return -1, err
 	}
-	defer unix.Close(fd)
-
 	if err := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_HDRINCL, 1); err != nil {
-		return fmt.Errorf("set IPV6_HDRINCL: %w", err)
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("set IPV6_HDRINCL: %w", err)
+	}
+	rawIPv6HdrInclFDs[proto] = fd
+	return fd, nil
+}
+
+// sendRawIPv6HeaderPacket transmits a complete IPv6 packet (including the 40-byte IPv6 header)
+// using Linux IPV6_HDRINCL so the caller controls the 20-bit FlowLabel directly.
+func sendRawIPv6HeaderPacket(proto int, raddr net.IP, zone string, rawPacket []byte) error {
+	r16 := raddr.To16()
+	if r16 == nil {
+		return fmt.Errorf("invalid IPv6 destination address %v", raddr)
+	}
+
+	fd, err := getRawIPv6HdrInclFD(proto)
+	if err != nil {
+		return err
 	}
 
 	dst := &unix.SockaddrInet6{

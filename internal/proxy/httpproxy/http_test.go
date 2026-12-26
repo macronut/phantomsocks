@@ -390,3 +390,87 @@ func TestHTTPProxyConnectUDPRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestParseHTTPProxyLargeInitialAndChunkedTrailer(t *testing.T) {
+	// 1. initial > 4096 bytes must not drop trailing unread bytes.
+	tail := strings.Repeat("Z", 5000)
+	raw := "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nTrailer: X-Checksum\r\n\r\n" + tail
+	header, client, err := parseHTTPProxy(fragmentedConn([]byte("END")), []byte(raw))
+	if err != nil {
+		t.Fatalf("parseHTTPProxy failed: %v", err)
+	}
+	if !strings.Contains(string(header), "Trailer: X-Checksum") {
+		t.Fatalf("chunked request lost Trailer header: %q", header)
+	}
+	rest, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatalf("read leftover: %v", err)
+	}
+	want := tail + "END"
+	if string(rest) != want {
+		t.Fatalf("leftover len=%d, want len=%d", len(rest), len(want))
+	}
+}
+
+func TestHTTPConnectConsumesFullHeaders(t *testing.T) {
+	prevProfile := config.DefaultProfile
+	prevOutbound := config.DefaultOutbound
+	t.Cleanup(func() {
+		config.DefaultProfile = prevProfile
+		config.DefaultOutbound = prevOutbound
+	})
+
+	// Echo server to verify the tunneled stream begins with TLS bytes, not leftover headers.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	gotCh := make(chan []byte, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 32)
+		n, _ := c.Read(buf)
+		gotCh <- append([]byte(nil), buf[:n]...)
+	}()
+
+	config.DefaultProfile = &config.Profile{}
+	config.DefaultOutbound = &config.Outbound{Protocol: config.ProtocolDirect}
+
+	cSide, sSide := newMemPipePair()
+	go Serve(sSide)
+
+	longHeader := "X-Pad: " + strings.Repeat("A", 2048) + "\r\n"
+	req := "CONNECT " + ln.Addr().String() + " HTTP/1.1\r\n" +
+		"Host: " + ln.Addr().String() + "\r\n" +
+		"Proxy-Authorization: secret\r\n" +
+		longHeader + "\r\n" +
+		"\x16\x03\x01CLIENTHELLO"
+	// Split across two writes before the end of headers.
+	split := 40
+	if _, err := cSide.Write([]byte(req[:split])); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cSide.Write([]byte(req[split:])); err != nil {
+		t.Fatal(err)
+	}
+
+	br := bufio.NewReader(cSide)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+	}
+
+	got := <-gotCh
+	if string(got) != "\x16\x03\x01CLIENTHELLO" {
+		t.Fatalf("tunnel stream polluted with headers: got %q", got)
+	}
+	_ = cSide.Close()
+}

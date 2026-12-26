@@ -44,10 +44,17 @@ func SetProxy(dev, address string, enabled bool) error {
 			if err != nil {
 				return err
 			}
-			key, _, _ := registry.CreateKey(registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.ALL_ACCESS)
-			key.SetStringValue(`ProxyServer`, "socks="+u.Host)
-			key.SetDWordValue(`ProxyEnable`, 1)
+			key, _, err := registry.CreateKey(registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.SET_VALUE)
+			if err != nil {
+				return err
+			}
 			defer key.Close()
+			if err := key.SetStringValue(`ProxyServer`, "socks="+u.Host); err != nil {
+				return err
+			}
+			if err := key.SetDWordValue(`ProxyEnable`, 1); err != nil {
+				return err
+			}
 
 			if ifs, ok := u.Query()["if"]; ok {
 				for _, netif := range ifs {
@@ -78,9 +85,14 @@ func SetProxy(dev, address string, enabled bool) error {
 
 	switch u.Scheme {
 	case "socks":
-		key, _, _ := registry.CreateKey(registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.ALL_ACCESS)
-		key.SetDWordValue(`ProxyEnable`, 0)
+		key, _, err := registry.CreateKey(registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.SET_VALUE)
+		if err != nil {
+			return err
+		}
 		defer key.Close()
+		if err := key.SetDWordValue(`ProxyEnable`, 0); err != nil {
+			return err
+		}
 
 		if ifs, ok := u.Query()["if"]; ok {
 			for _, netif := range ifs {

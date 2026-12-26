@@ -94,7 +94,9 @@ func TestDarwinTCPConnectionInfoAndCookieCache(t *testing.T) {
 	}
 
 	const key = "198.51.100.42"
-	darwinTFOCache.Delete(key)
+	darwinTFOCacheMu.Lock()
+	delete(darwinTFOCache, key)
+	darwinTFOCacheMu.Unlock()
 	if hasPrimedDarwinTFO(key) {
 		t.Fatal("expected unprimed IP to return false")
 	}
@@ -102,9 +104,13 @@ func TestDarwinTCPConnectionInfoAndCookieCache(t *testing.T) {
 	if !hasPrimedDarwinTFO(key) {
 		t.Fatal("expected primed IP to return true")
 	}
-	darwinTFOCache.Store(key, time.Now().Add(-time.Second))
+	darwinTFOCacheMu.Lock()
+	darwinTFOCache[key] = time.Now().Add(-time.Second)
+	darwinTFOCacheMu.Unlock()
 	if hasPrimedDarwinTFO(key) {
 		t.Fatal("expected expired cache entry to return false")
 	}
-	darwinTFOCache.Delete(key)
+	darwinTFOCacheMu.Lock()
+	delete(darwinTFOCache, key)
+	darwinTFOCacheMu.Unlock()
 }

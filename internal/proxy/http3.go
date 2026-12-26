@@ -40,7 +40,7 @@ const (
 )
 
 var (
-	http3ClientsMu      sync.Mutex
+	http3ClientsMu      sync.RWMutex
 	http3Clients        = make(map[*config.Outbound]*http3Client)
 	http3OpenPacketConn = resolver.OpenOuterQUICPacketConn
 )
@@ -66,6 +66,13 @@ func closeAllHTTP3Clients() {
 }
 
 func getOrCreateHTTP3Client(outbound *config.Outbound) (*http3Client, error) {
+	http3ClientsMu.RLock()
+	cl, ok := http3Clients[outbound]
+	http3ClientsMu.RUnlock()
+	if ok {
+		return cl, nil
+	}
+
 	http3ClientsMu.Lock()
 	defer http3ClientsMu.Unlock()
 
@@ -529,7 +536,9 @@ type http3UDPConn struct {
 	deadlineMu    sync.Mutex
 	readDeadline  time.Time
 	writeDeadline time.Time
+	readCtx       context.Context
 	readCancel    context.CancelFunc
+	readTimer     *time.Timer
 
 	writeMu  sync.Mutex
 	frameBuf []byte
@@ -550,34 +559,50 @@ func (c *http3UDPConn) drainCapsules() {
 	}
 }
 
+func (c *http3UDPConn) ensureReadCtxLocked() context.Context {
+	if c.readCtx == nil || c.readCtx.Err() != nil {
+		if c.readCancel != nil {
+			c.readCancel()
+		}
+		c.readCtx, c.readCancel = context.WithCancel(c.ctx)
+	}
+	return c.readCtx
+}
+
 func (c *http3UDPConn) Read(b []byte) (int, error) {
 	for {
+		if c.ctx.Err() != nil {
+			return 0, net.ErrClosed
+		}
 		c.deadlineMu.Lock()
 		dl := c.readDeadline
-		var (
-			rctx    context.Context
-			rcancel context.CancelFunc
-		)
-		if !dl.IsZero() {
-			rctx, rcancel = context.WithDeadline(c.ctx, dl)
-		} else {
-			rctx, rcancel = context.WithCancel(c.ctx)
+		if !dl.IsZero() && !time.Now().Before(dl) {
+			c.deadlineMu.Unlock()
+			return 0, http3TimeoutError{}
 		}
-		c.readCancel = rcancel
+		rctx := c.ensureReadCtxLocked()
 		c.deadlineMu.Unlock()
 
 		dg, err := c.stream.ReceiveDatagram(rctx)
-
-		c.deadlineMu.Lock()
-		c.readCancel = nil
-		c.deadlineMu.Unlock()
-		rcancel()
-
 		if err != nil {
+			if c.ctx.Err() != nil {
+				return 0, net.ErrClosed
+			}
+			c.deadlineMu.Lock()
+			dl = c.readDeadline
+			c.deadlineMu.Unlock()
+			if !dl.IsZero() && !time.Now().Before(dl) {
+				return 0, http3TimeoutError{}
+			}
 			if errors.Is(err, context.DeadlineExceeded) {
 				return 0, http3TimeoutError{}
 			}
-			if c.ctx.Err() != nil {
+			if errors.Is(err, context.Canceled) {
+				if rctx.Err() != nil {
+					// Deadline was updated or extended concurrently; retry with refreshed context.
+					continue
+				}
+				// Underlying QUIC connection or stream context was canceled externally.
 				return 0, net.ErrClosed
 			}
 			return 0, err
@@ -617,6 +642,15 @@ func (c *http3UDPConn) Write(p []byte) (int, error) {
 func (c *http3UDPConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
+		c.deadlineMu.Lock()
+		if c.readTimer != nil {
+			c.readTimer.Stop()
+			c.readTimer = nil
+		}
+		if c.readCancel != nil {
+			c.readCancel()
+		}
+		c.deadlineMu.Unlock()
 		c.cancel()
 		c.stream.CancelRead(0)
 		err = c.stream.Close()
@@ -634,11 +668,38 @@ func (c *http3UDPConn) SetDeadline(t time.Time) error {
 
 func (c *http3UDPConn) SetReadDeadline(t time.Time) error {
 	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
 	c.readDeadline = t
-	if c.readCancel != nil && !t.IsZero() && !time.Now().Before(t) {
-		c.readCancel()
+	if c.readTimer != nil {
+		c.readTimer.Stop()
 	}
-	c.deadlineMu.Unlock()
+	if t.IsZero() {
+		return nil
+	}
+	d := time.Until(t)
+	if d <= 0 {
+		if c.readCancel != nil {
+			c.readCancel()
+		}
+		return nil
+	}
+	if c.readTimer == nil {
+		c.readTimer = time.AfterFunc(d, func() {
+			c.deadlineMu.Lock()
+			if !c.readDeadline.IsZero() {
+				if rem := time.Until(c.readDeadline); rem > 0 {
+					if c.readTimer != nil {
+						c.readTimer.Reset(rem)
+					}
+				} else if c.readCancel != nil {
+					c.readCancel()
+				}
+			}
+			c.deadlineMu.Unlock()
+		})
+	} else {
+		c.readTimer.Reset(d)
+	}
 	return nil
 }
 

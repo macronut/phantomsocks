@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/macronut/phantomsocks/internal/dns"
@@ -785,5 +788,83 @@ func TestDeviceOutboundReference(t *testing.T) {
 		if GetOutboundByName(bad) != nil {
 			t.Fatalf("expected invalid outbound %q to be rejected", bad)
 		}
+	}
+}
+
+func TestLoadProfileConcurrentAndNilDefaultOutbound(t *testing.T) {
+	prevProfile := DefaultProfile
+	prevDefault := DefaultOutbound
+	prevOutbounds := outboundsMap
+	t.Cleanup(func() {
+		DefaultProfile = prevProfile
+		DefaultOutbound = prevDefault
+		outboundsMap = prevOutbounds
+	})
+
+	DefaultOutbound = nil
+	outboundsMap = map[string]*Outbound{}
+	DefaultProfile = new(Profile)
+
+	dir := t.TempDir()
+	profilePath := filepath.Join(dir, "rules.conf")
+	content := "pre.example=192.0.2.1\n192.0.2.0/24\n2001:db8::/32\n"
+	if err := os.WriteFile(profilePath, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := LoadProfile(profilePath); err != nil {
+		t.Fatalf("LoadProfile with nil DefaultOutbound failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_, _ = DefaultProfile.GetOutbound("pre.example")
+					_ = DefaultProfile.GetOutboundByIP([]byte{192, 0, 2, 10})
+				}
+			}
+		}()
+	}
+
+	for range 10 {
+		if err := LoadProfile(profilePath); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("concurrent LoadProfile failed: %v", err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestConfigureOutboundsBreaksFallbackCycle(t *testing.T) {
+	prevProfile := DefaultProfile
+	prevDefault := DefaultOutbound
+	prevOutbounds := outboundsMap
+	t.Cleanup(func() {
+		DefaultProfile = prevProfile
+		DefaultOutbound = prevDefault
+		outboundsMap = prevOutbounds
+	})
+
+	ConfigureOutbounds([]OutboundConfig{
+		{Name: "a", Fallback: "b"},
+		{Name: "b", Fallback: "a"},
+	})
+	obA := GetOutboundByName("a")
+	obB := GetOutboundByName("b")
+	if obA == nil || obB == nil {
+		t.Fatal("expected outbounds a and b to exist")
+	}
+	if hasFallbackCycle(obA) || hasFallbackCycle(obB) {
+		t.Fatalf("fallback cycle was not broken: a.Fallback=%v b.Fallback=%v", obA.Fallback, obB.Fallback)
 	}
 }

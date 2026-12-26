@@ -146,20 +146,20 @@ func readVarint(r io.ByteReader) (uint64, error) {
 
 type capsuleParser struct {
 	br  *bufio.Reader
-	cur *io.LimitedReader
+	cur io.LimitedReader
 }
 
 func newCapsuleParser(r io.Reader) *capsuleParser {
 	br, ok := r.(*bufio.Reader)
 	if !ok {
-		br = bufio.NewReader(r)
+		br = bufio.NewReaderSize(r, 32*1024)
 	}
 	return &capsuleParser{br: br}
 }
 
-func (p *capsuleParser) Next() (capsuleType, io.Reader, error) {
-	if p.cur != nil && p.cur.N > 0 {
-		if _, err := io.Copy(io.Discard, p.cur); err != nil {
+func (p *capsuleParser) Next() (capsuleType, *io.LimitedReader, error) {
+	if p.cur.N > 0 {
+		if _, err := io.Copy(io.Discard, &p.cur); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -177,8 +177,8 @@ func (p *capsuleParser) Next() (capsuleType, io.Reader, error) {
 	if length > math.MaxInt64 {
 		return 0, nil, fmt.Errorf("capsule length %d overflows int64", length)
 	}
-	p.cur = &io.LimitedReader{R: p.br, N: int64(length)}
-	return capsuleType(ct), p.cur, nil
+	p.cur = io.LimitedReader{R: p.br, N: int64(length)}
+	return capsuleType(ct), &p.cur, nil
 }
 
 type assignedAddress struct {

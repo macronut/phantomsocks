@@ -182,6 +182,7 @@ func (u *Upstream) buildTLSConfig() *tls.Config {
 	conf := &tls.Config{
 		ServerName:         serverName,
 		InsecureSkipVerify: u.Options.Hints&HintInsecure != 0,
+		ClientSessionCache: tls.NewLRUClientSessionCache(64),
 	}
 	if u.URL != nil && u.URL.Scheme == "quic" {
 		conf.NextProtos = []string{doqALPN}
@@ -423,5 +424,5 @@ func (u *Upstream) lookupHTTPS(request []byte, dialers *Dialers) ([]byte, error)
 	}
 	defer resp.Body.Close()
 
-	return io.ReadAll(resp.Body)
+	return readDoHResponse(resp)
 }

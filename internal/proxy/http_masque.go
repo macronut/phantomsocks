@@ -259,20 +259,20 @@ func readProxyVarint(r io.ByteReader) (uint64, error) {
 
 type proxyCapsuleParser struct {
 	br  *bufio.Reader
-	cur *io.LimitedReader
+	cur io.LimitedReader
 }
 
 func newProxyCapsuleParser(r io.Reader) *proxyCapsuleParser {
 	br, ok := r.(*bufio.Reader)
 	if !ok {
-		br = bufio.NewReader(r)
+		br = bufio.NewReaderSize(r, 32*1024)
 	}
 	return &proxyCapsuleParser{br: br}
 }
 
-func (p *proxyCapsuleParser) Next() (uint64, io.Reader, error) {
-	if p.cur != nil && p.cur.N > 0 {
-		if _, err := io.Copy(io.Discard, p.cur); err != nil {
+func (p *proxyCapsuleParser) Next() (uint64, *io.LimitedReader, error) {
+	if p.cur.N > 0 {
+		if _, err := io.Copy(io.Discard, &p.cur); err != nil {
 			return 0, nil, err
 		}
 	}
@@ -290,8 +290,28 @@ func (p *proxyCapsuleParser) Next() (uint64, io.Reader, error) {
 	if length > math.MaxInt64 {
 		return 0, nil, fmt.Errorf("capsule length %d overflows int64", length)
 	}
-	p.cur = &io.LimitedReader{R: p.br, N: int64(length)}
-	return ct, p.cur, nil
+	p.cur = io.LimitedReader{R: p.br, N: int64(length)}
+	return ct, &p.cur, nil
+}
+
+func readProxyVarintFromReader(r io.Reader) (uint64, error) {
+	var first [1]byte
+	if _, err := io.ReadFull(r, first[:]); err != nil {
+		return 0, err
+	}
+	n := 1 << (first[0] >> 6)
+	v := uint64(first[0] & 0x3f)
+	if n == 1 {
+		return v, nil
+	}
+	var rest [7]byte
+	if _, err := io.ReadFull(r, rest[:n-1]); err != nil {
+		return 0, io.ErrUnexpectedEOF
+	}
+	for _, b := range rest[:n-1] {
+		v = (v << 8) | uint64(b)
+	}
+	return v, nil
 }
 
 type httpProxyAddr struct {
@@ -308,42 +328,58 @@ type capsuleConnectUDPConn struct {
 	conn     net.Conn
 	parser   *proxyCapsuleParser
 	remote   net.Addr
-	readBuf  []byte
 	writeMu  sync.Mutex
 	writeBuf []byte
 }
 
 func (c *capsuleConnectUDPConn) Read(p []byte) (int, error) {
-	if c.readBuf == nil {
-		c.readBuf = make([]byte, maxConnectUDPCapsuleSize+1)
-	}
 	for {
 		ct, cr, err := c.parser.Next()
 		if err != nil {
 			return 0, err
 		}
-		if ct != capsuleTypeDatagram {
+		if ct != capsuleTypeDatagram || cr.N > maxConnectUDPCapsuleSize {
 			if _, err := io.Copy(io.Discard, cr); err != nil {
 				return 0, err
 			}
 			continue
 		}
-		n, err := io.ReadFull(cr, c.readBuf)
-		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		cid, err := readProxyVarintFromReader(cr)
+		if err != nil {
+			if (err == io.EOF || err == io.ErrUnexpectedEOF) && cr.N == 0 {
+				continue
+			}
+			if err == io.EOF {
+				return 0, io.ErrUnexpectedEOF
+			}
 			return 0, err
 		}
-		if n == len(c.readBuf) {
+		if cid != connectUDPDatagramCtxID {
 			if _, err := io.Copy(io.Discard, cr); err != nil {
 				return 0, err
 			}
 			continue
 		}
-		dgram := c.readBuf[:n]
-		cid, consumed, err := parseProxyVarint(dgram)
-		if err != nil || cid != connectUDPDatagramCtxID {
-			continue
+		want := int(cr.N)
+		toRead := min(len(p), want)
+		if toRead == 0 {
+			if cr.N > 0 {
+				if _, err := io.Copy(io.Discard, cr); err != nil {
+					return 0, err
+				}
+			}
+			return 0, nil
 		}
-		return copy(p, dgram[consumed:]), nil
+		n, err := io.ReadFull(cr, p[:toRead])
+		if err != nil {
+			return 0, err
+		}
+		if cr.N > 0 {
+			if _, err := io.Copy(io.Discard, cr); err != nil {
+				return 0, err
+			}
+		}
+		return n, nil
 	}
 }
 
@@ -425,6 +461,7 @@ func dialHTTP1ProxyUDP(outbound *config.Outbound, host string, port int, deadlin
 			NextProtos:         []string{"http/1.1"},
 			MinVersion:         minTLS,
 			InsecureSkipVerify: outbound.Hints.TLS&config.TLSHintInsecure != 0,
+			ClientSessionCache: proxyTLSSessionCache,
 		}
 		if net.ParseIP(proxyHost) == nil {
 			tlsCfg.ServerName = proxyHost

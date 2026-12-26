@@ -18,7 +18,11 @@ import (
 	"github.com/macronut/godivert"
 )
 
-const winDivertTFOCookieTTL = 30 * time.Minute
+const (
+	winDivertTFOCookieTTL      = 30 * time.Minute
+	winDivertMaxTFOCookies     = 1024
+	winDivertRandFlowIdleClose = 5 * time.Second
+)
 
 type winDivertTFOCookie struct {
 	cookie  []byte
@@ -57,25 +61,51 @@ func (c *randFlowCloseConn) Unwrap() net.Conn {
 	return c.Conn
 }
 
+type winDivertFlowHandle struct {
+	raw       *godivert.WinDivertHandle
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (h *winDivertFlowHandle) close() error {
+	if h == nil {
+		return nil
+	}
+	h.closeOnce.Do(func() {
+		if h.raw != nil {
+			h.closeErr = h.raw.Close()
+		}
+	})
+	return h.closeErr
+}
+
 var (
-	tfoCookies            sync.Map // map[string]winDivertTFOCookie
+	tfoCookiesMu          sync.RWMutex
+	tfoCookies            = make(map[string]winDivertTFOCookie)
 	winDivertStartMu      sync.Once
 	winDivertLock         sync.Mutex
 	winDivert             *godivert.WinDivertHandle
-	winDivertRandFlowOnce sync.Once
-	winDivertRandFlowMu   sync.Mutex
+	winDivertRandFlowMu   sync.RWMutex
 	winDivertRandFlows    map[handshakeKey]*winDivertFlowEntry
 	winDivertRandFlowCnt  atomic.Int32
+	winDivertRandFlowHdl  *winDivertFlowHandle
+	winDivertRandFlowIdle *time.Timer
 )
 
 func loadWinDivertTFOCookie(dstIP string) ([]byte, bool) {
-	v, ok := tfoCookies.Load(dstIP)
+	now := time.Now()
+	tfoCookiesMu.RLock()
+	entry, ok := tfoCookies[dstIP]
+	tfoCookiesMu.RUnlock()
 	if !ok {
 		return nil, false
 	}
-	entry := v.(winDivertTFOCookie)
-	if len(entry.cookie) == 0 || time.Now().After(entry.expires) {
-		tfoCookies.Delete(dstIP)
+	if len(entry.cookie) == 0 || now.After(entry.expires) {
+		tfoCookiesMu.Lock()
+		if cur, ok := tfoCookies[dstIP]; ok && (len(cur.cookie) == 0 || now.After(cur.expires)) {
+			delete(tfoCookies, dstIP)
+		}
+		tfoCookiesMu.Unlock()
 		return nil, false
 	}
 	return entry.cookie, true
@@ -85,14 +115,29 @@ func storeWinDivertTFOCookie(dstIP string, cookie []byte) {
 	if len(cookie) == 0 {
 		return
 	}
-	tfoCookies.Store(dstIP, winDivertTFOCookie{
+	now := time.Now()
+	tfoCookiesMu.Lock()
+	if _, exists := tfoCookies[dstIP]; !exists && len(tfoCookies) >= winDivertMaxTFOCookies {
+		for k, v := range tfoCookies {
+			if now.After(v.expires) {
+				delete(tfoCookies, k)
+			}
+		}
+		if len(tfoCookies) >= winDivertMaxTFOCookies {
+			clear(tfoCookies)
+		}
+	}
+	tfoCookies[dstIP] = winDivertTFOCookie{
 		cookie:  bytes.Clone(cookie),
-		expires: time.Now().Add(winDivertTFOCookieTTL),
-	})
+		expires: now.Add(winDivertTFOCookieTTL),
+	}
+	tfoCookiesMu.Unlock()
 }
 
 func deleteWinDivertTFOCookie(dstIP string) {
-	tfoCookies.Delete(dstIP)
+	tfoCookiesMu.Lock()
+	delete(tfoCookies, dstIP)
+	tfoCookiesMu.Unlock()
 }
 
 type winDivertBackend struct {
@@ -120,7 +165,6 @@ func sendWinDivertRaw(raw []byte, count int) error {
 		PacketLen: uint(len(raw)),
 		Addr:      &divertAddr,
 	}
-	divertPacket.ParseHeaders()
 
 	for range count {
 		if _, err := winDivert.Send(&divertPacket); err != nil {
@@ -369,6 +413,21 @@ func registerWinDivertRandFlow(key handshakeKey, entry *winDivertFlowEntry) {
 		winDivertRandFlowCnt.Add(1)
 	}
 	winDivertRandFlows[key] = entry
+	if winDivertRandFlowIdle != nil {
+		winDivertRandFlowIdle.Stop()
+		winDivertRandFlowIdle = nil
+	}
+	if winDivertRandFlowHdl == nil {
+		const filter = "outbound and ipv6 and tcp and tcp.PayloadLength > 0 and !impostor"
+		raw, err := godivert.WinDivertOpen(filter, 0, 2, 0)
+		if err != nil {
+			slog.Error("winDivert rand-flow open failed", "err", err)
+		} else {
+			handle := &winDivertFlowHandle{raw: raw}
+			winDivertRandFlowHdl = handle
+			go monitorWinDivertRandFlow(handle)
+		}
+	}
 	winDivertRandFlowMu.Unlock()
 }
 
@@ -376,7 +435,24 @@ func unregisterWinDivertRandFlow(key handshakeKey, entry *winDivertFlowEntry) {
 	winDivertRandFlowMu.Lock()
 	if cur, ok := winDivertRandFlows[key]; ok && cur == entry {
 		delete(winDivertRandFlows, key)
-		winDivertRandFlowCnt.Add(-1)
+		if winDivertRandFlowCnt.Add(-1) == 0 && winDivertRandFlowHdl != nil {
+			if winDivertRandFlowIdle != nil {
+				winDivertRandFlowIdle.Stop()
+			}
+			winDivertRandFlowIdle = time.AfterFunc(winDivertRandFlowIdleClose, func() {
+				winDivertRandFlowMu.Lock()
+				if winDivertRandFlowCnt.Load() == 0 && winDivertRandFlowHdl != nil {
+					h := winDivertRandFlowHdl
+					winDivertRandFlowHdl = nil
+					winDivertRandFlowIdle = nil
+					winDivertRandFlowMu.Unlock()
+					_ = h.close()
+					return
+				}
+				winDivertRandFlowIdle = nil
+				winDivertRandFlowMu.Unlock()
+			})
+		}
 	}
 	winDivertRandFlowMu.Unlock()
 }
@@ -385,9 +461,9 @@ func lookupWinDivertRandFlow(key handshakeKey) *winDivertFlowEntry {
 	if winDivertRandFlowCnt.Load() == 0 {
 		return nil
 	}
-	winDivertRandFlowMu.Lock()
+	winDivertRandFlowMu.RLock()
 	entry := winDivertRandFlows[key]
-	winDivertRandFlowMu.Unlock()
+	winDivertRandFlowMu.RUnlock()
 	return entry
 }
 
@@ -410,36 +486,38 @@ func maybeRandomizeWinDivertFlowLabel(raw []byte) {
 	}
 	seq := binary.BigEndian.Uint32(raw[44:48])
 	if entry.tracker.Contains(seq) {
-		SetIPv6FlowLabel(raw, RandomFlowLabel())
+		SetIPv6FlowLabel(raw, entry.tracker.NextFlowLabel())
 	}
 }
 
-func monitorWinDivertRandFlow(handle *godivert.WinDivertHandle) {
-	defer handle.Close()
+func monitorWinDivertRandFlow(handle *winDivertFlowHandle) {
+	defer func() {
+		winDivertRandFlowMu.Lock()
+		if winDivertRandFlowHdl == handle {
+			winDivertRandFlowHdl = nil
+		}
+		winDivertRandFlowMu.Unlock()
+		_ = handle.close()
+	}()
 
 	for {
-		pkt, err := handle.Recv()
+		pkt, err := handle.raw.Recv()
 		if err != nil {
+			winDivertRandFlowMu.RLock()
+			closed := winDivertRandFlowHdl != handle
+			winDivertRandFlowMu.RUnlock()
+			if closed {
+				return
+			}
 			slog.Error("winDivert rand-flow recv failed", "err", err)
+			time.Sleep(5 * time.Millisecond)
 			continue
 		}
 		if !pkt.Addr.Impostor() && winDivertRandFlowCnt.Load() > 0 {
 			maybeRandomizeWinDivertFlowLabel(pkt.Raw)
 		}
-		handle.Send(pkt)
+		handle.raw.Send(pkt)
 	}
-}
-
-func ensureWinDivertRandFlowMonitor() {
-	winDivertRandFlowOnce.Do(func() {
-		const filter = "outbound and ipv6 and tcp and tcp.PayloadLength > 0 and !impostor"
-		handle, err := godivert.WinDivertOpen(filter, 0, 2, 0)
-		if err != nil {
-			slog.Error("winDivert rand-flow open failed", "err", err)
-			return
-		}
-		go monitorWinDivertRandFlow(handle)
-	})
 }
 
 func attachWinDivertRandFlow(conn net.Conn, info *ConnectionInfo, raddr *net.TCPAddr, cfg DialConfig) net.Conn {
@@ -450,7 +528,6 @@ func attachWinDivertRandFlow(conn net.Conn, info *ConnectionInfo, raddr *net.TCP
 	if !ok {
 		return conn
 	}
-	ensureWinDivertRandFlowMonitor()
 	entry := &winDivertFlowEntry{tracker: &RandFlowTracker{}}
 	registerWinDivertRandFlow(key, entry)
 	info.onRandFlow = entry.tracker.Add

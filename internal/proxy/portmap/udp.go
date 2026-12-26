@@ -1,14 +1,59 @@
 package portmap
 
 import (
+	"bytes"
+	"errors"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/macronut/phantomsocks/internal/netutil"
 )
+
+const (
+	portmapUDPIdleTimeout   = 2 * time.Minute
+	portmapUDPMaxSessions   = 4096
+	portmapUDPMaxDialWorker = 64
+	portmapUDPMaxQueued     = 32
+)
+
+type portmapUDPSession struct {
+	conn     net.Conn
+	deadline *netutil.DeadlineThrottler
+
+	mu      sync.Mutex
+	ready   bool
+	closed  bool
+	pending [][]byte
+}
+
+func (s *portmapUDPSession) enqueueOrWrite(data []byte) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return net.ErrClosed
+	}
+	if !s.ready {
+		if len(s.pending) < portmapUDPMaxQueued {
+			s.pending = append(s.pending, bytes.Clone(data))
+		}
+		s.mu.Unlock()
+		return nil
+	}
+	conn := s.conn
+	s.mu.Unlock()
+	if _, err := conn.Write(data); err != nil {
+		return err
+	}
+	if s.deadline != nil {
+		_ = s.deadline.RefreshRead(conn)
+	}
+	return nil
+}
 
 // ServeUDP forwards UDP datagrams from address to target.
 func ServeUDP(address, target string) error {
@@ -27,36 +72,47 @@ func ServeUDP(address, target string) error {
 		if err != nil {
 			return err
 		}
+		defer localConn.Close()
 
-		var srcAddr *net.UDPAddr
+		var srcAddr atomic.Pointer[netip.AddrPort]
 		conn, err := netutil.DialUDP(target)
 		if err != nil {
 			return err
 		}
+		defer conn.Close()
 
-		go func(raddr **net.UDPAddr, conn net.Conn) {
+		go func(conn net.Conn) {
 			data := make([]byte, 1500)
 			for {
 				n, err := conn.Read(data)
 				if err != nil {
+					if errors.Is(err, net.ErrClosed) {
+						return
+					}
 					slog.Error("UDP portmap upstream read failed", "err", err)
+					time.Sleep(5 * time.Millisecond)
 					continue
 				}
-				if *raddr != nil {
-					localConn.WriteToUDP(data[:n], *raddr)
+				if ap := srcAddr.Load(); ap != nil {
+					localConn.WriteToUDPAddrPort(data[:n], *ap)
 				}
 			}
-		}(&srcAddr, conn)
+		}(conn)
 
 		data := make([]byte, 1500)
 		for {
-			var n int
-			n, srcAddr, err = localConn.ReadFromUDP(data)
+			n, ap, err := localConn.ReadFromUDPAddrPort(data)
 			if err != nil {
-				srcAddr = nil
+				if errors.Is(err, net.ErrClosed) {
+					return nil
+				}
+				srcAddr.Store(nil)
 				slog.Error("UDP portmap read failed", "err", err)
+				time.Sleep(5 * time.Millisecond)
 				continue
 			}
+			apCopy := ap
+			srcAddr.Store(&apCopy)
 			conn.Write(data[:n])
 		}
 	}
@@ -68,58 +124,123 @@ func ServeUDP(address, target string) error {
 	}
 	defer localConn.Close()
 
-	var udpLock sync.Mutex
-	udpMap := make(map[string]net.Conn)
+	var udpLock sync.RWMutex
+	udpMap := make(map[netip.AddrPort]*portmapUDPSession)
+	dialSem := make(chan struct{}, portmapUDPMaxDialWorker)
 	data := make([]byte, 1500)
 
 	for {
-		n, clientAddr, err := localConn.ReadFromUDP(data)
+		n, clientAddr, err := localConn.ReadFromUDPAddrPort(data)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
 			slog.Error("UDP portmap read failed", "err", err)
+			time.Sleep(5 * time.Millisecond)
 			continue
 		}
+		if clientAddr.Addr().Is4In6() {
+			clientAddr = netip.AddrPortFrom(clientAddr.Addr().Unmap(), clientAddr.Port())
+		}
 
-		udpLock.Lock()
-		udpConn, ok := udpMap[clientAddr.String()]
+		udpLock.RLock()
+		sess, ok := udpMap[clientAddr]
+		udpLock.RUnlock()
 		if ok {
-			udpConn.Write(data[:n])
-			udpLock.Unlock()
+			_ = sess.enqueueOrWrite(data[:n])
 			continue
 		}
 
-		slog.Info("UDP portmap", "client", clientAddr.String(), "target", target)
-		udpLock.Unlock()
-
-		remoteConn, err := netutil.DialUDP(target)
-		if err != nil {
-			slog.Error("UDP portmap dial failed", "target", target, "err", err)
-			continue
+		dl := netutil.NewDeadlineThrottler(portmapUDPIdleTimeout)
+		sess = &portmapUDPSession{
+			deadline: &dl,
+			pending:  [][]byte{bytes.Clone(data[:n])},
 		}
 
 		udpLock.Lock()
-		udpMap[clientAddr.String()] = remoteConn
-		_, err = remoteConn.Write(data[:n])
+		if existing, exists := udpMap[clientAddr]; exists {
+			udpLock.Unlock()
+			_ = existing.enqueueOrWrite(data[:n])
+			continue
+		}
+		if len(udpMap) >= portmapUDPMaxSessions {
+			udpLock.Unlock()
+			slog.Warn("UDP portmap session limit", "client", clientAddr)
+			continue
+		}
+		udpMap[clientAddr] = sess
 		udpLock.Unlock()
-		if err != nil {
-			slog.Error("UDP portmap write failed", "err", err)
+
+		select {
+		case dialSem <- struct{}{}:
+		default:
+			udpLock.Lock()
+			if cur, exists := udpMap[clientAddr]; exists && cur == sess {
+				delete(udpMap, clientAddr)
+			}
+			udpLock.Unlock()
+			slog.Warn("UDP portmap dial concurrency limit", "client", clientAddr)
 			continue
 		}
 
-		go func(clientAddr net.UDPAddr, remoteConn net.Conn) {
-			buf := make([]byte, 1500)
-			remoteConn.SetReadDeadline(time.Now().Add(2 * time.Minute))
+		slog.Info("UDP portmap", "client", clientAddr, "target", target)
+		go func(addr netip.AddrPort, sess *portmapUDPSession) {
+			cleanup := func() {
+				sess.mu.Lock()
+				sess.closed = true
+				sess.pending = nil
+				sess.mu.Unlock()
+				udpLock.Lock()
+				if cur, exists := udpMap[addr]; exists && cur == sess {
+					delete(udpMap, addr)
+				}
+				udpLock.Unlock()
+			}
+
+			remoteConn, dialErr := netutil.DialUDP(target)
+			<-dialSem
+			if dialErr != nil {
+				slog.Error("UDP portmap dial failed", "target", target, "err", dialErr)
+				cleanup()
+				return
+			}
+			defer func() {
+				cleanup()
+				remoteConn.Close()
+			}()
+
+			sess.mu.Lock()
+			sess.conn = remoteConn
+			sess.mu.Unlock()
+
 			for {
-				n, err := remoteConn.Read(buf)
-				if err != nil {
-					udpLock.Lock()
-					delete(udpMap, clientAddr.String())
-					udpLock.Unlock()
-					remoteConn.Close()
+				sess.mu.Lock()
+				if len(sess.pending) == 0 {
+					sess.ready = true
+					sess.mu.Unlock()
+					break
+				}
+				queued := sess.pending
+				sess.pending = nil
+				sess.mu.Unlock()
+				for _, pkt := range queued {
+					if _, werr := remoteConn.Write(pkt); werr != nil {
+						slog.Error("UDP portmap write failed", "err", werr)
+						return
+					}
+				}
+			}
+
+			buf := make([]byte, 1500)
+			_ = sess.deadline.ForceRead(remoteConn)
+			for {
+				rn, rerr := remoteConn.Read(buf)
+				if rerr != nil {
 					return
 				}
-				remoteConn.SetReadDeadline(time.Now().Add(2 * time.Minute))
-				localConn.WriteToUDP(buf[:n], &clientAddr)
+				_ = sess.deadline.RefreshRead(remoteConn)
+				localConn.WriteToUDPAddrPort(buf[:rn], addr)
 			}
-		}(*clientAddr, remoteConn)
+		}(clientAddr, sess)
 	}
 }

@@ -79,11 +79,14 @@ type darwinTCPConnectionInfo struct {
 	Txretransmitpackets uint64
 }
 
+const darwinMaxTFOCookies = 1024
+
 var (
 	libc_connectx_trampoline_addr uintptr
 
 	// darwinTFOCache records destination IPs whose kernel TFO cookie has been primed and verified.
-	darwinTFOCache sync.Map
+	darwinTFOCacheMu sync.RWMutex
+	darwinTFOCache   = make(map[string]time.Time)
 )
 
 //go:cgo_import_dynamic libc_connectx connectx "/usr/lib/libSystem.B.dylib"
@@ -125,17 +128,45 @@ func getsockoptDarwinTCPConnectionInfo(fd int) (darwinTCPConnectionInfo, error) 
 }
 
 func hasPrimedDarwinTFO(dstIP string) bool {
-	if exp, ok := darwinTFOCache.Load(dstIP); ok {
-		if time.Now().Before(exp.(time.Time)) {
-			return true
-		}
-		darwinTFOCache.Delete(dstIP)
+	now := time.Now()
+	darwinTFOCacheMu.RLock()
+	exp, ok := darwinTFOCache[dstIP]
+	darwinTFOCacheMu.RUnlock()
+	if !ok {
+		return false
 	}
+	if now.Before(exp) {
+		return true
+	}
+	darwinTFOCacheMu.Lock()
+	if cur, ok := darwinTFOCache[dstIP]; ok && !now.Before(cur) {
+		delete(darwinTFOCache, dstIP)
+	}
+	darwinTFOCacheMu.Unlock()
 	return false
 }
 
 func markPrimedDarwinTFO(dstIP string) {
-	darwinTFOCache.Store(dstIP, time.Now().Add(darwinTFOCookieTTL))
+	now := time.Now()
+	darwinTFOCacheMu.Lock()
+	if _, exists := darwinTFOCache[dstIP]; !exists && len(darwinTFOCache) >= darwinMaxTFOCookies {
+		for k, exp := range darwinTFOCache {
+			if !now.Before(exp) {
+				delete(darwinTFOCache, k)
+			}
+		}
+		if len(darwinTFOCache) >= darwinMaxTFOCookies {
+			clear(darwinTFOCache)
+		}
+	}
+	darwinTFOCache[dstIP] = now.Add(darwinTFOCookieTTL)
+	darwinTFOCacheMu.Unlock()
+}
+
+func deletePrimedDarwinTFO(dstIP string) {
+	darwinTFOCacheMu.Lock()
+	delete(darwinTFOCache, dstIP)
+	darwinTFOCacheMu.Unlock()
 }
 
 type darwinSockaddr struct {
@@ -343,7 +374,7 @@ func (c *darwinTFOConn) verifyTFOState() {
 
 	if info.TFOFlags&(tfoFlagCookieWrong|tfoFlagNoCookieRcv|tfoFlagSynLoss|tfoFlagHeuristicsDisable|tfoFlagSendBlackhole) != 0 ||
 		(info.State >= tcpStateEstablished && info.TFOFlags&tfoFlagSynDataSent == 0) {
-		darwinTFOCache.Delete(c.dstIP)
+		deletePrimedDarwinTFO(c.dstIP)
 		return
 	}
 	if info.TFOFlags&tfoFlagCookieRcv != 0 {
@@ -407,6 +438,16 @@ func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepal
 		return dialDarwinFastOpen(laddr, raddr, ttl, mss, keepalive, timeout)
 	}
 	return dialUnixWithOption(laddr, raddr, ttl, mss, keepalive, timeout, nil)
+}
+
+// DialUserspace opens a TCP connection on macOS for userspace outbounds.
+func DialUserspace(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepalive, _ bool, timeout time.Duration) (net.Conn, error) {
+	return DialWithOption(laddr, raddr, ttl, mss, tcpFastOpen, keepalive, timeout)
+}
+
+// SetIPv6AutoFlowLabel is a no-op on macOS.
+func SetIPv6AutoFlowLabel(conn net.Conn, enable bool) error {
+	return nil
 }
 
 // GetOriginalDST returns the local TCP address of conn on macOS.

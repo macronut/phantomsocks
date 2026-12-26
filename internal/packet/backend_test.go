@@ -85,7 +85,7 @@ func TestCurrentBackend(t *testing.T) {
 	if _, ok := TunnelHints()["rand-flow"]; !ok {
 		t.Fatal("expected TunnelHints to include rand-flow")
 	}
-	wantRandFlow := b.Name() == "windivert" || (runtime.GOOS == "linux" && b.Name() == "rawsocket")
+	wantRandFlow := b.Name() == "windivert" || (runtime.GOOS == "linux" && (b.Name() == "rawsocket" || b.Name() == "user"))
 	if _, ok := hints["rand-flow"]; ok != wantRandFlow {
 		t.Fatalf("%s/%s backend rand-flow support = %v, want %v", runtime.GOOS, b.Name(), ok, wantRandFlow)
 	}
@@ -164,5 +164,17 @@ func TestRandFlowTrackerAndHelpers(t *testing.T) {
 	tracker.PruneBefore(4)
 	if !tracker.IsEmpty() {
 		t.Fatal("expected tracker to be empty after pruning past range end")
+	}
+
+	var prev uint32
+	for range 10000 {
+		fl := tracker.NextFlowLabel()
+		if fl == 0 || fl > 0xfffff {
+			t.Fatalf("NextFlowLabel() = %#x, want in [1, 0xfffff]", fl)
+		}
+		if fl == prev {
+			t.Fatalf("adjacent NextFlowLabel() repeated %#x", fl)
+		}
+		prev = fl
 	}
 }

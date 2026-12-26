@@ -122,6 +122,20 @@ func TestGetSNIServerNameOutOfBoundsStillRejected(t *testing.T) {
 	}
 }
 
+func TestGetTLSVersionTruncatedSupportedVersions(t *testing.T) {
+	// Malformed supported_versions extension claiming more bytes than present must not panic.
+	ext := []byte{
+		byte(tlsExtSupportedVersions >> 8), byte(tlsExtSupportedVersions) & 0xff,
+		0x00, 0x01, // extLen = 1
+		0x10,       // claims 16 bytes of versions
+	}
+	hello := buildClientHelloRecord(t, ext)
+	hello[9], hello[10] = 0x03, 0x03 // ClientHello legacy_version = TLS 1.2
+	if got := GetTLSVersion(hello); got != 0x0303 {
+		t.Fatalf("GetTLSVersion = %x, want 0x0303", got)
+	}
+}
+
 type parsedTLSRecord struct {
 	contentType byte
 	version     uint16

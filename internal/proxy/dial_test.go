@@ -344,3 +344,84 @@ func TestSendMagicPacketRaceSkipsSleep(t *testing.T) {
 		t.Fatalf("sendMagicPacket with TCPHintRace took %v, expected <10ms", elapsed)
 	}
 }
+
+func TestWriteUserspacePayloadRandFlowToggle(t *testing.T) {
+	origSend := sendWithOption
+	origFlow := setIPv6AutoFlowLabel
+	defer func() {
+		sendWithOption = origSend
+		setIPv6AutoFlowLabel = origFlow
+	}()
+
+	var toggles []bool
+	setIPv6AutoFlowLabel = func(_ net.Conn, enable bool) error {
+		toggles = append(toggles, enable)
+		return nil
+	}
+	sendWithOption = func(conn net.Conn, payload, _ []byte, _, _ int) error {
+		_, err := conn.Write(payload)
+		return err
+	}
+
+	header := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+	offset := bytes.Index(header, []byte("example.com"))
+	length := len("example.com")
+
+	// 1. Standalone rand-flow: splits at SNI midpoint and alternates true/false across both segments.
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	defer s1.Close()
+	var chunks [][]byte
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 256)
+		for range 2 {
+			n, err := s1.Read(buf)
+			if err != nil {
+				return
+			}
+			chunks = append(chunks, bytes.Clone(buf[:n]))
+		}
+	}()
+
+	if err := writeUserspacePayload(c1, header, offset, length, config.TCPHintRandFlow, 64); err != nil {
+		t.Fatalf("writeUserspacePayload(rand-flow): %v", err)
+	}
+	<-readDone
+	cut := offset + length/2
+	if len(chunks) != 2 || !bytes.Equal(chunks[0], header[:cut]) || !bytes.Equal(chunks[1], header[cut:]) {
+		t.Fatalf("standalone rand-flow chunks = %q, want [%q, %q]", chunks, header[:cut], header[cut:])
+	}
+	wantSingle := []bool{true, false}
+	if len(toggles) != len(wantSingle) || toggles[0] != wantSingle[0] || toggles[1] != wantSingle[1] {
+		t.Fatalf("standalone rand-flow toggles = %v, want %v", toggles, wantSingle)
+	}
+
+	// 2. tcp-frag + rand-flow: alternates true/false across 4 segments and restores false on exit.
+	toggles = nil
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+	go func() {
+		buf := make([]byte, 256)
+		for {
+			if _, err := s2.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	if err := writeUserspacePayload(c2, header, offset, length, config.TCPHintFrag|config.TCPHintRandFlow, 64); err != nil {
+		t.Fatalf("writeUserspacePayload(frag+rand-flow): %v", err)
+	}
+	wantFrag := []bool{true, false, true, false}
+	if len(toggles) != len(wantFrag) {
+		t.Fatalf("frag+rand-flow toggles = %v, want %v", toggles, wantFrag)
+	}
+	for i := range wantFrag {
+		if toggles[i] != wantFrag[i] {
+			t.Fatalf("frag+rand-flow toggles[%d] = %v, want %v (all=%v)", i, toggles[i], wantFrag[i], toggles)
+		}
+	}
+}

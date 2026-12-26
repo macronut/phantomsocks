@@ -64,60 +64,71 @@ func GetRequestHost(b []byte) (offset, length int) {
 	return GetHost(b)
 }
 
+func extractHostHeader(headers string) (string, bool) {
+	for line := range strings.SplitSeq(headers, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			return "", false
+		}
+		if len(line) >= 5 && strings.EqualFold(line[:5], "host:") {
+			return strings.TrimSpace(line[5:]), true
+		}
+	}
+	return "", false
+}
+
+func hasCRLFOrCtrl(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 // HTTPMove writes a synthetic HTTP 200 or 302 redirect response to conn.
 func HTTPMove(conn net.Conn, host string, b []byte) bool {
-	data := make([]byte, 1460)
-	n := 0
+	var buf bytes.Buffer
+	reqLine, rest, hasLine := strings.Cut(string(b), "\r\n")
+	var targetPath string
+	if hasLine {
+		parts := strings.Fields(reqLine)
+		if len(parts) != 3 || !strings.HasPrefix(parts[2], "HTTP/") || hasCRLFOrCtrl(parts[1]) {
+			return false
+		}
+		targetPath = parts[1]
+	}
+
 	switch host {
 	case "":
 		slog.Debug("HTTPMove request", "bytes", len(b))
-		n += copy(data[n:], "HTTP/1.1 200 OK")
+		buf.WriteString("HTTP/1.1 200 OK")
 	case "https", "h3":
-		n += copy(data[n:], "HTTP/1.1 302 Found\r\nLocation: https://")
-
-		header := string(b)
-		start := strings.Index(header, "Host: ")
-		if start < 0 {
+		if !hasLine {
 			return false
 		}
-		start += 6
-		end := strings.Index(header[start:], "\r\n")
-		if end < 0 {
+		hostVal, ok := extractHostHeader(rest)
+		if !ok || hostVal == "" || hasCRLFOrCtrl(hostVal) || strings.ContainsRune(hostVal, ' ') {
 			return false
 		}
-		end += start
-		n += copy(data[n:], header[start:end])
-
-		start = 4
-		end = strings.Index(header[start:], " ")
-		if end < 0 {
-			return false
-		}
-		end += start
-		n += copy(data[n:], header[start:end])
+		buf.WriteString("HTTP/1.1 302 Found\r\nLocation: https://")
+		buf.WriteString(hostVal)
+		buf.WriteString(targetPath)
 	default:
-		n += copy(data[n:], "HTTP/1.1 302 Found\r\nLocation: ")
-		n += copy(data[n:], host)
-
-		start := 4
-		if start >= len(b) {
+		if !hasLine || hasCRLFOrCtrl(host) {
 			return false
 		}
-		header := string(b)
-		end := strings.Index(header[start:], " ")
-		if end < 0 {
-			return false
-		}
-		end += start
-		n += copy(data[n:], header[start:end])
+		buf.WriteString("HTTP/1.1 302 Found\r\nLocation: ")
+		buf.WriteString(host)
+		buf.WriteString(targetPath)
 	}
 
-	n += copy(data[n:], "\r\nCache-Control: private")
+	buf.WriteString("\r\nCache-Control: private")
 	if host == "h3" {
-		n += copy(data[n:], "\r\nAlt-Svc: h3=\":443\"; ma=2592000,h3-29=\":443\"; ma=2592000; persist=1")
+		buf.WriteString("\r\nAlt-Svc: h3=\":443\"; ma=2592000,h3-29=\":443\"; ma=2592000; persist=1")
 	}
-	n += copy(data[n:], "\r\nContent-Length: 0\r\n\r\n")
+	buf.WriteString("\r\nContent-Length: 0\r\n\r\n")
 
-	conn.Write(data[:n])
-	return true
+	_, err := conn.Write(buf.Bytes())
+	return err == nil
 }

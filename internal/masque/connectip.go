@@ -762,6 +762,11 @@ func (m *ConnectIPEndpoint) runSession(ctx context.Context, sess *connectIPSessi
 func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSession) error {
 	parser := newCapsuleParser(sess.capsuleReader)
 	dgramBuf := make([]byte, maxDatagramCapsuleSize+1)
+	checkReady := func() {
+		if sess.stack.hasAssignedAddress() && sess.stack.hasPeerRoutes() {
+			sess.readyOnce.Do(func() { close(sess.ready) })
+		}
+	}
 	for {
 		ct, cr, err := parser.Next()
 		if err != nil {
@@ -773,14 +778,7 @@ func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSes
 
 		switch ct {
 		case capsuleDatagram:
-			n, err := io.ReadFull(cr, dgramBuf)
-			if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return fmt.Errorf("read connect-ip DATAGRAM capsule: %w", err)
-			}
-			if n == len(dgramBuf) {
+			if cr.N > maxDatagramCapsuleSize {
 				if _, err := io.Copy(io.Discard, cr); err != nil {
 					if ctx.Err() != nil {
 						return nil
@@ -788,6 +786,14 @@ func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSes
 					return fmt.Errorf("discard oversized DATAGRAM capsule: %w", err)
 				}
 				continue
+			}
+			want := int(cr.N)
+			n, err := io.ReadFull(cr, dgramBuf[:want])
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return fmt.Errorf("read connect-ip DATAGRAM capsule: %w", err)
 			}
 			sess.stack.handleInboundDatagram(dgramBuf[:n])
 
@@ -816,6 +822,7 @@ func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSes
 			if err := sess.writeCapsule(capsuleRouteAdvertisement, routePayload); err != nil {
 				return fmt.Errorf("send ROUTE_ADVERTISEMENT capsule: %w", err)
 			}
+			checkReady()
 
 		case capsuleRouteAdvertisement:
 			routes, err := decodeRouteAdvertisement(cr)
@@ -823,6 +830,7 @@ func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSes
 				return err
 			}
 			sess.stack.SetPeerRoutes(routes)
+			checkReady()
 
 		case capsuleAddressRequest:
 			if _, err := decodeAddressRequest(cr); err != nil {
@@ -834,10 +842,6 @@ func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSes
 			if _, err := io.Copy(io.Discard, cr); err != nil {
 				return fmt.Errorf("discard unknown capsule %d: %w", ct, err)
 			}
-		}
-
-		if sess.stack.hasAssignedAddress() && sess.stack.hasPeerRoutes() {
-			sess.readyOnce.Do(func() { close(sess.ready) })
 		}
 	}
 }

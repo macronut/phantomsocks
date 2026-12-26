@@ -1,11 +1,22 @@
 package dnsproxy
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/resolver"
+)
+
+const (
+	dnsUDPBufferSize   = 4096
+	dnsUDPMaxWorkers   = 128
+	dnsTCPIdleTimeout  = 10 * time.Second
+	dnsMaxTCPMsgLength = 2046
 )
 
 // ServeUDP serves DNS queries over UDP on listenAddr.
@@ -20,55 +31,100 @@ func ServeUDP(listenAddr string) error {
 	}
 	defer conn.Close()
 
-	data := make([]byte, 512)
+	sem := make(chan struct{}, dnsUDPMaxWorkers)
+	data := make([]byte, dnsUDPBufferSize)
 	for {
-		n, clientAddr, err := conn.ReadFromUDP(data)
+		n, clientAddr, err := conn.ReadFromUDPAddrPort(data)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			time.Sleep(5 * time.Millisecond)
 			continue
 		}
 
-		request := make([]byte, n)
-		copy(request, data[:n])
-		go func(clientAddr *net.UDPAddr, request []byte) {
-			_, response := resolver.NSRequest(request, true)
-			conn.WriteToUDP(response, clientAddr)
-		}(clientAddr, request)
+		select {
+		case sem <- struct{}{}:
+			request := bytes.Clone(data[:n])
+			go func() {
+				defer func() { <-sem }()
+				_, response := resolver.NSRequest(request, true)
+				if len(response) > 0 {
+					conn.WriteToUDPAddrPort(response, clientAddr)
+				}
+			}()
+		default:
+		}
 	}
 }
 
-// ServeTCP handles a single DNS-over-TCP client connection.
+func readTCPDNSMessage(r io.Reader, scratch []byte) ([]byte, error) {
+	if _, err := io.ReadFull(r, scratch[:2]); err != nil {
+		return nil, err
+	}
+	msgLen := int(binary.BigEndian.Uint16(scratch[:2]))
+	if msgLen == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
+	if msgLen <= dnsMaxTCPMsgLength {
+		if _, err := io.ReadFull(r, scratch[2:2+msgLen]); err != nil {
+			return nil, err
+		}
+		return bytes.Clone(scratch[2 : 2+msgLen]), nil
+	}
+	msg := make([]byte, msgLen)
+	if _, err := io.ReadFull(r, msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+
+func writeTCPDNSMessage(w io.Writer, msg, scratch []byte) error {
+	n := len(msg)
+	if n == 0 || n > 0xFFFF {
+		return io.ErrShortWrite
+	}
+	if n+2 <= len(scratch) {
+		binary.BigEndian.PutUint16(scratch[:2], uint16(n))
+		copy(scratch[2:], msg)
+		_, err := w.Write(scratch[:n+2])
+		return err
+	}
+	frame := make([]byte, 2+n)
+	binary.BigEndian.PutUint16(frame[:2], uint16(n))
+	copy(frame[2:], msg)
+	_, err := w.Write(frame)
+	return err
+}
+
+// ServeTCP handles DNS-over-TCP queries on client, reusing the connection for pipelined/keep-alive queries.
 func ServeTCP(client net.Conn) {
 	defer client.Close()
 
 	var data [2048]byte
-	n, err := client.Read(data[:])
-	if err != nil {
-		return
+	for {
+		_ = client.SetReadDeadline(time.Now().Add(dnsTCPIdleTimeout))
+		request, err := readTCPDNSMessage(client, data[:])
+		if err != nil {
+			return
+		}
+		_, response := resolver.NSRequest(request, true)
+		if err := writeTCPDNSMessage(client, response, data[:]); err != nil {
+			return
+		}
 	}
-	requestLen := int(binary.BigEndian.Uint16(data[:2]))
-	if requestLen > n-2 {
-		return
-	}
-	request := make([]byte, requestLen)
-	copy(request, data[2:requestLen+2])
-
-	_, response := resolver.NSRequest(request, true)
-	responseLen := len(response)
-	binary.BigEndian.PutUint16(data[:2], uint16(responseLen))
-	copy(data[2:], response)
-	client.Write(data[:responseLen+2])
 }
 
 // ServeDoH handles DNS-over-HTTPS requests.
 func ServeDoH(w http.ResponseWriter, req *http.Request) {
-	var data [2048]byte
-	n, err := req.Body.Read(data[:])
-	if err != nil {
+	const maxDNSMessage = 0xFFFF
+	request, err := io.ReadAll(io.LimitReader(req.Body, maxDNSMessage+1))
+	if err != nil || len(request) == 0 || len(request) > maxDNSMessage {
+		http.Error(w, "invalid dns message", http.StatusBadRequest)
 		return
 	}
-	request := data[:n]
 	_, response := resolver.NSRequest(request, true)
 
 	w.Header().Set("Content-Type", "application/dns-message")
-	w.Write(response)
+	_, _ = w.Write(response)
 }

@@ -10,17 +10,32 @@ import (
 	"syscall"
 )
 
+func copyConn(dst, src net.Conn) error {
+	// Let io.Copy use ReaderFrom/WriterTo (e.g. Linux splice(2) on *net.TCPConn) when available;
+	// otherwise reuse a pooled 32 KiB buffer to avoid per-connection allocations.
+	if _, ok := dst.(io.ReaderFrom); ok {
+		_, err := io.Copy(dst, src)
+		return err
+	}
+	if _, ok := src.(io.WriterTo); ok {
+		_, err := io.Copy(dst, src)
+		return err
+	}
+	bufPtr := GetCopyBuf()
+	defer PutCopyBuf(bufPtr)
+	_, err := io.CopyBuffer(dst, src, *bufPtr)
+	return err
+}
+
 // Relay copies data bidirectionally between left and right until either side finishes.
 func Relay(left, right net.Conn) error {
 	errCh := make(chan error, 2)
 
 	go func() {
-		_, err := io.Copy(right, left)
-		errCh <- err
+		errCh <- copyConn(right, left)
 	}()
 	go func() {
-		_, err := io.Copy(left, right)
-		errCh <- err
+		errCh <- copyConn(left, right)
 	}()
 
 	return <-errCh

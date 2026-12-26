@@ -8,11 +8,31 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"sync"
 
 	"github.com/macronut/godivert"
 
 	"github.com/macronut/phantomsocks/internal/dns"
 )
+
+func rewriteRedirectIPv4TCP(raw []byte, newSrc, newDst [4]byte, setSrcPort bool, newSrcPort uint16, setDstPort bool, newDstPort uint16) bool {
+	if len(raw) < 20 || raw[0]>>4 != 4 {
+		return false
+	}
+	ihl := int(raw[0]&0x0f) * 4
+	if ihl < 20 || len(raw) < ihl+4 {
+		return false
+	}
+	copy(raw[12:16], newSrc[:])
+	copy(raw[16:20], newDst[:])
+	if setSrcPort {
+		binary.BigEndian.PutUint16(raw[ihl:ihl+2], newSrcPort)
+	}
+	if setDstPort {
+		binary.BigEndian.PutUint16(raw[ihl+2:ihl+4], newDstPort)
+	}
+	return true
+}
 
 // Redirect transparently redirects matching outbound Windows TCP traffic to toPort via WinDivert.
 func (winDivertBackend) Redirect(dst string, toPort int, forward bool) {
@@ -59,60 +79,95 @@ func (winDivertBackend) Redirect(dst string, toPort int, forward bool) {
 			defer winDivertForward.Close()
 
 			for {
-				packet, err := winDivertForward.Recv()
+				pkt, err := winDivertForward.Recv()
 				if err != nil {
 					slog.Error("winDivert error", "err", err)
 					continue
 				}
-
-				srcIP := packet.SrcIP().To4()
-				dstIP := packet.DstIP().To4()
-				dstPort, _ := packet.DstPort()
-
-				packet.SetSrcIP(net.IPv4(127, srcIP[3], byte(dstPort>>8), byte(dstPort&0xFF)))
-				packet.SetDstIP(net.IPv4(127, 255, dstIP[2], dstIP[3]))
-				packet.SetDstPort(uint16(toPort))
-
-				packet.CalcNewChecksum(winDivertLocal)
-				winDivertLocal.Send(packet)
+				raw := pkt.Raw
+				if len(raw) < 20 || raw[0]>>4 != 4 {
+					continue
+				}
+				ihl := int(raw[0]&0x0f) * 4
+				if ihl < 20 || len(raw) < ihl+4 {
+					continue
+				}
+				src3 := raw[15]
+				dst2, dst3 := raw[18], raw[19]
+				dstPort := binary.BigEndian.Uint16(raw[ihl+2 : ihl+4])
+				rewriteRedirectIPv4TCP(
+					raw,
+					[4]byte{127, src3, byte(dstPort >> 8), byte(dstPort)},
+					[4]byte{127, 255, dst2, dst3},
+					false, 0, true, uint16(toPort),
+				)
+				pkt.CalcNewChecksum(winDivertLocal)
+				winDivertLocal.Send(pkt)
 			}
 		}()
 	}
 
-	var localIP net.IP
+	var localIP [4]byte
+	var hasLocalIP bool
 	for {
-		packet, err := winDivertLocal.Recv()
+		pkt, err := winDivertLocal.Recv()
 		if err != nil {
 			slog.Error("winDivert error", "err", err)
 			continue
 		}
-
-		srcIP := packet.SrcIP().To4()
-		dstIP := packet.DstIP().To4()
-		dstPort, _ := packet.DstPort()
-
-		if srcIP[0] == 127 && dstIP[0] == 127 {
-			packet.SetSrcIP(net.IPv4(targetIP[0], targetIP[1], srcIP[2], srcIP[3]))
-			packet.SetSrcPort(uint16(dstIP[2])<<8 | uint16(dstIP[3]))
-			if dstIP[1] > 1 {
-				packet.SetDstIP(net.IPv4(192, 168, 137, dstIP[1]))
-			} else if forward {
-				packet.SetDstIP(localIP)
-			}
-		} else {
-			localIP = srcIP.To16()
-			packet.SetSrcIP(net.IPv4(127, 0, byte(dstPort>>8), byte(dstPort&0xFF)))
-			packet.SetDstIP(net.IPv4(127, 255, dstIP[2], dstIP[3]))
-			packet.SetDstPort(uint16(toPort))
+		raw := pkt.Raw
+		if len(raw) < 20 || raw[0]>>4 != 4 {
+			continue
+		}
+		ihl := int(raw[0]&0x0f) * 4
+		if ihl < 20 || len(raw) < ihl+4 {
+			continue
 		}
 
-		packet.CalcNewChecksum(winDivertLocal)
-		winDivertLocal.Send(packet)
+		src0, src2, src3 := raw[12], raw[14], raw[15]
+		dst0, dst1, dst2, dst3 := raw[16], raw[17], raw[18], raw[19]
+		dstPort := binary.BigEndian.Uint16(raw[ihl+2 : ihl+4])
+
+		if src0 == 127 && dst0 == 127 {
+			newSrc := [4]byte{targetIP[0], targetIP[1], src2, src3}
+			newDst := [4]byte{dst0, dst1, dst2, dst3}
+			if dst1 > 1 {
+				newDst = [4]byte{192, 168, 137, dst1}
+			} else if forward && hasLocalIP {
+				newDst = localIP
+			}
+			rewriteRedirectIPv4TCP(
+				raw,
+				newSrc, newDst,
+				true, uint16(dst2)<<8|uint16(dst3),
+				false, 0,
+			)
+		} else {
+			copy(localIP[:], raw[12:16])
+			hasLocalIP = true
+			rewriteRedirectIPv4TCP(
+				raw,
+				[4]byte{127, 0, byte(dstPort >> 8), byte(dstPort)},
+				[4]byte{127, 255, dst2, dst3},
+				false, 0, true, uint16(toPort),
+			)
+		}
+
+		pkt.CalcNewChecksum(winDivertLocal)
+		winDivertLocal.Send(pkt)
 	}
 }
 
+var dnsRedirectBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 2048)
+		return &b
+	},
+}
+
 // RedirectDNS intercepts outbound UDP port 53 traffic on Windows via WinDivert,
-// delegating query rewriting to handle.
+// delegating query rewriting asynchronously to handle so slow DNS lookups never
+// block unrelated system DNS traffic.
 func (winDivertBackend) RedirectDNS(handle func(qname string, request []byte) ([]byte, bool)) {
 	winDivertLock.Lock()
 	winDivertDNS, err := godivert.NewWinDivertHandle("outbound and udp.DstPort=53")
@@ -123,23 +178,32 @@ func (winDivertBackend) RedirectDNS(handle func(qname string, request []byte) ([
 	}
 	defer winDivertDNS.Close()
 
-	rawBuf := make([]byte, 1500)
+	const maxDNSWorkers = 128
+	sem := make(chan struct{}, maxDNSWorkers)
+	var sendMu sync.Mutex
+
 	for {
-		packet, err := winDivertDNS.Recv()
+		pkt, err := winDivertDNS.Recv()
 		if err != nil {
 			slog.Error("winDivert error", "err", err)
 			continue
 		}
-		ipv6 := packet.Raw[0]>>4 == 6
+		if len(pkt.Raw) < 28 {
+			continue
+		}
+		ipv6 := pkt.Raw[0]>>4 == 6
 
 		var ipHeadLen int
 		if ipv6 {
 			ipHeadLen = 40
 		} else {
-			ipHeadLen = int(packet.Raw[0]&0xF) * 4
+			ipHeadLen = int(pkt.Raw[0]&0xF) * 4
 		}
 		const udpHeadLen = 8
-		request := packet.Raw[ipHeadLen+udpHeadLen:]
+		if ipHeadLen+udpHeadLen >= len(pkt.Raw) {
+			continue
+		}
+		request := pkt.Raw[ipHeadLen+udpHeadLen:]
 
 		qname, _, _ := dns.GetQName(request)
 		if qname == "" {
@@ -147,41 +211,72 @@ func (winDivertBackend) RedirectDNS(handle func(qname string, request []byte) ([
 			continue
 		}
 
-		if response, ok := handle(qname, request); ok {
-			udpSize := len(response) + 8
+		select {
+		case sem <- struct{}{}:
+			go func(pkt *godivert.Packet, ipv6 bool, ipHeadLen int, qname string) {
+				defer func() { <-sem }()
+				req := pkt.Raw[ipHeadLen+udpHeadLen:]
+				if response, ok := handle(qname, req); ok {
+					bufPtr := dnsRedirectBufPool.Get().(*[]byte)
+					rawBuf := *bufPtr
+					udpSize := len(response) + 8
+					var packetSize int
+					if ipv6 {
+						packetSize = 40 + udpSize
+						if cap(rawBuf) < packetSize {
+							rawBuf = make([]byte, packetSize)
+						}
+						rawBuf = rawBuf[:packetSize]
+						copy(rawBuf, []byte{96, 12, 19, 68, 0, 98, 17, 128})
+						binary.BigEndian.PutUint16(rawBuf[4:], uint16(udpSize))
+						copy(rawBuf[8:], pkt.Raw[24:40])
+						copy(rawBuf[24:], pkt.Raw[8:24])
+						copy(rawBuf[ipHeadLen:], pkt.Raw[ipHeadLen+2:ipHeadLen+4])
+						copy(rawBuf[ipHeadLen+2:], pkt.Raw[ipHeadLen:ipHeadLen+2])
+					} else {
+						packetSize = 20 + udpSize
+						if cap(rawBuf) < packetSize {
+							rawBuf = make([]byte, packetSize)
+						}
+						rawBuf = rawBuf[:packetSize]
+						copy(rawBuf, []byte{69, 0, 1, 32, 141, 152, 64, 0, 64, 17, 150, 46})
+						binary.BigEndian.PutUint16(rawBuf[2:], uint16(packetSize))
+						copy(rawBuf[12:], pkt.Raw[16:20])
+						copy(rawBuf[16:], pkt.Raw[12:16])
+						copy(rawBuf[20:], pkt.Raw[ipHeadLen+2:ipHeadLen+4])
+						copy(rawBuf[22:], pkt.Raw[ipHeadLen:ipHeadLen+2])
+						ipHeadLen = 20
+					}
+					binary.BigEndian.PutUint16(rawBuf[ipHeadLen+4:], uint16(udpSize))
+					copy(rawBuf[ipHeadLen+8:], response)
 
-			var packetSize int
-			if ipv6 {
-				copy(rawBuf, []byte{96, 12, 19, 68, 0, 98, 17, 128})
-				packetSize = 40 + udpSize
-				binary.BigEndian.PutUint16(rawBuf[4:], uint16(udpSize))
-				copy(rawBuf[8:], packet.Raw[24:40])
-				copy(rawBuf[24:], packet.Raw[8:24])
-				copy(rawBuf[ipHeadLen:], packet.Raw[ipHeadLen+2:ipHeadLen+4])
-				copy(rawBuf[ipHeadLen+2:], packet.Raw[ipHeadLen:ipHeadLen+2])
-			} else {
-				copy(rawBuf, []byte{69, 0, 1, 32, 141, 152, 64, 0, 64, 17, 150, 46})
-				packetSize = 20 + udpSize
-				binary.BigEndian.PutUint16(rawBuf[2:], uint16(packetSize))
-				copy(rawBuf[12:], packet.Raw[16:20])
-				copy(rawBuf[16:], packet.Raw[12:16])
-				copy(rawBuf[20:], packet.Raw[ipHeadLen+2:ipHeadLen+4])
-				copy(rawBuf[22:], packet.Raw[ipHeadLen:ipHeadLen+2])
-				ipHeadLen = 20
-			}
+					pkt.PacketLen = uint(packetSize)
+					pkt.Raw = rawBuf[:packetSize]
+					pkt.Addr.Data = 0x1
+					pkt.CalcNewChecksum(winDivertDNS)
 
-			binary.BigEndian.PutUint16(rawBuf[ipHeadLen+4:], uint16(udpSize))
-			copy(rawBuf[ipHeadLen+8:], response)
+					sendMu.Lock()
+					_, err := winDivertDNS.Send(pkt)
+					sendMu.Unlock()
+					*bufPtr = rawBuf[:cap(rawBuf)]
+					dnsRedirectBufPool.Put(bufPtr)
+					if err != nil {
+						slog.Error("winDivert error", "err", err)
+					}
+					return
+				}
 
-			packet.PacketLen = uint(packetSize)
-			packet.Raw = rawBuf[:packetSize]
-			packet.Addr.Data = 0x1
-			packet.CalcNewChecksum(winDivertDNS)
-		}
-
-		if _, err = winDivertDNS.Send(packet); err != nil {
-			slog.Error("winDivert error", "err", err)
-			return
+				sendMu.Lock()
+				_, err := winDivertDNS.Send(pkt)
+				sendMu.Unlock()
+				if err != nil {
+					slog.Error("winDivert error", "err", err)
+				}
+			}(pkt, ipv6, ipHeadLen, qname)
+		default:
+			sendMu.Lock()
+			_, _ = winDivertDNS.Send(pkt)
+			sendMu.Unlock()
 		}
 	}
 }

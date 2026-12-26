@@ -2,6 +2,7 @@ package tproxy
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/dns"
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/proxy"
 	"github.com/macronut/phantomsocks/internal/quic"
 )
@@ -26,11 +28,12 @@ const (
 type udpSession struct {
 	proxy.UDPSession
 	key        udpSessionKey
-	srcAddr    net.UDPAddr
-	dstAddr    net.UDPAddr
+	srcAddr    netip.AddrPort
+	dstAddr    netip.AddrPort
 	upstream   chan []byte
 	relayError chan error
 	done       chan struct{}
+	deadline   netutil.DeadlineThrottler
 
 	mu         sync.Mutex
 	closed     bool
@@ -39,15 +42,16 @@ type udpSession struct {
 }
 
 type udpSessionManager struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	sessions map[udpSessionKey]*udpSession
 	pending  map[udpSessionKey]*pendingSession
 	dialSem  chan struct{}
 }
 
 type pendingSession struct {
-	srcAddr net.UDPAddr
-	dstAddr net.UDPAddr
+	mu      sync.Mutex
+	srcAddr netip.AddrPort
+	dstAddr netip.AddrPort
 	quic.Pending
 }
 
@@ -56,25 +60,55 @@ type udpSessionKey struct {
 	dst netip.AddrPort
 }
 
-func udpAddrPort(addr *net.UDPAddr) netip.AddrPort {
-	ip, _ := netip.AddrFromSlice(addr.IP)
-	ip = ip.Unmap()
-	if addr.Zone != "" && ip.Is6() {
-		ip = ip.WithZone(addr.Zone)
+func normalizeAddrPort(ap netip.AddrPort) netip.AddrPort {
+	if ap.Addr().Is4In6() {
+		return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	}
-	return netip.AddrPortFrom(ip, uint16(addr.Port))
+	return ap
 }
 
-func cloneUDPAddr(addr *net.UDPAddr) net.UDPAddr {
-	return net.UDPAddr{
-		IP:   append(net.IP(nil), addr.IP...),
-		Port: addr.Port,
-		Zone: addr.Zone,
+func (manager *udpSessionManager) sweepExpiredPendingLocked(now time.Time) {
+	for k, p := range manager.pending {
+		p.mu.Lock()
+		expired := p.Expired(now)
+		p.mu.Unlock()
+		if expired {
+			delete(manager.pending, k)
+		}
 	}
 }
 
-func (manager *udpSessionManager) dispatch(srcAddr, dstAddr *net.UDPAddr, data []byte) {
-	key := udpSessionKey{src: udpAddrPort(srcAddr), dst: udpAddrPort(dstAddr)}
+func (manager *udpSessionManager) dispatch(srcAddr, dstAddr netip.AddrPort, data []byte) {
+	srcAddr = normalizeAddrPort(srcAddr)
+	dstAddr = normalizeAddrPort(dstAddr)
+	key := udpSessionKey{src: srcAddr, dst: dstAddr}
+
+	manager.mu.RLock()
+	if session, ok := manager.sessions[key]; ok {
+		manager.mu.RUnlock()
+		if !session.enqueue(data) {
+			slog.Warn("TProxy(UDP) queue full", "src", srcAddr, "dst", dstAddr)
+		}
+		return
+	}
+	pending, hasPending := manager.pending[key]
+	manager.mu.RUnlock()
+
+	now := time.Now()
+	if hasPending {
+		manager.continuePending(key, pending, data, now)
+		return
+	}
+
+	host, outbound := getUDPTarget(dstAddr.Addr())
+	if outbound == nil {
+		slog.Debug("TProxy(UDP) no outbound", "src", srcAddr, "dst", dstAddr)
+		return
+	}
+	if !udpAllowed(outbound, data) {
+		slog.Debug("TProxy(UDP) not allowed", "src", srcAddr, "host", host)
+		return
+	}
 
 	manager.mu.Lock()
 	if session, ok := manager.sessions[key]; ok {
@@ -84,12 +118,13 @@ func (manager *udpSessionManager) dispatch(srcAddr, dstAddr *net.UDPAddr, data [
 		}
 		return
 	}
-
-	now := time.Now()
-	if pending, ok := manager.pending[key]; ok {
+	if existing, ok := manager.pending[key]; ok {
 		manager.mu.Unlock()
-		manager.continuePending(key, pending, data, now)
+		manager.continuePending(key, existing, data, now)
 		return
+	}
+	if len(manager.sessions)+len(manager.pending) >= udpMaxSessions {
+		manager.sweepExpiredPendingLocked(now)
 	}
 	if len(manager.sessions)+len(manager.pending) >= udpMaxSessions {
 		manager.mu.Unlock()
@@ -97,35 +132,24 @@ func (manager *udpSessionManager) dispatch(srcAddr, dstAddr *net.UDPAddr, data [
 		return
 	}
 
-	host, outbound := getUDPTarget(dstAddr)
-	if outbound == nil {
-		manager.mu.Unlock()
-		slog.Debug("TProxy(UDP) no outbound", "src", srcAddr, "dst", dstAddr)
-		return
-	}
-	if !udpAllowed(outbound, data) {
-		manager.mu.Unlock()
-		slog.Debug("TProxy(UDP) not allowed", "src", srcAddr, "host", host)
-		return
-	}
-
 	if outbound.Hints.QUIC&config.QUICHintFrag != 0 && quic.IsInitialDatagram(data) {
-		pending := &pendingSession{
-			srcAddr: cloneUDPAddr(srcAddr),
-			dstAddr: cloneUDPAddr(dstAddr),
+		p := &pendingSession{
+			srcAddr: srcAddr,
+			dstAddr: dstAddr,
 		}
-		manager.pending[key] = pending
+		manager.pending[key] = p
 		manager.mu.Unlock()
-		manager.continuePending(key, pending, data, now)
+		manager.continuePending(key, p, data, now)
 		return
 	}
 
 	datagrams := [][]byte{bytes.Clone(data)}
-	if !manager.startSession(key, srcAddr, dstAddr, host, outbound, datagrams) {
-		manager.mu.Unlock()
-		return
-	}
+	session := manager.startSessionLocked(key, srcAddr, dstAddr, host, outbound, datagrams)
 	manager.mu.Unlock()
+	if session != nil {
+		slog.Info("TProxy(UDP)", "src", srcAddr, "host", host, "port", dstAddr.Port(), "outbound", outbound, "initials", len(datagrams))
+		go manager.run(session, host, datagrams)
+	}
 }
 
 func (manager *udpSessionManager) continuePending(
@@ -134,13 +158,13 @@ func (manager *udpSessionManager) continuePending(
 	data []byte,
 	now time.Time,
 ) {
-	manager.mu.Lock()
-	if manager.pending[key] != pending {
-		manager.mu.Unlock()
-		return
-	}
+	pending.mu.Lock()
 	if pending.Expired(now) {
-		delete(manager.pending, key)
+		pending.mu.Unlock()
+		manager.mu.Lock()
+		if manager.pending[key] == pending {
+			delete(manager.pending, key)
+		}
 		manager.mu.Unlock()
 		slog.Debug("TProxy(UDP) Initial timeout", "src", pending.srcAddr, "dst", pending.dstAddr)
 		return
@@ -148,73 +172,88 @@ func (manager *udpSessionManager) continuePending(
 
 	sni, err := pending.Add(data, now)
 	if err != nil {
-		delete(manager.pending, key)
+		pending.mu.Unlock()
+		manager.mu.Lock()
+		if manager.pending[key] == pending {
+			delete(manager.pending, key)
+		}
 		manager.mu.Unlock()
 		slog.Debug("TProxy(UDP) Initial collect failed", "err", err)
 		return
 	}
 	if pending.OverLimit() {
-		delete(manager.pending, key)
+		pending.mu.Unlock()
+		manager.mu.Lock()
+		if manager.pending[key] == pending {
+			delete(manager.pending, key)
+		}
 		manager.mu.Unlock()
 		slog.Warn("TProxy(UDP) Initial pending limit", "src", pending.srcAddr)
 		return
 	}
 	if sni == "" {
 		n, contiguous := pending.Stats()
+		pending.mu.Unlock()
 		slog.Debug("TProxy(UDP) waiting ClientHello", "src", pending.srcAddr, "packets", n, "contiguous", contiguous)
-		manager.mu.Unlock()
 		return
 	}
 
 	datagrams := pending.Datagrams()
 	srcAddr := pending.srcAddr
 	dstAddr := pending.dstAddr
-	delete(manager.pending, key)
+	pending.mu.Unlock()
 
-	host, outbound := getUDPTarget(&dstAddr)
+	host, outbound := getUDPTarget(dstAddr.Addr())
+
+	manager.mu.Lock()
+	if manager.pending[key] != pending {
+		manager.mu.Unlock()
+		return
+	}
+	delete(manager.pending, key)
 	if outbound == nil {
 		manager.mu.Unlock()
 		slog.Debug("TProxy(UDP) no outbound", "src", srcAddr, "dst", dstAddr)
 		return
 	}
-	if !manager.startSession(key, &srcAddr, &dstAddr, host, outbound, datagrams) {
-		manager.mu.Unlock()
-		return
-	}
+	session := manager.startSessionLocked(key, srcAddr, dstAddr, host, outbound, datagrams)
 	manager.mu.Unlock()
+	if session != nil {
+		slog.Info("TProxy(UDP)", "src", srcAddr, "host", host, "port", dstAddr.Port(), "outbound", outbound, "initials", len(datagrams))
+		go manager.run(session, host, datagrams)
+	}
 }
 
-func (manager *udpSessionManager) startSession(
+func (manager *udpSessionManager) startSessionLocked(
 	key udpSessionKey,
-	srcAddr, dstAddr *net.UDPAddr,
+	srcAddr, dstAddr netip.AddrPort,
 	host string,
 	outbound *config.Outbound,
 	initialDatagrams [][]byte,
-) bool {
+) *udpSession {
 	if len(initialDatagrams) == 0 {
-		return false
+		return nil
 	}
 	if _, ok := manager.sessions[key]; ok {
-		return false
+		return nil
 	}
 	if len(manager.sessions) >= udpMaxSessions {
 		slog.Warn("TProxy(UDP) session limit")
-		return false
+		return nil
 	}
 
 	session := &udpSession{
 		UDPSession: proxy.NewUDPSession(nil, outbound),
 		key:        key,
-		srcAddr:    cloneUDPAddr(srcAddr),
-		dstAddr:    cloneUDPAddr(dstAddr),
+		srcAddr:    srcAddr,
+		dstAddr:    dstAddr,
 		upstream:   make(chan []byte, udpMaxPending),
 		relayError: make(chan error, 1),
 		done:       make(chan struct{}),
+		deadline:   netutil.NewDeadlineThrottler(udpIdleTimeout),
 	}
 	manager.sessions[key] = session
-	slog.Info("TProxy(UDP)", "src", srcAddr, "host", host, "port", dstAddr.Port, "outbound", outbound, "initials", len(initialDatagrams))
-	go manager.run(session, host, initialDatagrams)
-	return true
+	return session
 }
 
 func udpAllowed(outbound *config.Outbound, data []byte) bool {
@@ -303,14 +342,14 @@ func (manager *udpSessionManager) run(session *udpSession, host string, initialD
 	}
 
 	var err error
-	session.localConn, err = dialTProxyUDP(&session.dstAddr)
+	session.localConn, err = dialTProxyUDP(net.UDPAddrFromAddrPort(session.dstAddr))
 	if err != nil {
 		<-manager.dialSem
 		slog.Error("TProxy(UDP) dial local failed", "err", err)
 		return
 	}
 	deadline := time.Now().Add(udpSetupTimeout)
-	session.Conn, err = proxy.DialUDPWithDeadline(session.Outbound, host, session.dstAddr.Port, deadline)
+	session.Conn, err = proxy.DialUDPWithDeadline(session.Outbound, host, int(session.dstAddr.Port()), deadline)
 	if err != nil {
 		<-manager.dialSem
 		slog.Error("TProxy(UDP) dial remote failed", "host", host, "err", err)
@@ -331,7 +370,7 @@ func (manager *udpSessionManager) run(session *udpSession, host string, initialD
 		slog.Error("TProxy(UDP) flush upstream failed", "err", err)
 		return
 	}
-	if err = session.refreshDeadline(); err != nil {
+	if err = session.deadline.ForceRead(session.Conn); err != nil {
 		slog.Error("TProxy(UDP) refresh deadline failed", "err", err)
 		return
 	}
@@ -362,16 +401,19 @@ func (manager *udpSessionManager) run(session *udpSession, host string, initialD
 }
 
 func (session *udpSession) refreshDeadline() error {
-	return session.Conn.SetReadDeadline(time.Now().Add(udpIdleTimeout))
+	return session.deadline.RefreshRead(session.Conn)
 }
 
 func (session *udpSession) relayReplies() {
-	b := make([]byte, quic.UDPPacketSize)
+	bufPtr := netutil.GetUDPBuf()
+	defer netutil.PutUDPBuf(bufPtr)
+	b := (*bufPtr)[:quic.UDPPacketSize]
+
 	for {
 		n, err := session.Conn.Read(b)
 		if err == nil {
 			reply := session.RewriteServer(b[:n])
-			_, err = session.localConn.WriteToUDP(reply, &session.srcAddr)
+			_, err = session.localConn.WriteToUDPAddrPort(reply, session.srcAddr)
 		}
 		if err != nil {
 			select {
@@ -390,8 +432,8 @@ func (session *udpSession) relayReplies() {
 	}
 }
 
-func getUDPTarget(dstAddr *net.UDPAddr) (string, *config.Outbound) {
-	ip := dstAddr.IP
+func getUDPTarget(addr netip.Addr) (string, *config.Outbound) {
+	ip := net.IP(addr.AsSlice())
 	if index, ok := dns.ParseFakeIPIndex(ip); ok {
 		name, ob, ok := config.GetDNSLie(index)
 		if !ok {
@@ -400,7 +442,7 @@ func getUDPTarget(dstAddr *net.UDPAddr) (string, *config.Outbound) {
 		return name, ob
 	}
 
-	host := ip.String()
+	host := addr.String()
 	if config.DefaultProfile == nil {
 		return host, nil
 	}
@@ -431,10 +473,15 @@ func ServeUDP(address string) {
 		dialSem:  make(chan struct{}, udpMaxDialWorkers),
 	}
 	b := make([]byte, quic.UDPPacketSize)
+	oob := make([]byte, 1024)
 	for {
-		n, srcAddr, dstAddr, err := readFromTProxyUDP(client, b)
+		n, srcAddr, dstAddr, err := readFromTProxyUDP(client, b, oob)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			slog.Error("TProxy(UDP) read failed", "err", err)
+			time.Sleep(5 * time.Millisecond)
 			continue
 		}
 		manager.dispatch(srcAddr, dstAddr, b[:n])

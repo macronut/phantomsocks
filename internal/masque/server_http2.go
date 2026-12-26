@@ -70,17 +70,21 @@ func (l *h2Listener) serve(ln net.Listener, pair tls.Certificate, h http.Handler
 				return
 			}
 			// Keep the 10s read deadline until the first stream opens, but clear the
-			// handshake write deadline because emit manages per-write deadlines.
+			// handshake write deadline because writeLoop manages write timeouts.
 			raw.SetWriteDeadline(time.Time{})
 			bw := bufio.NewWriterSize(conn, 32768)
 			fr := http2.NewFramer(bw, bufio.NewReaderSize(conn, 32768))
 			fr.SetMaxReadFrameSize(h2DefaultMaxFrameSize)
+			fr.SetReuseFrames()
 			fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 			fr.MaxHeaderListSize = 32768
 			c := &h2Session{
 				h2Frames: h2Frames{bw: bw, fr: fr}, conn: conn, handler: h,
 				streams: make(map[uint32]*h2Exchange),
-				initial: h2DefaultWindowSize, send: h2DefaultWindowSize, recv: h2DefaultWindowSize,
+				initial: h2DefaultWindowSize, send: h2DefaultWindowSize, recv: h2InboundConnWindow,
+				ctrlNotify: make(chan struct{}, 1),
+				dataCh:     make(chan h2WriteOp, 128),
+				writeDone:  make(chan struct{}),
 			}
 			c.ready.L = &c.mu
 			c.run()
@@ -89,13 +93,19 @@ func (l *h2Listener) serve(ln net.Listener, pair tls.Certificate, h http.Handler
 }
 
 const (
-	h2InboundStreams = 64
-	h2InboundWindow  = 256 << 10
-	h2MaxWindow      = 1<<31 - 1
+	h2InboundStreams    = 64
+	h2InboundWindow     = 1 << 20
+	h2InboundConnWindow = 4 << 20
+	h2MaxWindow         = 1<<31 - 1
 )
 
+type h2WriteOp struct {
+	fn   func() error
+	done chan error
+}
+
 // The frame reader owns the highest stream ID. Writers reserve both
-// connection and stream credit under mu before taking the frame writer lock.
+// connection and stream credit under mu before enqueueing frame writes.
 type h2Session struct {
 	h2Frames
 	conn                *tls.Conn
@@ -106,6 +116,14 @@ type h2Session struct {
 	streams             map[uint32]*h2Exchange
 	handlers            int // Includes reset streams until their handlers return.
 	initial, send, recv int64
+
+	ctrlMu     sync.Mutex
+	ctrlQueue  []h2WriteOp
+	ctrlNotify chan struct{}
+	dataCh     chan h2WriteOp
+	writeDone  chan struct{}
+	closeOnce  sync.Once
+	closedCh   chan struct{}
 }
 
 type h2Exchange struct {
@@ -114,42 +132,210 @@ type h2Exchange struct {
 	header               http.Header
 	pipe                 *h2StreamPipe
 	cancel               context.CancelFunc
+	writeMu              sync.Mutex
+	writeDone            chan error
 	send, recv, consumed int64
 	responded            bool
 }
 
-func (c *h2Session) emit(fn func() error) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	c.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-	defer c.conn.SetWriteDeadline(time.Time{})
-	err := fn()
-	if err == nil {
-		err = c.bw.Flush()
-	}
-	if err != nil {
+func (c *h2Session) closeTransport() {
+	c.closeOnce.Do(func() {
+		if c.closedCh != nil {
+			close(c.closedCh)
+		}
 		c.conn.NetConn().Close()
+	})
+}
+
+func (c *h2Session) writeLoop() {
+	defer close(c.writeDone)
+	var pending []chan error
+	const maxBatch = 64
+
+	runOp := func(op h2WriteOp) error {
+		err := op.fn()
+		if op.done != nil {
+			if err != nil {
+				op.done <- err
+			} else {
+				pending = append(pending, op.done)
+			}
+		}
+		return err
 	}
-	return err
+
+	flushBatch := func() error {
+		if len(pending) == 0 && c.bw.Buffered() == 0 {
+			return nil
+		}
+		_ = c.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		err := c.bw.Flush()
+		_ = c.conn.SetWriteDeadline(time.Time{})
+		for _, ch := range pending {
+			ch <- err
+		}
+		clear(pending)
+		pending = pending[:0]
+		if err != nil {
+			c.closeTransport()
+		}
+		return err
+	}
+
+	for {
+		op, ok := c.popCtrl()
+		if !ok {
+			select {
+			case <-c.closedCh:
+				return
+			case <-c.ctrlNotify:
+				if op, ok = c.popCtrl(); !ok {
+					continue
+				}
+			case op = <-c.dataCh:
+			}
+		}
+
+		// Set a fresh write deadline before writing into bufio.Writer in case a
+		// large batch triggers an implicit flush before flushBatch runs.
+		_ = c.conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		if err := runOp(op); err != nil {
+			_ = c.conn.SetWriteDeadline(time.Time{})
+			for _, ch := range pending {
+				ch <- err
+			}
+			c.closeTransport()
+			return
+		}
+
+		for range maxBatch - 1 {
+			next, ok := c.popCtrl()
+			if !ok {
+				select {
+				case <-c.ctrlNotify:
+					next, ok = c.popCtrl()
+				case next = <-c.dataCh:
+					ok = true
+				default:
+				}
+				if !ok {
+					goto doFlush
+				}
+			}
+			if err := runOp(next); err != nil {
+				_ = c.conn.SetWriteDeadline(time.Time{})
+				for _, ch := range pending {
+					ch <- err
+				}
+				c.closeTransport()
+				return
+			}
+		}
+
+	doFlush:
+		if err := flushBatch(); err != nil {
+			return
+		}
+	}
+}
+
+const maxH2CtrlQueue = 4096
+
+func (c *h2Session) pushCtrl(op h2WriteOp) bool {
+	c.ctrlMu.Lock()
+	if len(c.ctrlQueue) >= maxH2CtrlQueue {
+		c.ctrlMu.Unlock()
+		c.closeTransport()
+		return false
+	}
+	c.ctrlQueue = append(c.ctrlQueue, op)
+	c.ctrlMu.Unlock()
+	select {
+	case c.ctrlNotify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (c *h2Session) popCtrl() (h2WriteOp, bool) {
+	c.ctrlMu.Lock()
+	if len(c.ctrlQueue) == 0 {
+		c.ctrlMu.Unlock()
+		return h2WriteOp{}, false
+	}
+	op := c.ctrlQueue[0]
+	var zero h2WriteOp
+	c.ctrlQueue[0] = zero
+	c.ctrlQueue = c.ctrlQueue[1:]
+	if len(c.ctrlQueue) == 0 {
+		c.ctrlQueue = c.ctrlQueue[:0]
+	}
+	c.ctrlMu.Unlock()
+	return op, true
+}
+
+func (c *h2Session) emitSync(fn func() error, done chan error, ctrl bool) error {
+	op := h2WriteOp{fn: fn, done: done}
+	if ctrl {
+		select {
+		case <-c.closedCh:
+			return net.ErrClosed
+		default:
+		}
+		if !c.pushCtrl(op) {
+			return net.ErrClosed
+		}
+	} else {
+		select {
+		case c.dataCh <- op:
+		case <-c.closedCh:
+			return net.ErrClosed
+		}
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-c.closedCh:
+		return net.ErrClosed
+	}
+}
+
+func (c *h2Session) emitAsync(fn func() error) {
+	select {
+	case <-c.closedCh:
+		return
+	default:
+	}
+	c.pushCtrl(h2WriteOp{fn: fn})
 }
 
 func (c *h2Session) run() {
+	c.closedCh = make(chan struct{})
+	go c.writeLoop()
 	defer func() {
-		c.conn.NetConn().Close()
+		c.closeTransport()
+		<-c.writeDone
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		for _, x := range c.streams {
 			x.detach()
 		}
 	}()
-	if c.emit(func() error {
-		return c.fr.WriteSettings(
+	initDone := make(chan error, 1)
+	if c.emitSync(func() error {
+		if err := c.fr.WriteSettings(
 			http2.Setting{ID: http2.SettingEnableConnectProtocol, Val: 1},
 			http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: h2InboundStreams},
 			http2.Setting{ID: http2.SettingInitialWindowSize, Val: h2InboundWindow},
 			http2.Setting{ID: http2.SettingMaxHeaderListSize, Val: 32768},
-		)
-	}) != nil {
+		); err != nil {
+			return err
+		}
+		if diff := h2InboundConnWindow - h2DefaultWindowSize; diff > 0 {
+			return c.fr.WriteWindowUpdate(0, uint32(diff))
+		}
+		return nil
+	}, initDone, true) != nil {
 		return
 	}
 	for first := true; ; first = false {
@@ -185,12 +371,14 @@ func (c *h2Session) run() {
 			})
 			c.ready.Broadcast()
 			c.mu.Unlock()
-			if err != nil || c.emit(c.fr.WriteSettingsAck) != nil {
+			if err != nil {
 				return
 			}
+			c.emitAsync(c.fr.WriteSettingsAck)
 		case *http2.PingFrame:
-			if !f.IsAck() && c.emit(func() error { return c.fr.WritePing(true, f.Data) }) != nil {
-				return
+			if !f.IsAck() {
+				pingData := f.Data
+				c.emitAsync(func() error { return c.fr.WritePing(true, pingData) })
 			}
 		case *http2.WindowUpdateFrame:
 			c.mu.Lock()
@@ -236,7 +424,8 @@ func (c *h2Session) open(f *http2.MetaHeadersFrame) bool {
 	}
 	c.last = id
 	reject := func(code http2.ErrCode) bool {
-		return c.emit(func() error { return c.fr.WriteRSTStream(id, code) }) == nil
+		c.emitAsync(func() error { return c.fr.WriteRSTStream(id, code) })
+		return true
 	}
 	path := f.PseudoValue("path")
 	u, err := url.ParseRequestURI(path)
@@ -260,7 +449,11 @@ func (c *h2Session) open(f *http2.MetaHeadersFrame) bool {
 		return reject(http2.ErrCodeRefusedStream)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	x := &h2Exchange{c: c, id: id, header: make(http.Header), pipe: newH2StreamPipe(), cancel: cancel, send: c.initial, recv: h2InboundWindow}
+	x := &h2Exchange{
+		c: c, id: id, header: make(http.Header), pipe: newH2StreamPipe(),
+		cancel: cancel, writeDone: make(chan error, 1),
+		send: c.initial, recv: h2InboundWindow,
+	}
 	c.streams[id] = x
 	c.handlers++
 	c.conn.SetReadDeadline(time.Time{})
@@ -309,10 +502,11 @@ func (c *h2Session) data(f *http2.DataFrame) bool {
 			x.pipe.closeWithError(nil)
 		}
 	}
-	if c.recv < h2DefaultWindowSize/2 {
-		delta := h2DefaultWindowSize - c.recv
+	if c.recv < h2InboundConnWindow/2 {
+		delta := h2InboundConnWindow - c.recv
 		c.recv += delta
-		return c.emit(func() error { return c.fr.WriteWindowUpdate(0, uint32(delta)) }) == nil
+		inc := uint32(delta)
+		c.emitAsync(func() error { return c.fr.WriteWindowUpdate(0, inc) })
 	}
 	return true
 }
@@ -333,7 +527,8 @@ func (x *h2Exchange) credit(n int64) {
 	x.consumed = 0
 	x.recv += delta
 	c.mu.Unlock()
-	c.emit(func() error { return c.fr.WriteWindowUpdate(x.id, uint32(delta)) })
+	inc := uint32(delta)
+	c.emitAsync(func() error { return c.fr.WriteWindowUpdate(x.id, inc) })
 }
 
 func (x *h2Exchange) Read(p []byte) (int, error) {
@@ -365,12 +560,18 @@ func (x *h2Exchange) finish() {
 	}
 	x.detach()
 	c.mu.Unlock()
-	c.emit(func() error { return c.fr.WriteData(x.id, true, nil) })
+	c.emitAsync(func() error { return c.fr.WriteData(x.id, true, nil) })
 }
 
 func (x *h2Exchange) Header() http.Header { return x.header }
-func (x *h2Exchange) Flush()              {} // Every HEADERS and DATA frame is flushed by emit.
+func (x *h2Exchange) Flush()              {} // Every HEADERS and DATA frame is flushed by writeLoop.
 func (x *h2Exchange) WriteHeader(code int) {
+	x.writeMu.Lock()
+	defer x.writeMu.Unlock()
+	x.writeHeaderLocked(code)
+}
+
+func (x *h2Exchange) writeHeaderLocked(code int) {
 	if x.responded {
 		return
 	}
@@ -384,14 +585,17 @@ func (x *h2Exchange) WriteHeader(code int) {
 			enc.WriteField(hpack.HeaderField{Name: strings.ToLower(k), Value: v, Sensitive: true})
 		}
 	}
-	x.c.emit(func() error {
-		return x.c.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: x.id, BlockFragment: block.Bytes(), EndHeaders: true})
-	})
+	frag := block.Bytes()
+	_ = x.c.emitSync(func() error {
+		return x.c.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: x.id, BlockFragment: frag, EndHeaders: true})
+	}, x.writeDone, true)
 }
 
 func (x *h2Exchange) Write(p []byte) (int, error) {
+	x.writeMu.Lock()
+	defer x.writeMu.Unlock()
 	if !x.responded {
-		x.WriteHeader(200)
+		x.writeHeaderLocked(200)
 	}
 	c := x.c
 	written := 0
@@ -408,7 +612,8 @@ func (x *h2Exchange) Write(p []byte) (int, error) {
 		c.send -= int64(n)
 		x.send -= int64(n)
 		c.mu.Unlock()
-		if err := c.emit(func() error { return c.fr.WriteData(x.id, false, p[:n]) }); err != nil {
+		chunk := p[:n]
+		if err := c.emitSync(func() error { return c.fr.WriteData(x.id, false, chunk) }, x.writeDone, false); err != nil {
 			return written, err
 		}
 		written += n

@@ -171,7 +171,7 @@ func (w *handshakeWaiter) wait(timeout time.Duration) *ConnectionInfo {
 }
 
 type handshakeTracker struct {
-	mu             sync.Mutex
+	mu             sync.RWMutex
 	waiters        map[handshakeKey]*handshakeWaiter
 	activeWaiters  atomic.Int32
 	activeMonitors atomic.Int32
@@ -232,9 +232,9 @@ func (t *handshakeTracker) lookup(key handshakeKey) *handshakeWaiter {
 	if t.activeWaiters.Load() == 0 {
 		return nil
 	}
-	t.mu.Lock()
+	t.mu.RLock()
 	w := t.waiters[key]
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	return w
 }
 
@@ -320,16 +320,39 @@ func (s *deviceMonitorSet) remove(device string) {
 	s.mu.Unlock()
 }
 
+type ipIfaceCacheSnapshot struct {
+	byIP    map[netip.Addr]string
+	expires time.Time
+}
+
+var (
+	ipIfaceCacheMu   sync.RWMutex
+	ipIfaceCacheSnap ipIfaceCacheSnapshot
+)
+
+const ipIfaceCacheTTL = 5 * time.Second
+
 func interfaceNameForIP(ip net.IP) string {
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return ""
 	}
 	addr = addr.Unmap()
+
+	now := time.Now()
+	ipIfaceCacheMu.RLock()
+	if ipIfaceCacheSnap.byIP != nil && now.Before(ipIfaceCacheSnap.expires) {
+		name := ipIfaceCacheSnap.byIP[addr]
+		ipIfaceCacheMu.RUnlock()
+		return name
+	}
+	ipIfaceCacheMu.RUnlock()
+
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return ""
 	}
+	byIP := make(map[netip.Addr]string, len(ifaces)*2)
 	for _, iface := range ifaces {
 		addrs, err := iface.Addrs()
 		if err != nil {
@@ -340,12 +363,19 @@ func interfaceNameForIP(ip net.IP) string {
 			if !ok {
 				continue
 			}
-			if cur, ok := netip.AddrFromSlice(ipNet.IP); ok && cur.Unmap() == addr {
-				return iface.Name
+			if cur, ok := netip.AddrFromSlice(ipNet.IP); ok {
+				byIP[cur.Unmap()] = iface.Name
 			}
 		}
 	}
-	return ""
+
+	ipIfaceCacheMu.Lock()
+	ipIfaceCacheSnap = ipIfaceCacheSnapshot{
+		byIP:    byIP,
+		expires: now.Add(ipIfaceCacheTTL),
+	}
+	ipIfaceCacheMu.Unlock()
+	return byIP[addr]
 }
 
 // parsedTCPSYN is a stack-allocated view over a captured IPv4/IPv6 TCP SYN or SYN-ACK packet.

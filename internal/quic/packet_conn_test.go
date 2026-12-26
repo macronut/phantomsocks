@@ -3,6 +3,7 @@ package quic
 import (
 	"bytes"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -148,5 +149,66 @@ func TestWrapPacketConnRewriteAndPassthrough(t *testing.T) {
 	}
 	if len(base.written) != beforeCount+1 || !bytes.Equal(base.written[beforeCount], shortPkt) {
 		t.Fatalf("short-header packet was modified: %x", base.written[beforeCount])
+	}
+}
+
+type mockOOBPacketConn struct {
+	mockPacketConn
+	oobWritten [][]byte
+}
+
+func (m *mockOOBPacketConn) SyscallConn() (syscall.RawConn, error) { return nil, nil }
+func (m *mockOOBPacketConn) SetReadBuffer(int) error               { return nil }
+func (m *mockOOBPacketConn) ReadMsgUDP(b, _ []byte) (int, int, int, *net.UDPAddr, error) {
+	pkt := m.readQueue[0]
+	m.readQueue = m.readQueue[1:]
+	uaddr, _ := m.remoteAddr.(*net.UDPAddr)
+	return copy(b, pkt), 0, 0, uaddr, nil
+}
+func (m *mockOOBPacketConn) WriteMsgUDP(b, _ []byte, _ *net.UDPAddr) (int, int, error) {
+	m.oobWritten = append(m.oobWritten, bytes.Clone(b))
+	return len(b), 0, nil
+}
+
+func TestOOBRewritingPacketConnGSOSplit(t *testing.T) {
+	const version uint32 = 0x00000001
+	dcid := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	ch := buildTestTLSClientHello("dns.example.com", 0)
+	initial := buildTestQUICInitial(t, version, dcid, 0, 0, ch)
+	shortPkt := make([]byte, len(initial))
+	shortPkt[0] = 0x40
+	shortPkt[1] = 0xAA
+
+	base := &mockOOBPacketConn{
+		mockPacketConn: mockPacketConn{
+			localAddr:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 50000},
+			remoteAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 853},
+		},
+	}
+	wrapped := WrapPacketConn(base, WriteOptions{}, true).(*oobRewritingPacketConn)
+	batch := append(bytes.Clone(initial), shortPkt...)
+	addr := base.remoteAddr.(*net.UDPAddr)
+
+	if n, _, err := wrapped.writeMsgUDPWithGSO(batch, nil, addr, len(initial)); err != nil || n != len(batch) {
+		t.Fatalf("writeMsgUDPWithGSO = (%d, %v)", n, err)
+	}
+	// Fragmented Initial produces 2 datagrams + 1 untouched short-header datagram = 3 separate WriteTo calls.
+	if len(base.written) != 3 {
+		t.Fatalf("expected 3 unsegmented datagrams, got %d", len(base.written))
+	}
+	if !bytes.Equal(base.written[2], shortPkt) {
+		t.Fatalf("trailing GSO segment was corrupted or coalesced into Initial")
+	}
+	if len(base.oobWritten) != 0 {
+		t.Fatalf("expected Initial GSO batch to bypass raw WriteMsgUDP")
+	}
+
+	// Non-Initial GSO batch stays on the raw WriteMsgUDP fast path.
+	shortBatch := append(bytes.Clone(shortPkt), shortPkt...)
+	if _, _, err := wrapped.writeMsgUDPWithGSO(shortBatch, nil, addr, len(shortPkt)); err != nil {
+		t.Fatalf("non-Initial GSO WriteMsgUDP failed: %v", err)
+	}
+	if len(base.oobWritten) != 1 || !bytes.Equal(base.oobWritten[0], shortBatch) {
+		t.Fatalf("expected non-Initial GSO batch to pass through untouched")
 	}
 }

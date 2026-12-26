@@ -5,7 +5,33 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+type localAddrCacheKey struct {
+	name string
+	ipv6 bool
+}
+
+type localAddrCacheEntry struct {
+	ip      net.IP
+	expires time.Time
+}
+
+var (
+	localAddrCacheMu sync.RWMutex
+	localAddrCache   = make(map[localAddrCacheKey]localAddrCacheEntry)
+)
+
+const localAddrCacheTTL = 5 * time.Second
+
+// InvalidateLocalAddrCache clears cached interface IP lookups.
+func InvalidateLocalAddrCache() {
+	localAddrCacheMu.Lock()
+	clear(localAddrCache)
+	localAddrCacheMu.Unlock()
+}
 
 // TCPAddrPort converts addr to an unmapped netip.AddrPort, returning the zero value when addr is nil.
 func TCPAddrPort(addr *net.TCPAddr) netip.AddrPort {
@@ -51,10 +77,25 @@ func IsIPv6(addr string) bool {
 }
 
 // GetLocalTCPAddr returns a local IPv4 or IPv6 TCPAddr bound to the named interface.
+// Results are cached briefly to avoid full OS interface enumeration on every dial.
 func GetLocalTCPAddr(name string, ipv6 bool) (*net.TCPAddr, error) {
 	if name == "" {
 		return nil, nil
 	}
+
+	key := localAddrCacheKey{name: name, ipv6: ipv6}
+	now := time.Now()
+	localAddrCacheMu.RLock()
+	if entry, ok := localAddrCache[key]; ok && now.Before(entry.expires) {
+		localAddrCacheMu.RUnlock()
+		if entry.ip == nil {
+			return nil, nil
+		}
+		ip := make([]byte, len(entry.ip))
+		copy(ip, entry.ip)
+		return &net.TCPAddr{IP: ip}, nil
+	}
+	localAddrCacheMu.RUnlock()
 
 	inf, err := net.InterfaceByName(name)
 	if err != nil {
@@ -62,8 +103,8 @@ func GetLocalTCPAddr(name string, ipv6 bool) (*net.TCPAddr, error) {
 	}
 	addrs, _ := inf.Addrs()
 
+	var resolved net.IP
 	if ipv6 {
-		var addr6 *net.TCPAddr
 		for _, addr := range addrs {
 			localAddr, ok := addr.(*net.IPNet)
 			if !ok || len(localAddr.IP) != 16 {
@@ -72,28 +113,37 @@ func GetLocalTCPAddr(name string, ipv6 bool) (*net.TCPAddr, error) {
 			if localAddr.IP[0] != 0 && !localAddr.IP.IsLinkLocalUnicast() {
 				ip := make([]byte, 16)
 				copy(ip[:16], localAddr.IP)
-				addr6 = &net.TCPAddr{IP: ip}
+				resolved = ip
 				if ip[0]&0x30 == 0x20 {
-					return addr6, nil
+					break
 				}
 			}
 		}
-		return addr6, nil
+	} else {
+		for _, addr := range addrs {
+			localAddr, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if ip4 := localAddr.IP.To4(); ip4 != nil {
+				ip := make([]byte, 4)
+				copy(ip[:4], ip4)
+				resolved = ip
+				break
+			}
+		}
 	}
 
-	for _, addr := range addrs {
-		localAddr, ok := addr.(*net.IPNet)
-		if !ok {
-			continue
-		}
-		if ip4 := localAddr.IP.To4(); ip4 != nil {
-			ip := make([]byte, 4)
-			copy(ip[:4], ip4)
-			return &net.TCPAddr{IP: ip}, nil
-		}
-	}
+	localAddrCacheMu.Lock()
+	localAddrCache[key] = localAddrCacheEntry{ip: resolved, expires: now.Add(localAddrCacheTTL)}
+	localAddrCacheMu.Unlock()
 
-	return nil, nil
+	if resolved == nil {
+		return nil, nil
+	}
+	ip := make([]byte, len(resolved))
+	copy(ip, resolved)
+	return &net.TCPAddr{IP: ip}, nil
 }
 
 // GetAddressFromInterface returns a host string for the named network interface.

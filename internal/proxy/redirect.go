@@ -120,7 +120,7 @@ func redirectTLS(client net.Conn, addr *net.TCPAddr, outbound *config.Outbound, 
 		if domain != sni {
 			if ech {
 				slog.Debug("tls hello with ECH", "domain", domain, "sni", sni)
-			} else if addr.IP == nil {
+			} else if domain == "" {
 				outbound, _ = config.DefaultProfile.GetOutbound(sni)
 				if outbound == nil {
 					return nil
@@ -148,7 +148,13 @@ func redirectTLS(client net.Conn, addr *net.TCPAddr, outbound *config.Outbound, 
 	}
 
 	port := addr.Port
+	visited := make(map[*config.Outbound]struct{}, 4)
 	for {
+		if _, seen := visited[outbound]; seen {
+			slog.Error("cyclic outbound fallback detected", "domain", domain)
+			return nil
+		}
+		visited[outbound] = struct{}{}
 		slog.Info("Redirect", "client", client.RemoteAddr(), "domain", domain, "port", port, "device", outbound.Device, "elapsed", time.Since(startTime))
 
 		conn, _, err := DialTCP(outbound, domain, port, header, offset, length)
@@ -244,12 +250,13 @@ func redirectDirect(client net.Conn, addr *net.TCPAddr, domain string, header []
 		conn net.Conn
 		err  error
 	)
+	dialer := net.Dialer{Timeout: 10 * time.Second}
 	if addr.IP != nil {
 		slog.Info("Redirect", "client", client.RemoteAddr(), "target", addr)
-		conn, err = net.DialTCP("tcp", nil, addr)
+		conn, err = dialer.Dial("tcp", addr.String())
 	} else {
 		slog.Info("Redirect", "client", client.RemoteAddr(), "domain", domain, "port", addr.Port)
-		conn, err = net.Dial("tcp", net.JoinHostPort(domain, strconv.Itoa(addr.Port)))
+		conn, err = dialer.Dial("tcp", net.JoinHostPort(domain, strconv.Itoa(addr.Port)))
 	}
 	if err != nil {
 		slog.Error("dial TCP failed", "domain", domain, "err", err)

@@ -23,6 +23,8 @@ import (
 	"github.com/macronut/phantomsocks/internal/socks5"
 )
 
+var proxyTLSSessionCache = tls.NewLRUClientSessionCache(256)
+
 func stripTLSConfig(outbound *config.Outbound, host, fronting string) *tls.Config {
 	insecure := outbound != nil && outbound.Hints.TLS&config.TLSHintInsecure != 0
 	if fronting == "" && !insecure {
@@ -31,6 +33,7 @@ func stripTLSConfig(outbound *config.Outbound, host, fronting string) *tls.Confi
 		var conf *tls.Config
 		conf = &tls.Config{
 			InsecureSkipVerify: true,
+			ClientSessionCache: proxyTLSSessionCache,
 			VerifyConnection: func(cs tls.ConnectionState) error {
 				if len(cs.PeerCertificates) == 0 {
 					return errors.New("tls: server sent no certificates")
@@ -52,6 +55,7 @@ func stripTLSConfig(outbound *config.Outbound, host, fronting string) *tls.Confi
 	return &tls.Config{
 		ServerName:         fronting,
 		InsecureSkipVerify: insecure,
+		ClientSessionCache: proxyTLSSessionCache,
 	}
 }
 
@@ -68,6 +72,7 @@ func httpsProxyTLSConfig(outbound *config.Outbound) *tls.Config {
 	return &tls.Config{
 		ServerName:         serverName,
 		InsecureSkipVerify: outbound.Hints.TLS&config.TLSHintInsecure != 0,
+		ClientSessionCache: proxyTLSSessionCache,
 	}
 }
 
@@ -131,7 +136,11 @@ func DialStrip(outbound *config.Outbound, host, fronting string) (*tls.Conn, err
 		return tlsConn, nil
 	}
 
-	return tls.Dial("tcp", addr.String(), conf)
+	timeout := 10 * time.Second
+	if outbound.Timeout > 0 && outbound.Timeout != 65535 {
+		timeout = time.Millisecond * time.Duration(outbound.Timeout)
+	}
+	return tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", addr.String(), conf)
 }
 
 var errInvalidProxy = errors.New("invalid proxy")
@@ -378,6 +387,13 @@ func dialTunnelUDP(outbound *config.Outbound, raddrs []*net.TCPAddr) (net.Conn, 
 
 // DialUDPWithDeadline opens a direct, tunnel, HTTP CONNECT-UDP (RFC 9298), or SOCKS5-relayed UDP connection with an optional setup deadline.
 func DialUDPWithDeadline(outbound *config.Outbound, host string, port int, deadline time.Time) (net.Conn, error) {
+	if deadline.IsZero() {
+		timeout := 10 * time.Second
+		if outbound != nil && outbound.Timeout > 0 && outbound.Timeout != 65535 {
+			timeout = time.Millisecond * time.Duration(outbound.Timeout)
+		}
+		deadline = time.Now().Add(timeout)
+	}
 	if outbound.Protocol == config.ProtocolHTTP {
 		if !outbound.SupportsConnectUDP() {
 			return nil, errors.New("HTTP CONNECT-UDP requires udp hint")

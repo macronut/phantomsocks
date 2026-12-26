@@ -5,12 +5,14 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math/bits"
 	"net"
 	"net/netip"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/macronut/phantomsocks/internal/dns"
@@ -243,7 +245,7 @@ func (outbound *Outbound) TunnelBase() *Outbound {
 	case Protocol6in4, Protocol6to4, ProtocolConnectIP, ProtocolWireGuard:
 		return outbound
 	}
-	if outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy() {
+	if outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy() || outbound.DeviceOutbound == nil {
 		return nil
 	}
 	seen := make(map[*Outbound]struct{}, 4)
@@ -486,6 +488,7 @@ type ipv6Range struct {
 
 // Profile maps domains and IP ranges to outbound configurations.
 type Profile struct {
+	mu                         sync.RWMutex
 	domainMap                  map[string]*Outbound
 	minSuffixLen, maxSuffixLen int
 	suffixLengths              uint64
@@ -495,16 +498,59 @@ type Profile struct {
 	longIPv6Bits               []int
 }
 
+func (p *Profile) clone() *Profile {
+	dst := new(Profile)
+	if p == nil {
+		return dst
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	dst.domainMap = maps.Clone(p.domainMap)
+	dst.minSuffixLen = p.minSuffixLen
+	dst.maxSuffixLen = p.maxSuffixLen
+	dst.suffixLengths = p.suffixLengths
+	dst.IPv4Ranges = slices.Clone(p.IPv4Ranges)
+	dst.IPv6Ranges = slices.Clone(p.IPv6Ranges)
+	dst.longIPv6 = maps.Clone(p.longIPv6)
+	dst.longIPv6Bits = slices.Clone(p.longIPv6Bits)
+	return dst
+}
+
+func (p *Profile) replaceFrom(src *Profile) {
+	p.mu.Lock()
+	p.domainMap = src.domainMap
+	p.minSuffixLen = src.minSuffixLen
+	p.maxSuffixLen = src.maxSuffixLen
+	p.suffixLengths = src.suffixLengths
+	p.IPv4Ranges = src.IPv4Ranges
+	p.IPv6Ranges = src.IPv6Ranges
+	p.longIPv6 = src.longIPv6
+	p.longIPv6Bits = src.longIPv6Bits
+	p.mu.Unlock()
+}
+
 var (
 	// DefaultProfile is the active routing profile populated by CreateOutbounds and LoadProfile.
 	DefaultProfile *Profile
 	// DefaultOutbound is the fallback outbound named "default".
 	DefaultOutbound *Outbound
 
+	profileLoadMu sync.Mutex
 	dnsMap        map[string]*dns.Upstream
 	outboundsMap  map[string]*Outbound
 	outboundClose []func()
 )
+
+func hasFallbackCycle(start *Outbound) bool {
+	visited := make(map[*Outbound]struct{}, 4)
+	for cur := start; cur != nil; cur = cur.Fallback {
+		if _, seen := visited[cur]; seen {
+			return true
+		}
+		visited[cur] = struct{}{}
+	}
+	return false
+}
 
 // RegisterOutboundCloser registers a cleanup callback invoked by CloseOutbounds.
 func RegisterOutboundCloser(fn func()) {
@@ -550,9 +596,14 @@ func GetOutboundByName(name string) *Outbound {
 	return outboundsMap[name]
 }
 
-// AddDNSLie registers a FakeIP mapping from name to outbound.
+// AddDNSLie registers a pinned (non-expiring) FakeIP mapping from name to outbound.
 func AddDNSLie(name string, outbound *Outbound) uint32 {
 	return dns.AddLie(name, outbound)
+}
+
+// AddDNSLieWithTTL registers a dynamic FakeIP mapping from name to outbound with the given DNS TTL (seconds).
+func AddDNSLieWithTTL(name string, outbound *Outbound, ttl uint32) uint32 {
+	return dns.AddLieWithTTL(name, outbound, ttl)
 }
 
 // GetDNSLie looks up a FakeIP mapping by index.
@@ -596,6 +647,12 @@ func (p *Profile) possibleSuffixLength(n int) bool {
 
 // GetOutbound resolves the matching outbound for name using exact or suffix subdomain lookup.
 func (p *Profile) GetOutbound(name string) (*Outbound, int) {
+	if p == nil {
+		return DefaultOutbound, 0
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
 	if cfg, ok := p.domainMap[name]; ok {
 		return cfg, 0
 	}
@@ -643,6 +700,12 @@ func (p *Profile) GetOutbound(name string) (*Outbound, int) {
 
 // GetOutboundByIP resolves the matching outbound for ip using IPv4/IPv6 CIDR ranges.
 func (p *Profile) GetOutboundByIP(ip net.IP) *Outbound {
+	if p == nil {
+		return DefaultOutbound
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
 	if ip4 := ip.To4(); ip4 != nil {
 		addr := binary.BigEndian.Uint32(ip4)
 		n := len(p.IPv4Ranges)
@@ -705,7 +768,13 @@ func Reset() {
 // ResetProfile clears loaded routing rules and DNS cache/FakeIP mappings while
 // preserving configured DNS upstreams and outbounds for hot rule reloads.
 func ResetProfile() {
-	DefaultProfile = new(Profile)
+	profileLoadMu.Lock()
+	if DefaultProfile == nil {
+		DefaultProfile = new(Profile)
+	} else {
+		DefaultProfile.replaceFrom(new(Profile))
+	}
+	profileLoadMu.Unlock()
 	dns.Reset()
 }
 
@@ -1173,8 +1242,14 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 		if !ok || ob == nil {
 			continue
 		}
-		if fallback, ok := outboundsMap[cfg.Fallback]; ok && fallback != ob {
-			ob.Fallback = fallback
+		fallback, ok := outboundsMap[cfg.Fallback]
+		if !ok || fallback == ob {
+			continue
+		}
+		ob.Fallback = fallback
+		if hasFallbackCycle(ob) {
+			slog.Warn("breaking cyclic outbound fallback", "outbound", cfg.Name, "fallback", cfg.Fallback)
+			ob.Fallback = nil
 		}
 	}
 

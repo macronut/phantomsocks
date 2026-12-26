@@ -31,6 +31,16 @@ func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepal
 	return conn, nil
 }
 
+// DialUserspace opens a TCP connection on Windows for userspace outbounds.
+func DialUserspace(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepalive, _ bool, timeout time.Duration) (net.Conn, error) {
+	return DialWithOption(laddr, raddr, ttl, mss, tcpFastOpen, keepalive, timeout)
+}
+
+// SetIPv6AutoFlowLabel is a no-op on Windows.
+func SetIPv6AutoFlowLabel(conn net.Conn, enable bool) error {
+	return nil
+}
+
 // GetOriginalDST decodes the original target address encoded by WinDivert redirection.
 func GetOriginalDST(conn *net.TCPConn) (*net.TCPAddr, error) {
 	localTCPAddr := conn.LocalAddr().(*net.TCPAddr)

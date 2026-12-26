@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
+	"net/netip"
 	"strconv"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+var zoneNameCache sync.Map // map[uint32]string
 
 func listenTProxyUDP(network string, laddr *net.UDPAddr) (*net.UDPConn, error) {
 	listenConfig := net.ListenConfig{
@@ -53,29 +56,28 @@ func listenTProxyUDP(network string, laddr *net.UDPAddr) (*net.UDPConn, error) {
 	return conn, nil
 }
 
-func readFromTProxyUDP(conn *net.UDPConn, b []byte) (int, *net.UDPAddr, *net.UDPAddr, error) {
-	oob := make([]byte, 1024)
-	n, oobn, flags, addr, err := conn.ReadMsgUDP(b, oob)
+func readFromTProxyUDP(conn *net.UDPConn, b, oob []byte) (int, netip.AddrPort, netip.AddrPort, error) {
+	n, oobn, flags, addr, err := conn.ReadMsgUDPAddrPort(b, oob)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, netip.AddrPort{}, netip.AddrPort{}, err
 	}
 	if flags&unix.MSG_TRUNC != 0 {
-		return 0, nil, nil, errors.New("udp datagram truncated")
+		return 0, netip.AddrPort{}, netip.AddrPort{}, errors.New("udp datagram truncated")
 	}
 
 	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, netip.AddrPort{}, netip.AddrPort{}, err
 	}
 
 	dst, err := parseOrigDst(msgs)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, netip.AddrPort{}, netip.AddrPort{}, err
 	}
 	return n, addr, dst, nil
 }
 
-func parseOrigDst(msgs []unix.SocketControlMessage) (*net.UDPAddr, error) {
+func parseOrigDst(msgs []unix.SocketControlMessage) (netip.AddrPort, error) {
 	for _, msg := range msgs {
 		sa, err := unix.ParseOrigDstAddr(&msg)
 		if err != nil {
@@ -83,109 +85,70 @@ func parseOrigDst(msgs []unix.SocketControlMessage) (*net.UDPAddr, error) {
 		}
 		switch addr := sa.(type) {
 		case *unix.SockaddrInet4:
-			return &net.UDPAddr{IP: net.IP(addr.Addr[:]), Port: addr.Port}, nil
+			return netip.AddrPortFrom(netip.AddrFrom4(addr.Addr), uint16(addr.Port)), nil
 		case *unix.SockaddrInet6:
-			return &net.UDPAddr{
-				IP:   net.IP(addr.Addr[:]),
-				Port: addr.Port,
-				Zone: zoneName(addr.ZoneId),
-			}, nil
+			ip6 := netip.AddrFrom16(addr.Addr)
+			if addr.ZoneId != 0 {
+				ip6 = ip6.WithZone(zoneName(addr.ZoneId))
+			}
+			return netip.AddrPortFrom(ip6, uint16(addr.Port)), nil
 		}
 	}
-	return nil, errors.New("no original destination")
+	return netip.AddrPort{}, errors.New("no original destination")
 }
 
 func zoneName(zoneID uint32) string {
 	if zoneID == 0 {
 		return ""
 	}
+	if cached, ok := zoneNameCache.Load(zoneID); ok {
+		return cached.(string)
+	}
 	if iface, err := net.InterfaceByIndex(int(zoneID)); err == nil {
+		zoneNameCache.Store(zoneID, iface.Name)
 		return iface.Name
 	}
 	return strconv.FormatUint(uint64(zoneID), 10)
 }
 
 func dialTProxyUDP(laddr *net.UDPAddr) (*net.UDPConn, error) {
-	lsock, err := udpSockaddr(laddr)
-	if err != nil {
-		return nil, err
-	}
-
-	af := unix.AF_INET6
-	if laddr.IP.To4() != nil {
-		af = unix.AF_INET
-	}
-
-	fd, err := unix.Socket(af, unix.SOCK_DGRAM, 0)
-	if err != nil {
-		return nil, err
-	}
-
-	if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
-		unix.Close(fd)
-		return nil, err
-	}
-	if af == unix.AF_INET6 {
-		err = unix.SetsockoptInt(fd, unix.SOL_IPV6, unix.IPV6_TRANSPARENT, 1)
-	} else {
-		err = unix.SetsockoptInt(fd, unix.SOL_IP, unix.IP_TRANSPARENT, 1)
-	}
-	if err != nil {
-		unix.Close(fd)
-		return nil, err
-	}
-
-	if err = unix.Bind(fd, lsock); err != nil {
-		unix.Close(fd)
-		return nil, err
-	}
-
-	f := os.NewFile(uintptr(fd), fmt.Sprintf("net-udp-bind-%s", laddr.String()))
-	defer f.Close()
-
-	c, err := net.FileConn(f)
-	if err != nil {
-		return nil, err
-	}
-
-	udpConn, ok := c.(*net.UDPConn)
-	if !ok {
-		c.Close()
-		return nil, fmt.Errorf("unexpected UDP connection type %T", c)
-	}
-	return udpConn, nil
-}
-
-func udpSockaddr(addr *net.UDPAddr) (unix.Sockaddr, error) {
-	if addr == nil || addr.IP == nil {
+	if laddr == nil || laddr.IP == nil {
 		return nil, errors.New("missing UDP address")
 	}
-	if addr.Port < 0 || addr.Port > 65535 {
-		return nil, fmt.Errorf("invalid UDP port %d", addr.Port)
+	if laddr.Port < 0 || laddr.Port > 65535 {
+		return nil, fmt.Errorf("invalid UDP port %d", laddr.Port)
 	}
-	if ip4 := addr.IP.To4(); ip4 != nil {
-		var a [4]byte
-		copy(a[:], ip4)
-		return &unix.SockaddrInet4{Addr: a, Port: addr.Port}, nil
+	network := "udp6"
+	isV4 := laddr.IP.To4() != nil
+	if isV4 {
+		network = "udp4"
 	}
-
-	var a [16]byte
-	ip6 := addr.IP.To16()
-	if ip6 == nil {
-		return nil, fmt.Errorf("invalid UDP IP address %q", addr.IP)
-	}
-	copy(a[:], ip6)
-	sa := &unix.SockaddrInet6{Addr: a, Port: addr.Port}
-	if addr.Zone != "" {
-		zone, err := strconv.ParseUint(addr.Zone, 10, 32)
-		if err != nil {
-			iface, ifaceErr := net.InterfaceByName(addr.Zone)
-			if ifaceErr != nil {
-				return nil, fmt.Errorf("resolve IPv6 zone %q: %w", addr.Zone, ifaceErr)
+	lc := net.ListenConfig{
+		Control: func(_, _ string, c syscall.RawConn) error {
+			var ctlErr error
+			if err := c.Control(func(fd uintptr) {
+				if ctlErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); ctlErr != nil {
+					return
+				}
+				if isV4 {
+					ctlErr = unix.SetsockoptInt(int(fd), unix.SOL_IP, unix.IP_TRANSPARENT, 1)
+				} else {
+					ctlErr = unix.SetsockoptInt(int(fd), unix.SOL_IPV6, unix.IPV6_TRANSPARENT, 1)
+				}
+			}); err != nil {
+				return err
 			}
-			zone = uint64(iface.Index)
-		}
-		sa.ZoneId = uint32(zone)
+			return ctlErr
+		},
 	}
-	return sa, nil
+	pc, err := lc.ListenPacket(context.Background(), network, laddr.String())
+	if err != nil {
+		return nil, err
+	}
+	udpConn, ok := pc.(*net.UDPConn)
+	if !ok {
+		pc.Close()
+		return nil, fmt.Errorf("unexpected UDP connection type %T", pc)
+	}
+	return udpConn, nil
 }

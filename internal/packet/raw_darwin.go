@@ -131,15 +131,19 @@ func findDarwinTCPPCB64(buf []byte, localAddr, remoteAddr netip.AddrPort) (darwi
 			break
 		}
 		if xtLen >= darwinXTcpCb64Size {
-			pcb, ok := parseDarwinTCPPCB64(buf[off : off+xtLen])
-			if ok && pcb.localPort == localPort && pcb.remotePort == remotePort &&
-				pcb.localIP == localIP && pcb.remoteIP == remoteIP &&
-				pcb.tState > darwinTCPStateListen && pcb.tState != darwinTCPStateTimeWait {
-				if pcb.tState >= int32(tcpStateEstablished) {
-					return pcb, true
+			entry := buf[off : off+xtLen]
+			// Fast-filter by 2-byte ports before parsing full IPv4/IPv6 PCB fields.
+			if binary.BigEndian.Uint16(entry[darwinOffInpLPort:darwinOffInpLPort+2]) == localPort &&
+				binary.BigEndian.Uint16(entry[darwinOffInpFPort:darwinOffInpFPort+2]) == remotePort {
+				pcb, ok := parseDarwinTCPPCB64(entry)
+				if ok && pcb.localIP == localIP && pcb.remoteIP == remoteIP &&
+					pcb.tState > darwinTCPStateListen && pcb.tState != darwinTCPStateTimeWait {
+					if pcb.tState >= int32(tcpStateEstablished) {
+						return pcb, true
+					}
+					fallback = pcb
+					hasFallback = true
 				}
-				fallback = pcb
-				hasFallback = true
 			}
 		}
 		off += xtLen

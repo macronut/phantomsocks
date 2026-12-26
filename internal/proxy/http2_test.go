@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -701,4 +702,62 @@ func TestHTTP1ConnectUDPUpgrade(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCapsuleConnectUDPConnTruncatedVarintEOF(t *testing.T) {
+	// Empty DATAGRAM capsule (type=0, len=0) followed by a valid capsule (type=0, len=3, ctx=0, "hi").
+	valid := []byte{
+		0x00, 0x00,
+		0x00, 0x03, 0x00, 'h', 'i',
+	}
+	c := NewCapsuleConnectUDPConn(&net.TCPConn{}, bytes.NewReader(valid), nil)
+	buf := make([]byte, 16)
+	n, err := c.Read(buf)
+	if err != nil || string(buf[:n]) != "hi" {
+		t.Fatalf("Read after empty capsule = (%q, %v), want (\"hi\", nil)", buf[:n], err)
+	}
+
+	// DATAGRAM capsule declaring len=5 whose stream cuts mid-2-byte varint must return io.ErrUnexpectedEOF.
+	truncated := []byte{0x00, 0x05, 0x40}
+	ct := NewCapsuleConnectUDPConn(&net.TCPConn{}, bytes.NewReader(truncated), nil)
+	if _, err := ct.Read(buf); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("Read truncated varint err = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+func TestHTTP2ProxyConnFIFOControlQueue(t *testing.T) {
+	c := &http2ProxyConn{
+		ctrlNotify: make(chan struct{}, 1),
+		dataCh:     make(chan http2WriteOp, 4),
+		done:       make(chan struct{}),
+	}
+	const count = 300
+	var order []int
+	var mu sync.Mutex
+	for i := range count {
+		idx := i
+		c.enqueueCtrlAsync(func() error {
+			mu.Lock()
+			order = append(order, idx)
+			mu.Unlock()
+			return nil
+		})
+	}
+	for range count {
+		op, ok := c.popCtrl()
+		if !ok {
+			t.Fatal("expected queued control op")
+		}
+		if err := op.fn(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(order) != count {
+		t.Fatalf("got %d ops, want %d", len(order), count)
+	}
+	for i, got := range order {
+		if got != i {
+			t.Fatalf("control frame reordered at %d: got %d", i, got)
+		}
+	}
 }

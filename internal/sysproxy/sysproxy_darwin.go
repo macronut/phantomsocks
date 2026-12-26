@@ -1,12 +1,35 @@
 package sysproxy
 
 import (
+	"fmt"
 	"net"
 	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
 )
+
+func findDarwinNetworkService(out, dev string) (string, bool) {
+	for networkService := range strings.SplitSeq(out, "\n\n") {
+		lines := strings.Split(strings.TrimSpace(networkService), "\n")
+		if len(lines) < 2 {
+			continue
+		}
+		_, name, ok := strings.Cut(lines[len(lines)-2], ") ")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(lines[len(lines)-1])
+		if len(fields) == 0 {
+			continue
+		}
+		en := strings.TrimSuffix(fields[len(fields)-1], ")")
+		if dev == en {
+			return strings.TrimSpace(name), true
+		}
+	}
+	return "", false
+}
 
 // SetProxy configures the macOS network proxy or DNS servers for dev.
 func SetProxy(dev, address string, enabled bool) error {
@@ -35,31 +58,14 @@ func SetProxy(dev, address string, enabled bool) error {
 		return nil
 	}
 
-	var serviceName string
-	for networkService := range strings.SplitSeq(out, "\n\n") {
-		lines := strings.Split(networkService, "\n")
-		linesLen := len(lines)
-		if linesLen < 2 {
-			continue
-		}
-
-		serviceName = lines[linesLen-2][4:]
-		fields := strings.Split(lines[linesLen-1], " ")
-		en := fields[len(fields)-1]
-		en = en[:len(en)-1]
-
-		if dev == en {
-			break
-		}
+	serviceName, found := findDarwinNetworkService(out, dev)
+	if !found {
+		return fmt.Errorf("network service not found for device %q", dev)
 	}
 
 	if enabled {
 		if proxyState == "" {
-			cmd := exec.Command("networksetup", proxyProtocol, serviceName, u.Host)
-			if err := cmd.Start(); err != nil {
-				return err
-			}
-			return nil
+			return exec.Command("networksetup", proxyProtocol, serviceName, u.Host).Run()
 		}
 
 		addr, err := net.ResolveTCPAddr("tcp", u.Host)
@@ -67,30 +73,17 @@ func SetProxy(dev, address string, enabled bool) error {
 			return err
 		}
 
-		cmd := exec.Command("networksetup", proxyProtocol, serviceName, addr.IP.String(), strconv.Itoa(addr.Port))
-		if err := cmd.Start(); err != nil {
+		if err := exec.Command("networksetup", proxyProtocol, serviceName, addr.IP.String(), strconv.Itoa(addr.Port)).Run(); err != nil {
 			return err
 		}
-		cmd = exec.Command("networksetup", proxyState, serviceName, "on")
-		if err := cmd.Start(); err != nil {
-			return err
-		}
-		return nil
+		return exec.Command("networksetup", proxyState, serviceName, "on").Run()
 	}
 
 	if proxyState == "" {
-		cmd := exec.Command("networksetup", proxyProtocol, serviceName, "empty")
-		if err := cmd.Start(); err != nil {
-			return err
-		}
-		return nil
+		return exec.Command("networksetup", proxyProtocol, serviceName, "empty").Run()
 	}
 
-	cmd := exec.Command("networksetup", proxyState, serviceName, "off")
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	return nil
+	return exec.Command("networksetup", proxyState, serviceName, "off").Run()
 }
 
 // SetKeepAlive is a no-op on macOS.
