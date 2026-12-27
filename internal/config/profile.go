@@ -214,11 +214,14 @@ func applyProfileAssignment(p *Profile, line, entry, key, val string, currentOut
 	case key == "dns-min-ttl":
 		slog.Debug("profile dns-min-ttl", "line", line)
 		ttl, err := strconv.Atoi(val)
-		if err != nil {
+		if err != nil || ttl < 0 {
 			slog.Error("invalid profile dns-min-ttl", "line", line, "err", err)
-			return err
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("invalid profile dns-min-ttl: %s", val)
 		}
-		dns.MinTTL = uint32(ttl)
+		dns.SetMinTTL(uint32(ttl))
 	case key == "subdomain":
 		return nil // Ignore the retired setting in existing profiles.
 	case strings.HasSuffix(key, "]"):
@@ -424,8 +427,12 @@ func GetPAC(address, profile string) string {
 	}
 
 	var rule strings.Builder
-	for host := range DefaultProfile.domainMap {
-		fmt.Fprintf(&rule, "%q:1,\n", host)
+	if p := DefaultProfile; p != nil {
+		p.mu.RLock()
+		for host := range p.domainMap {
+			fmt.Fprintf(&rule, "%q:1,\n", host)
+		}
+		p.mu.RUnlock()
 	}
 	const tmpl = `var proxy = 'SOCKS %s';
 var rules = {

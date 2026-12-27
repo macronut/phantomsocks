@@ -113,8 +113,26 @@ type uotConn struct {
 	client   net.Conn
 	writeMu  sync.Mutex
 	mu       sync.Mutex
+	closed   bool
 	sessions map[uotSessionKey]*uotSession
 	pending  map[uotSessionKey]*uotPending
+}
+
+func (state *uotConn) closeAll() {
+	state.mu.Lock()
+	state.closed = true
+	conns := make([]net.Conn, 0, len(state.sessions))
+	for k, sess := range state.sessions {
+		if sess != nil && sess.Conn != nil {
+			conns = append(conns, sess.Conn)
+		}
+		delete(state.sessions, k)
+	}
+	clear(state.pending)
+	state.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }
 
 func (state *uotConn) runSession(key uotSessionKey, session *uotSession) {
@@ -167,6 +185,10 @@ func (state *uotConn) startSession(key uotSessionKey, header []byte, host string
 	}
 
 	state.mu.Lock()
+	if state.closed {
+		state.mu.Unlock()
+		return net.ErrClosed
+	}
 	if _, ok := state.sessions[key]; ok {
 		state.mu.Unlock()
 		return nil
@@ -198,6 +220,11 @@ func (state *uotConn) startSession(key uotSessionKey, header []byte, host string
 	}
 
 	state.mu.Lock()
+	if state.closed {
+		state.mu.Unlock()
+		conn.Close()
+		return net.ErrClosed
+	}
 	state.sessions[key] = session
 	state.mu.Unlock()
 
@@ -309,6 +336,7 @@ func udpRedirect(client net.Conn) error {
 		sessions: make(map[uotSessionKey]*uotSession),
 		pending:  make(map[uotSessionKey]*uotPending),
 	}
+	defer state.closeAll()
 	srcAddr := client.RemoteAddr()
 	br := bufio.NewReaderSize(client, 32*1024)
 	bufPtr := netutil.GetUDPBuf()

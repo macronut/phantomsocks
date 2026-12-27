@@ -18,6 +18,7 @@ import (
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/masque"
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/resolver"
 )
 
@@ -134,7 +135,7 @@ func expandConnectUDPURI(authority, tmpl, targetHost string, targetPort int) (*u
 	if targetHost == "" || targetPort <= 0 || targetPort > 65535 {
 		return nil, fmt.Errorf("invalid connect-udp target %q:%d", targetHost, targetPort)
 	}
-	cleanHost := strings.TrimPrefix(strings.TrimSuffix(targetHost, "]"), "[")
+	cleanHost := netutil.CleanHost(targetHost)
 	encodedHost := escapeRFC6570Simple(cleanHost)
 	encodedPort := strconv.Itoa(targetPort)
 
@@ -306,7 +307,10 @@ func readProxyVarintFromReader(r io.Reader) (uint64, error) {
 	}
 	var rest [7]byte
 	if _, err := io.ReadFull(r, rest[:n-1]); err != nil {
-		return 0, io.ErrUnexpectedEOF
+		if err == io.EOF {
+			return 0, io.ErrUnexpectedEOF
+		}
+		return 0, err
 	}
 	for _, b := range rest[:n-1] {
 		v = (v << 8) | uint64(b)
@@ -520,7 +524,7 @@ func dialHTTP1ProxyUDP(outbound *config.Outbound, host string, port int, deadlin
 	}
 
 	_ = conn.SetDeadline(time.Time{})
-	target := net.JoinHostPort(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "["), strconv.Itoa(port))
+	target := net.JoinHostPort(netutil.CleanHost(host), strconv.Itoa(port))
 	return &capsuleConnectUDPConn{
 		conn:   conn,
 		parser: newProxyCapsuleParser(br),

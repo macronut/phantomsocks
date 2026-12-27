@@ -93,15 +93,18 @@ func (s *server) assign(w io.Writer, writeMu *sync.Mutex, data []byte) error {
 // backpressure on one direction never stalls the other.
 func (s *server) transfer(parent context.Context, proto string, r io.Reader, w io.Writer, stream datagramStream, out <-chan []byte, inject func([]byte) error) {
 	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-
 	var writeMu sync.Mutex
 	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer func() {
+		cancel()
+		if ab, ok := w.(interface{ abortWrite() }); ok {
+			ab.abortWrite()
+		}
+	}()
 
 	// Dedicated outbound writer goroutine with reusable framing buffers.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		defer cancel()
 		dgBuf := make([]byte, 1, s.cfg.MTU+16)
 		capBuf := make([]byte, 0, s.cfg.MTU+32)
@@ -127,7 +130,7 @@ func (s *server) transfer(parent context.Context, proto string, r io.Reader, w i
 				}
 			}
 		}
-	}()
+	})
 
 	receive := func(dg []byte) error {
 		id, n, err := parseVarint(dg)
@@ -138,9 +141,7 @@ func (s *server) transfer(parent context.Context, proto string, r io.Reader, w i
 	}
 
 	if stream != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			defer cancel()
 			for {
 				dg, err := stream.ReceiveDatagram(ctx)
@@ -151,7 +152,7 @@ func (s *server) transfer(parent context.Context, proto string, r io.Reader, w i
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	events := make(chan inboundCapsule, 64)
@@ -160,25 +161,18 @@ func (s *server) transfer(parent context.Context, proto string, r io.Reader, w i
 	for {
 		select {
 		case <-ctx.Done():
-			wg.Wait()
 			return
 		case event, ok := <-events:
 			if !ok {
-				cancel()
-				wg.Wait()
 				return
 			}
 			switch event.kind {
 			case capsuleAddressRequest:
 				if proto == connectIPProtocol && s.assign(w, &writeMu, event.data) != nil {
-					cancel()
-					wg.Wait()
 					return
 				}
 			case capsuleDatagram:
 				if receive(event.data) != nil {
-					cancel()
-					wg.Wait()
 					return
 				}
 			}

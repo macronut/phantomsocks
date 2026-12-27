@@ -72,9 +72,8 @@ func encodeDNSName(domain string) []byte {
 	if _, err := netip.ParseAddr(domain); err == nil {
 		return nil
 	}
-	labels := strings.Split(domain, ".")
 	out := make([]byte, 0, len(domain)+2)
-	for _, label := range labels {
+	for label := range strings.SplitSeq(domain, ".") {
 		if len(label) == 0 || len(label) > 63 {
 			return nil
 		}

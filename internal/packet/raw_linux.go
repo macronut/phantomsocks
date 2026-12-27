@@ -197,8 +197,8 @@ func (c *linuxRandFlowConn) Write(p []byte) (int, error) {
 	}); err != nil {
 		return 0, err
 	}
-	if sockErr != nil {
-		return queued, sockErr
+	if sockErr != nil && queued == 0 {
+		return 0, sockErr
 	}
 	if !inRange {
 		return c.TCPConn.Write(p)
@@ -229,7 +229,7 @@ func (c *linuxRandFlowConn) Write(p []byte) (int, error) {
 		}
 	}
 	c.tracker.PruneBefore(curSeq + uint32(queued))
-	return queued, nil
+	return queued, sockErr
 }
 
 func (rawBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, *ConnectionInfo, error) {

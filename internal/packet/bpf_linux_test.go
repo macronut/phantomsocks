@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
@@ -128,16 +129,26 @@ func TestHandleCapturedAFPacket(t *testing.T) {
 	var (
 		sentProto atomic.Uint32
 		sentIfidx atomic.Int32
+		sentCount atomic.Int32
+		dupFlow   atomic.Uint32
+		dupTCPLen atomic.Int32
 		synDone   = make(chan struct{}, 1)
 	)
 	sendFrame := func(to *unix.SockaddrLinklayer, payload []byte) error {
 		sentProto.Store(uint32(to.Protocol))
 		sentIfidx.Store(int32(to.Ifindex))
+		sentCount.Add(1)
+		return nil
+	}
+	dupSYN := func(ipLayer gopacket.NetworkLayer, rawTCP []byte) {
+		if ip6, ok := ipLayer.(*layers.IPv6); ok {
+			dupFlow.Store(ip6.FlowLabel)
+		}
+		dupTCPLen.Store(int32(len(rawTCP)))
 		select {
 		case synDone <- struct{}{}:
 		default:
 		}
-		return nil
 	}
 
 	gwMAC := [8]byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x01}
@@ -150,18 +161,21 @@ func TestHandleCapturedAFPacket(t *testing.T) {
 	}
 	synPkt := buildTestLinuxIPv6TCPPacket(localIP, remoteIP, localPort, remotePort, clientISN, 0, 0x02, 64240, 6)
 	binary.BigEndian.PutUint32(synPkt[0:4], (6<<28)|clientFlow)
-	handleCapturedAFPacket(synPkt, synFrom, sendFrame, nil)
+	handleCapturedAFPacket(synPkt, synFrom, sendFrame, dupSYN)
 
 	select {
 	case <-synDone:
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for AF_PACKET synx2")
 	}
-	if got := uint16(sentProto.Load()); got != htons(unix.ETH_P_IPV6) {
-		t.Fatalf("synx2 protocol = %#x, want %#x", got, htons(unix.ETH_P_IPV6))
+	if got := sentCount.Load(); got != 0 {
+		t.Fatalf("synx2 unexpectedly used sendFrame %d times", got)
 	}
-	if got := sentIfidx.Load(); got != 3 {
-		t.Fatalf("synx2 ifindex = %d, want 3", got)
+	if got := dupFlow.Load(); got != clientFlow {
+		t.Fatalf("synx2 flow label = %#x, want %#x", got, clientFlow)
+	}
+	if got := dupTCPLen.Load(); got < 20 {
+		t.Fatalf("synx2 rawTCP len = %d, want >= 20", got)
 	}
 
 	synAckFrom := &unix.SockaddrLinklayer{
@@ -171,7 +185,7 @@ func TestHandleCapturedAFPacket(t *testing.T) {
 		Addr:     gwMAC,
 	}
 	synAckPkt := buildTestLinuxIPv6TCPPacket(remoteIP, localIP, remotePort, localPort, serverISN, clientISN+1, 0x12, 28800, 6)
-	handleCapturedAFPacket(synAckPkt, synAckFrom, sendFrame, nil)
+	handleCapturedAFPacket(synAckPkt, synAckFrom, sendFrame, dupSYN)
 
 	info := waiter.wait(time.Second)
 	if info == nil {
@@ -189,5 +203,11 @@ func TestHandleCapturedAFPacket(t *testing.T) {
 	}
 	if err := info.sendLink([]byte("dummy-ip-pkt")); err != nil {
 		t.Fatalf("sendLink returned error: %v", err)
+	}
+	if got := uint16(sentProto.Load()); got != htons(unix.ETH_P_IPV6) {
+		t.Fatalf("sendLink protocol = %#x, want %#x", got, htons(unix.ETH_P_IPV6))
+	}
+	if got := sentIfidx.Load(); got != 3 {
+		t.Fatalf("sendLink ifindex = %d, want 3", got)
 	}
 }

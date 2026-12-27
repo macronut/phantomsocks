@@ -1,6 +1,7 @@
 package netutil
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -63,9 +64,7 @@ func FakePayload(header []byte, offset, length int, randomize bool) ([]byte, int
 		randomize = true
 	}
 
-	fakePayLen := len(header)
-	fakePayload := make([]byte, fakePayLen)
-	copy(fakePayload, header[:fakePayLen])
+	fakePayload := bytes.Clone(header)
 
 	cut := offset + length/2
 	if !randomize {

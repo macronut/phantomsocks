@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +20,7 @@ import (
 	"github.com/quic-go/quic-go/quicvarint"
 
 	"github.com/macronut/phantomsocks/internal/config"
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/packet"
 	"github.com/macronut/phantomsocks/internal/quic"
 	"github.com/macronut/phantomsocks/internal/resolver"
@@ -350,7 +350,7 @@ func (c *http3Client) DialTCP(ctx context.Context, host string, port int) (net.C
 		return nil, fmt.Errorf("open http3 CONNECT stream: %w", err)
 	}
 
-	targetAuthority := net.JoinHostPort(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "["), strconv.Itoa(port))
+	targetAuthority := net.JoinHostPort(netutil.CleanHost(host), strconv.Itoa(port))
 	req := (&http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: targetAuthority},
@@ -462,7 +462,7 @@ func (c *http3Client) DialUDP(ctx context.Context, host string, port int) (net.C
 		return nil, errors.New("connect-udp response rejected Capsule-Protocol (?0)")
 	}
 
-	targetAuthority := net.JoinHostPort(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "["), strconv.Itoa(port))
+	targetAuthority := net.JoinHostPort(netutil.CleanHost(host), strconv.Itoa(port))
 	connCtx, connCancel := context.WithCancel(c.ctx)
 	uc := &http3UDPConn{
 		stream: reqStream,
@@ -534,6 +534,7 @@ type http3UDPConn struct {
 	closeOnce sync.Once
 
 	deadlineMu    sync.Mutex
+	closed        bool
 	readDeadline  time.Time
 	writeDeadline time.Time
 	readCtx       context.Context
@@ -643,6 +644,7 @@ func (c *http3UDPConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		c.deadlineMu.Lock()
+		c.closed = true
 		if c.readTimer != nil {
 			c.readTimer.Stop()
 			c.readTimer = nil
@@ -673,7 +675,7 @@ func (c *http3UDPConn) SetReadDeadline(t time.Time) error {
 	if c.readTimer != nil {
 		c.readTimer.Stop()
 	}
-	if t.IsZero() {
+	if c.closed || t.IsZero() {
 		return nil
 	}
 	d := time.Until(t)

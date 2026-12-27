@@ -202,9 +202,9 @@ func staggeredDial[T any](
 	timer := time.NewTimer(happyEyeballsDelay)
 	defer timer.Stop()
 
-	for finished < len(candidates) {
+	for finished < launched || (launched < len(candidates) && raceCtx.Err() == nil) {
 		var tickCh <-chan time.Time
-		if launched < len(candidates) {
+		if launched < len(candidates) && raceCtx.Err() == nil {
 			tickCh = timer.C
 		}
 		select {
@@ -223,7 +223,7 @@ func staggeredDial[T any](
 				return r.conn, nil
 			}
 			lastErr = r.err
-			if launched < len(candidates) {
+			if launched < len(candidates) && raceCtx.Err() == nil {
 				if !timer.Stop() {
 					select {
 					case <-timer.C:
@@ -236,7 +236,7 @@ func staggeredDial[T any](
 				}
 			}
 		case <-tickCh:
-			if launched < len(candidates) {
+			if launched < len(candidates) && raceCtx.Err() == nil {
 				launch(candidates[launched])
 				if launched < len(candidates) {
 					timer.Reset(happyEyeballsDelay)
@@ -492,7 +492,10 @@ func dialUserspace(outbound *config.Outbound, raddrs []*net.TCPAddr, host string
 					return nil, lerr
 				}
 			}
-			d := net.Dialer{LocalAddr: local, Timeout: timeout}
+			d := net.Dialer{Timeout: timeout}
+			if local != nil {
+				d.LocalAddr = local
+			}
 			if keepalive {
 				d.KeepAlive = 30 * time.Second
 			}

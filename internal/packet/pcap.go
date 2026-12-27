@@ -191,17 +191,29 @@ func monitorPcapDevice(device string) {
 		slog.Error("pcap open live failed", "device", pcapDev, "err", err)
 		return
 	}
-	defer handle.Close()
+
+	var (
+		writeMu sync.Mutex
+		closed  bool
+	)
+	defer func() {
+		writeMu.Lock()
+		closed = true
+		handle.Close()
+		writeMu.Unlock()
+	}()
 
 	if err = handle.SetBPFFilter(filter); err != nil {
 		slog.Error("pcap set BPF filter failed", "device", pcapDev, "err", err)
 		return
 	}
 
-	var writeMu sync.Mutex
 	writeFrame := func(raw []byte) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
+		if closed {
+			return errors.New("pcap device closed")
+		}
 		return handle.WritePacketData(raw)
 	}
 	linkType := handle.LinkType()

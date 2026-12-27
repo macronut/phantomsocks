@@ -118,8 +118,9 @@ func ServeTCP(client net.Conn) {
 // ServeDoH handles DNS-over-HTTPS requests.
 func ServeDoH(w http.ResponseWriter, req *http.Request) {
 	const maxDNSMessage = 0xFFFF
-	request, err := io.ReadAll(io.LimitReader(req.Body, maxDNSMessage+1))
-	if err != nil || len(request) == 0 || len(request) > maxDNSMessage {
+	req.Body = http.MaxBytesReader(w, req.Body, maxDNSMessage)
+	request, err := io.ReadAll(req.Body)
+	if err != nil || len(request) == 0 {
 		http.Error(w, "invalid dns message", http.StatusBadRequest)
 		return
 	}

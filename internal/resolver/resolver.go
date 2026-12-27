@@ -1,6 +1,7 @@
 package resolver
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -27,6 +28,8 @@ import (
 	"github.com/macronut/phantomsocks/internal/quic"
 	"github.com/macronut/phantomsocks/internal/tlsutil"
 )
+
+const negativeCacheTTL int64 = 60
 
 func init() {
 	masque.DefaultPacketConnOpener = OpenOuterQUICPacketConn
@@ -119,20 +122,27 @@ func resolveDNSIP(ctx context.Context, host string, preferIPv6 bool) (net.IP, st
 		return ip, "", nil
 	}
 	if rec := dns.LoadCache(host); rec != nil {
-		if preferIPv6 {
-			if rec.IPv6Hint != nil && len(rec.IPv6Hint.Addresses) > 0 {
-				return rec.IPv6Hint.Addresses[0], "", nil
+		now := time.Now().Unix()
+		dns.RecordMutex.RLock()
+		var chosen net.IP
+		pick := func(hint *dns.RecordAddresses) net.IP {
+			if hint != nil && len(hint.Addresses) > 0 && (hint.TTL == 0 || hint.TTL > now) {
+				return bytes.Clone(hint.Addresses[0])
 			}
-			if rec.IPv4Hint != nil && len(rec.IPv4Hint.Addresses) > 0 {
-				return rec.IPv4Hint.Addresses[0], "", nil
+			return nil
+		}
+		if preferIPv6 {
+			if chosen = pick(rec.IPv6Hint); chosen == nil {
+				chosen = pick(rec.IPv4Hint)
 			}
 		} else {
-			if rec.IPv4Hint != nil && len(rec.IPv4Hint.Addresses) > 0 {
-				return rec.IPv4Hint.Addresses[0], "", nil
+			if chosen = pick(rec.IPv4Hint); chosen == nil {
+				chosen = pick(rec.IPv6Hint)
 			}
-			if rec.IPv6Hint != nil && len(rec.IPv6Hint.Addresses) > 0 {
-				return rec.IPv6Hint.Addresses[0], "", nil
-			}
+		}
+		dns.RecordMutex.RUnlock()
+		if chosen != nil {
+			return chosen, "", nil
 		}
 	}
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
@@ -563,8 +573,8 @@ func matchDNSOutbound(address, serverName string, resolvedIP net.IP) *config.Out
 	host := address
 	if h, _, err := net.SplitHostPort(address); err == nil {
 		host = h
-	} else if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
-		host = host[1 : len(host)-1]
+	} else {
+		host = netutil.CleanHost(host)
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
@@ -945,19 +955,26 @@ func preferDNSHTTP3(address, serverName string) bool {
 	host := address
 	if h, _, err := net.SplitHostPort(address); err == nil {
 		host = h
-	} else if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
-		host = host[1 : len(host)-1]
+	} else {
+		host = netutil.CleanHost(host)
 	}
 	if net.ParseIP(host) == nil {
 		if rec := dns.LoadCache(host); rec != nil {
+			now := time.Now().Unix()
+			dns.RecordMutex.RLock()
+			var ips []string
 			for _, list := range []*dns.RecordAddresses{rec.IPv4Hint, rec.IPv6Hint} {
-				if list == nil {
+				if list == nil || (list.TTL != 0 && list.TTL <= now) {
 					continue
 				}
 				for _, ip := range list.Addresses {
-					if ob := matchDNSOutbound(ip.String(), serverName, nil); ob != nil && ob.Hints.HTTP&config.HTTPHintHTTP3 != 0 {
-						return true
-					}
+					ips = append(ips, ip.String())
+				}
+			}
+			dns.RecordMutex.RUnlock()
+			for _, ipStr := range ips {
+				if ob := matchDNSOutbound(ipStr, serverName, nil); ob != nil && ob.Hints.HTTP&config.HTTPHintHTTP3 != 0 {
+					return true
 				}
 			}
 		}
@@ -1164,22 +1181,23 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 	}
 
 	var addresses []net.IP
+	negExpiry := now + negativeCacheTTL
 	switch qtype {
 	case 1:
 		if records.IPv4Hint == nil && options.Hints&dns.HintFallback4 != 0 {
 			slog.Debug("dns fallback", "name", name, "fallback", options.Fallback)
-			records.IPv4Hint = &dns.RecordAddresses{Addresses: []net.IP{options.Fallback}}
+			records.IPv4Hint = &dns.RecordAddresses{TTL: negExpiry, Addresses: []net.IP{options.Fallback}}
 		}
 		if records.IPv4Hint == nil {
-			records.IPv4Hint = &dns.RecordAddresses{Addresses: []net.IP{}}
+			records.IPv4Hint = &dns.RecordAddresses{TTL: negExpiry, Addresses: []net.IP{}}
 		}
 		addresses = records.IPv4Hint.Addresses
 	case 28:
 		if records.IPv6Hint == nil && options.Hints&dns.HintFallback6 != 0 {
-			records.IPv6Hint = &dns.RecordAddresses{Addresses: []net.IP{options.Fallback}}
+			records.IPv6Hint = &dns.RecordAddresses{TTL: negExpiry, Addresses: []net.IP{options.Fallback}}
 		}
 		if records.IPv6Hint == nil {
-			records.IPv6Hint = &dns.RecordAddresses{Addresses: []net.IP{}}
+			records.IPv6Hint = &dns.RecordAddresses{TTL: negExpiry, Addresses: []net.IP{}}
 		}
 		addresses = records.IPv6Hint.Addresses
 	default:
@@ -1199,14 +1217,14 @@ func addressHintPtr(records *dns.Records, qtype int) **dns.RecordAddresses {
 	return &records.IPv4Hint
 }
 
-// cachedAddress applies the same expiry rules to A and AAAA records.
-// Uses RLock on the hit fast path and upgrades to a write lock only on expiry.
-func cachedAddress(records *dns.Records, name string, qtype int, now int64) (uint32, bool) {
+// cachedAddress applies the same expiry rules to A and AAAA records, atomically
+// refreshing valid FakeIP slots under liesLock to prevent expiry/recycling TOCTOU.
+func cachedAddress(records *dns.Records, name string, qtype int, now int64, refreshTTL uint32) (uint32, bool) {
 	dns.RecordMutex.RLock()
 	hint := *addressHintPtr(records, qtype)
 	if hint == nil {
 		idx := records.Index
-		valid := idx != 0 && dns.MatchLie(idx, name, now)
+		valid := idx != 0 && dns.MatchAndRefreshLie(idx, name, now, refreshTTL)
 		dns.RecordMutex.RUnlock()
 		if valid {
 			return idx, true
@@ -1222,7 +1240,7 @@ func cachedAddress(records *dns.Records, name string, qtype int, now int64) (uin
 	}
 	if hint.TTL == 0 || hint.TTL > now {
 		idx := records.Index
-		staleLie := idx != 0 && !dns.MatchLie(idx, name, now)
+		staleLie := idx != 0 && !dns.MatchAndRefreshLie(idx, name, now, refreshTTL)
 		dns.RecordMutex.RUnlock()
 		if !staleLie {
 			return idx, true
@@ -1240,16 +1258,19 @@ func cachedAddress(records *dns.Records, name string, qtype int, now int64) (uin
 	defer dns.RecordMutex.Unlock()
 	hintPtr := addressHintPtr(records, qtype)
 	if *hintPtr == nil {
-		if records.Index != 0 && !dns.MatchLie(records.Index, name, now) {
+		if records.Index != 0 && !dns.MatchAndRefreshLie(records.Index, name, now, refreshTTL) {
 			records.Index = 0
 		}
 		return records.Index, records.Index > 0
 	}
 	if ttl := (*hintPtr).TTL; ttl != 0 && ttl <= now {
 		*hintPtr = nil
+		if records.Index != 0 && !dns.MatchLie(records.Index, name, now) {
+			records.Index = 0
+		}
 		return 0, false
 	}
-	if records.Index != 0 && !dns.MatchLie(records.Index, name, now) {
+	if records.Index != 0 && !dns.MatchAndRefreshLie(records.Index, name, now, refreshTTL) {
 		records.Index = 0
 		return 0, false
 	}
@@ -1296,16 +1317,22 @@ func NSRequest(request []byte, cache bool) (uint32, []byte) {
 
 	switch qtype {
 	case 1, 28:
-		if idx, ok := cachedAddress(records, name, qtype, currentTime); ok {
-			dns.RefreshLie(idx, 60)
+		if idx, ok := cachedAddress(records, name, qtype, currentTime, 60); ok {
 			return idx, records.BuildResponse(request, qtype, 60)
 		}
 	case 65:
 		dns.RecordMutex.RLock()
 		hasALPN := records.ALPN&config.HTTPHintALPN != 0
 		idx := records.Index
+		staleLie := idx != 0 && !dns.MatchAndRefreshLie(idx, name, currentTime, 60)
 		dns.RecordMutex.RUnlock()
-		if hasALPN {
+		if staleLie {
+			dns.RecordMutex.Lock()
+			if records.Index != 0 && !dns.MatchLie(records.Index, name, currentTime) {
+				records.Index = 0
+			}
+			dns.RecordMutex.Unlock()
+		} else if hasALPN {
 			return idx, records.BuildResponse(request, qtype, 3600)
 		}
 	default:
@@ -1333,10 +1360,8 @@ func NSRequest(request []byte, cache bool) (uint32, []byte) {
 			dns.RecordMutex.Unlock()
 			return idx, records.BuildResponse(request, qtype, 3600)
 		}
-		if !dns.MatchLie(records.Index, name, currentTime) {
+		if !dns.MatchAndRefreshLie(records.Index, name, currentTime, dns.FakeIPTTL) {
 			records.Index = config.AddDNSLieWithTTL(name, outbound, dns.FakeIPTTL)
-		} else {
-			dns.RefreshLie(records.Index, dns.FakeIPTTL)
 		}
 		idx := records.Index
 		dns.RecordMutex.Unlock()
@@ -1395,17 +1420,18 @@ func NSRequest(request []byte, cache bool) (uint32, []byte) {
 	}
 
 	var respIdx uint32
+	negExpiry := currentTime + negativeCacheTTL
 	switch queryType {
 	case 1:
 		records.GetAnswers(response, options)
 		dns.RecordMutex.Lock()
 		if records.IPv4Hint == nil && options.Hints&dns.HintFallback4 != 0 {
 			slog.Debug("dns fallback", "name", name, "qtype", qtype, "fallback", options.Fallback)
-			records.IPv4Hint = &dns.RecordAddresses{Addresses: []net.IP{options.Fallback}}
+			records.IPv4Hint = &dns.RecordAddresses{TTL: negExpiry, Addresses: []net.IP{options.Fallback}}
 		}
 		if records.IPv4Hint == nil {
 			slog.Debug("dns no answer", "name", name, "qtype", qtype)
-			records.IPv4Hint = &dns.RecordAddresses{Addresses: []net.IP{}}
+			records.IPv4Hint = &dns.RecordAddresses{TTL: negExpiry, Addresses: []net.IP{}}
 			dns.RecordMutex.Unlock()
 			return 0, records.BuildResponse(request, qtype, 0)
 		}
@@ -1418,11 +1444,11 @@ func NSRequest(request []byte, cache bool) (uint32, []byte) {
 		dns.RecordMutex.Lock()
 		if records.IPv6Hint == nil && options.Hints&dns.HintFallback6 != 0 {
 			slog.Debug("dns fallback", "name", name, "qtype", qtype, "fallback", options.Fallback)
-			records.IPv6Hint = &dns.RecordAddresses{Addresses: []net.IP{options.Fallback}}
+			records.IPv6Hint = &dns.RecordAddresses{TTL: negExpiry, Addresses: []net.IP{options.Fallback}}
 		}
 		if records.IPv6Hint == nil {
 			slog.Debug("dns no answer", "name", name, "qtype", qtype)
-			records.IPv6Hint = &dns.RecordAddresses{Addresses: []net.IP{}}
+			records.IPv6Hint = &dns.RecordAddresses{TTL: negExpiry, Addresses: []net.IP{}}
 			dns.RecordMutex.Unlock()
 			return 0, records.BuildResponse(request, qtype, 0)
 		}

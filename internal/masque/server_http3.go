@@ -46,6 +46,10 @@ type h3Stream struct {
 	*http3.Stream
 }
 
+func (s h3Stream) abortWrite() {
+	s.CancelWrite(quicgo.StreamErrorCode(http3.ErrCodeNoError))
+}
+
 func (s h3Stream) Close() error {
 	// Close only finishes the send direction; cancel the read side so
 	// readClientCapsules unblocks promptly if the peer keeps its write side open.

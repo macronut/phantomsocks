@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 
 const (
 	h2ConnectIPStreamID     uint32 = 1
+	h2WriteTimeout                 = 30 * time.Second
 	h2DefaultWindowSize     int64  = 65535
 	h2DefaultMaxFrameSize   uint32 = 16384
 	h2RecvWindowSize        uint32 = 4 << 20
@@ -96,7 +98,7 @@ func (p *h2StreamPipe) Read(dst []byte) (int, error) {
 		}
 	}
 	if len(p.chunks) == 0 {
-		p.chunks = p.chunks[:0]
+		p.chunks = nil
 	}
 	return n, nil
 }
@@ -226,6 +228,9 @@ func openH2ConnectIPStream(
 					}
 				case http2.SettingInitialWindowSize:
 					delta := int64(setting.Val) - s.peerInitialWin
+					if s.streamSendWin+delta > h2MaxWindow {
+						return errors.New("connect-ip HTTP/2 stream send window overflow")
+					}
 					s.peerInitialWin = int64(setting.Val)
 					s.streamSendWin += delta
 				}
@@ -238,7 +243,9 @@ func openH2ConnectIPStream(
 			}
 			goto gotSettings
 		case *http2.WindowUpdateFrame:
-			s.handleWindowUpdate(f)
+			if err := s.handleWindowUpdate(f); err != nil {
+				return fail(err)
+			}
 		case *http2.PingFrame:
 			if !f.IsAck() {
 				if err := s.writePingAck(f.Data); err != nil {
@@ -288,7 +295,9 @@ gotSettings:
 				return fail(err)
 			}
 		case *http2.WindowUpdateFrame:
-			s.handleWindowUpdate(f)
+			if err := s.handleWindowUpdate(f); err != nil {
+				return fail(err)
+			}
 		case *http2.PingFrame:
 			if !f.IsAck() {
 				if err := s.writePingAck(f.Data); err != nil {
@@ -391,18 +400,22 @@ func metaHeadersToResponse(f *http2.MetaHeadersFrame) (*http.Response, error) {
 	}, nil
 }
 
-func (s *h2Frames) writeSettingsAck() error {
+func (s *h2ConnectIPStream) writeSettingsAck() error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	_ = s.tlsConn.SetWriteDeadline(time.Now().Add(h2WriteTimeout))
+	defer func() { _ = s.tlsConn.SetWriteDeadline(time.Time{}) }()
 	if err := s.fr.WriteSettingsAck(); err != nil {
 		return err
 	}
 	return s.bw.Flush()
 }
 
-func (s *h2Frames) writePingAck(data [8]byte) error {
+func (s *h2ConnectIPStream) writePingAck(data [8]byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	_ = s.tlsConn.SetWriteDeadline(time.Now().Add(h2WriteTimeout))
+	defer func() { _ = s.tlsConn.SetWriteDeadline(time.Time{}) }()
 	if err := s.fr.WritePing(true, data); err != nil {
 		return err
 	}
@@ -413,6 +426,7 @@ func (s *h2ConnectIPStream) handleSettings(f *http2.SettingsFrame) error {
 	if f.IsAck() {
 		return nil
 	}
+	var settingsErr error
 	s.sendMu.Lock()
 	_ = f.ForeachSetting(func(setting http2.Setting) error {
 		switch setting.ID {
@@ -421,27 +435,50 @@ func (s *h2ConnectIPStream) handleSettings(f *http2.SettingsFrame) error {
 				s.peerMaxFrameSize = setting.Val
 			}
 		case http2.SettingInitialWindowSize:
+			if int64(setting.Val) > h2MaxWindow {
+				settingsErr = errors.New("connect-ip HTTP/2 SETTINGS_INITIAL_WINDOW_SIZE overflow")
+				return settingsErr
+			}
 			delta := int64(setting.Val) - s.peerInitialWin
+			if s.streamSendWin+delta > h2MaxWindow {
+				settingsErr = errors.New("connect-ip HTTP/2 stream send window overflow")
+				return settingsErr
+			}
 			s.peerInitialWin = int64(setting.Val)
 			s.streamSendWin += delta
 		}
 		return nil
 	})
-	s.sendCond.Broadcast()
+	if settingsErr == nil {
+		s.sendCond.Broadcast()
+	}
 	s.sendMu.Unlock()
+	if settingsErr != nil {
+		return settingsErr
+	}
 	return s.writeSettingsAck()
 }
 
-func (s *h2ConnectIPStream) handleWindowUpdate(f *http2.WindowUpdateFrame) {
+func (s *h2ConnectIPStream) handleWindowUpdate(f *http2.WindowUpdateFrame) error {
+	if f.Increment == 0 {
+		return errors.New("connect-ip HTTP/2 invalid WINDOW_UPDATE increment 0")
+	}
 	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
 	switch f.StreamID {
 	case 0:
+		if s.connSendWin+int64(f.Increment) > h2MaxWindow {
+			return errors.New("connect-ip HTTP/2 connection send window overflow")
+		}
 		s.connSendWin += int64(f.Increment)
 	case h2ConnectIPStreamID:
+		if s.streamSendWin+int64(f.Increment) > h2MaxWindow {
+			return errors.New("connect-ip HTTP/2 stream send window overflow")
+		}
 		s.streamSendWin += int64(f.Increment)
 	}
 	s.sendCond.Broadcast()
-	s.sendMu.Unlock()
+	return nil
 }
 
 func (s *h2ConnectIPStream) consumeRecvWindow(connDelta, streamDelta uint32) {
@@ -494,14 +531,28 @@ func (s *h2ConnectIPStream) flushWindowUpdates() {
 		s.winMu.Unlock()
 
 		s.writeMu.Lock()
+		_ = s.tlsConn.SetWriteDeadline(time.Now().Add(h2WriteTimeout))
+		var err error
 		if connInc > 0 {
-			_ = s.fr.WriteWindowUpdate(0, connInc)
+			err = s.fr.WriteWindowUpdate(0, connInc)
 		}
-		if streamInc > 0 {
-			_ = s.fr.WriteWindowUpdate(h2ConnectIPStreamID, streamInc)
+		if err == nil && streamInc > 0 {
+			err = s.fr.WriteWindowUpdate(h2ConnectIPStreamID, streamInc)
 		}
-		_ = s.bw.Flush()
+		if err == nil {
+			err = s.bw.Flush()
+		}
+		_ = s.tlsConn.SetWriteDeadline(time.Time{})
 		s.writeMu.Unlock()
+		if err != nil {
+			s.winMu.Lock()
+			s.pendingConnWin = 0
+			s.pendingStreamWin = 0
+			s.winUpdating = false
+			s.winMu.Unlock()
+			s.closeWithError(err)
+			return
+		}
 	}
 }
 
@@ -545,7 +596,10 @@ func (s *h2ConnectIPStream) readLoop() {
 				goto finish
 			}
 		case *http2.WindowUpdateFrame:
-			s.handleWindowUpdate(f)
+			if err := s.handleWindowUpdate(f); err != nil {
+				exitErr = err
+				goto finish
+			}
 		case *http2.PingFrame:
 			if f.IsAck() {
 				select {
@@ -591,9 +645,7 @@ func (s *h2ConnectIPStream) keepAliveLoop(interval, timeout time.Duration) {
 		s.pingMu.Unlock()
 
 		var payload [8]byte
-		for i := range 8 {
-			payload[7-i] = byte(seq >> (8 * i))
-		}
+		binary.BigEndian.PutUint64(payload[:], seq)
 
 		// Drain any stale ACK before sending.
 		select {
@@ -602,10 +654,12 @@ func (s *h2ConnectIPStream) keepAliveLoop(interval, timeout time.Duration) {
 		}
 
 		s.writeMu.Lock()
+		_ = s.tlsConn.SetWriteDeadline(time.Now().Add(min(timeout, h2WriteTimeout)))
 		err := s.fr.WritePing(false, payload)
 		if err == nil {
 			err = s.bw.Flush()
 		}
+		_ = s.tlsConn.SetWriteDeadline(time.Time{})
 		s.writeMu.Unlock()
 		if err != nil {
 			s.closeWithError(fmt.Errorf("connect-ip HTTP/2 keepalive ping: %w", err))
@@ -652,16 +706,18 @@ func (s *h2ConnectIPStream) Write(p []byte) (int, error) {
 			}
 			return total, err
 		}
-		chunk := min(len(p), int(s.peerMaxFrameSize), int(s.connSendWin), int(s.streamSendWin))
+		chunk := int(min(int64(len(p)), int64(s.peerMaxFrameSize), s.connSendWin, s.streamSendWin))
 		s.connSendWin -= int64(chunk)
 		s.streamSendWin -= int64(chunk)
 		s.sendMu.Unlock()
 
 		s.writeMu.Lock()
+		_ = s.tlsConn.SetWriteDeadline(time.Now().Add(h2WriteTimeout))
 		err := s.fr.WriteData(h2ConnectIPStreamID, false, p[:chunk])
 		if err == nil {
 			err = s.bw.Flush()
 		}
+		_ = s.tlsConn.SetWriteDeadline(time.Time{})
 		s.writeMu.Unlock()
 		if err != nil {
 			s.closeWithError(err)

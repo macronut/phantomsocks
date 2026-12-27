@@ -3,10 +3,13 @@ package dns
 import (
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,11 +36,11 @@ var (
 	// VirtualAddrPrefix is the IPv4 CIDR used for synthetic FakeIP addresses.
 	VirtualAddrPrefix   = DefaultVirtualAddrPrefix
 	virtualAddrPrefixMu sync.RWMutex
-	// MinTTL is the minimum TTL floor applied to parsed DNS answer records.
-	MinTTL uint32
+	minTTL              atomic.Uint32
 
-	// CacheMutex guards Cache.
-	CacheMutex sync.RWMutex
+	// CacheMutex guards Cache and nextEvictThreshold.
+	CacheMutex         sync.RWMutex
+	nextEvictThreshold = maxDNSCacheEntries
 	// RecordMutex guards mutations to Records fields.
 	RecordMutex sync.RWMutex
 	// Cache maps domain names to cached DNS records.
@@ -167,8 +170,13 @@ func StoreCache(qname string, records *Records) {
 	CacheMutex.Lock()
 	defer CacheMutex.Unlock()
 
-	if _, exists := Cache[qname]; !exists && len(Cache) >= maxDNSCacheEntries {
+	if _, exists := Cache[qname]; !exists && len(Cache) >= nextEvictThreshold {
 		evictCacheLocked(time.Now().Unix())
+		if len(Cache) >= maxDNSCacheEntries {
+			nextEvictThreshold = len(Cache) + maxDNSCacheEntries/4
+		} else {
+			nextEvictThreshold = maxDNSCacheEntries
+		}
 	}
 	Cache[qname] = records
 }
@@ -181,19 +189,22 @@ func isDynamicHint(h *RecordAddresses) bool {
 	return h != nil && h.TTL > 0 && h.TTL < 0x7FFFFFFFFFFFFFFF
 }
 
-func isPinnedRecordLocked(rec *Records) bool {
+func isPinnedRecordLocked(name string, rec *Records) bool {
 	if rec.CNAME != "" || len(rec.ECH) > 0 || isStaticHint(rec.IPv4Hint) || isStaticHint(rec.IPv6Hint) {
 		return true
 	}
-	return rec.Index != 0 && isLiePinnedLocked(rec.Index)
+	return rec.Index != 0 && isLiePinnedLocked(rec.Index, name)
 }
 
 func canEvictRecordLocked(name string, rec *Records, now int64, expiredOnly bool) bool {
 	if rec == nil {
 		return true
 	}
-	if isPinnedRecordLocked(rec) {
+	if isPinnedRecordLocked(name, rec) {
 		return false
+	}
+	if rec.Index == 0 && rec.IPv4Hint == nil && rec.IPv6Hint == nil {
+		return true
 	}
 	v4Dynamic := isDynamicHint(rec.IPv4Hint)
 	v6Dynamic := isDynamicHint(rec.IPv6Hint)
@@ -268,10 +279,7 @@ func FlushCache(qname string) bool {
 // It returns the number of cache entries that had dynamic hints cleared.
 func FlushAllCache() int {
 	CacheMutex.RLock()
-	entries := make([]*Records, 0, len(Cache))
-	for _, records := range Cache {
-		entries = append(entries, records)
-	}
+	entries := slices.Collect(maps.Values(Cache))
 	CacheMutex.RUnlock()
 
 	RecordMutex.Lock()
@@ -294,9 +302,13 @@ func maxLieSlots() uint32 {
 	return slots
 }
 
-func isLiePinnedLocked(index uint32) bool {
+func nameMatchesLie(lieName, name string) bool {
+	return lieName == name || (strings.HasPrefix(lieName, ".") && strings.HasSuffix(name, lieName))
+}
+
+func isLiePinnedLocked(index uint32, name string) bool {
 	idx := int(index)
-	return idx > 0 && idx < len(lies) && lies[idx].Expires == 0
+	return idx > 0 && idx < len(lies) && lies[idx].Expires == 0 && nameMatchesLie(lies[idx].Name, name)
 }
 
 func matchLieLocked(index uint32, name string, now int64) bool {
@@ -305,13 +317,10 @@ func matchLieLocked(index uint32, name string, now int64) bool {
 		return false
 	}
 	l := lies[idx]
-	if l.Expires == 0 {
-		return true
-	}
-	if now >= l.Expires {
+	if !nameMatchesLie(l.Name, name) {
 		return false
 	}
-	return l.Name == name || (strings.HasPrefix(l.Name, ".") && strings.HasSuffix(name, l.Name))
+	return l.Expires == 0 || now < l.Expires
 }
 
 func findExpiredLieLocked(now int64) uint32 {
@@ -398,6 +407,26 @@ func MatchLie(index uint32, name string, now int64) bool {
 	return matchLieLocked(index, name, now)
 }
 
+// MatchAndRefreshLie atomically verifies that index matches name and is unexpired,
+// and extends a non-pinned slot's expiration timestamp to at least now+ttl.
+func MatchAndRefreshLie(index uint32, name string, now int64, ttl uint32) bool {
+	if index == 0 {
+		return false
+	}
+	liesLock.Lock()
+	defer liesLock.Unlock()
+	if !matchLieLocked(index, name, now) {
+		return false
+	}
+	idx := int(index)
+	if ttl > 0 && lies[idx].Expires > 0 {
+		if expires := now + int64(ttl); expires > lies[idx].Expires {
+			lies[idx].Expires = expires
+		}
+	}
+	return true
+}
+
 // GetLie returns the FakeIP entry at index, or false if index is out of range.
 func GetLie(index int) (Lie, bool) {
 	liesLock.Lock()
@@ -408,10 +437,21 @@ func GetLie(index int) (Lie, bool) {
 	return lies[index], true
 }
 
+// LoadMinTTL returns the minimum TTL floor applied to parsed DNS answer records.
+func LoadMinTTL() uint32 {
+	return minTTL.Load()
+}
+
+// SetMinTTL sets the minimum TTL floor applied to parsed DNS answer records.
+func SetMinTTL(ttl uint32) {
+	minTTL.Store(ttl)
+}
+
 // Reset clears the in-memory DNS cache, FakeIP mapping table, and minimum TTL floor.
 func Reset() {
 	CacheMutex.Lock()
 	Cache = make(map[string]*Records)
+	nextEvictThreshold = maxDNSCacheEntries
 	CacheMutex.Unlock()
 
 	liesLock.Lock()
@@ -419,5 +459,5 @@ func Reset() {
 	liesNext = 0
 	liesLock.Unlock()
 
-	MinTTL = 0
+	minTTL.Store(0)
 }

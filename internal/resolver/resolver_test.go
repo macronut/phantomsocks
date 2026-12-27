@@ -318,3 +318,59 @@ func TestServerOptionsDedupKeyDistinct(t *testing.T) {
 		t.Fatal("expected distinct DedupKey for different ECS params")
 	}
 }
+
+func TestNegativeCacheHasFiniteTTL(t *testing.T) {
+	origCache := dns.Cache
+	dns.CacheMutex.Lock()
+	dns.Cache = make(map[string]*dns.Records)
+	dns.CacheMutex.Unlock()
+	t.Cleanup(func() {
+		dns.CacheMutex.Lock()
+		dns.Cache = origCache
+		dns.CacheMutex.Unlock()
+	})
+
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			resp := make([]byte, n)
+			copy(resp, buf[:n])
+			resp[2] |= 0x80
+			resp[6], resp[7] = 0, 0
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+
+	up, err := dns.NewUpstreamWithParams(dns.UpstreamParams{
+		Name:     "neg-test",
+		Protocol: "udp",
+		Address:  pc.LocalAddr().String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ob := &config.Outbound{DNS: up, Hints: config.Hints{IP: config.IPHintIPv4}}
+	const domain = "neg-ttl.example"
+	_, addrs := NSLookup(ob, domain, 1)
+	if len(addrs) != 0 {
+		t.Fatalf("expected empty NODATA result, got %v", addrs)
+	}
+
+	rec := dns.LoadCache(domain)
+	if rec == nil || rec.IPv4Hint == nil {
+		t.Fatal("expected cached NODATA record")
+	}
+	now := time.Now().Unix()
+	if rec.IPv4Hint.TTL <= now || rec.IPv4Hint.TTL > now+negativeCacheTTL+5 {
+		t.Fatalf("expected finite negative cache TTL around now+%d, got %d (now=%d)", negativeCacheTTL, rec.IPv4Hint.TTL, now)
+	}
+}

@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -328,6 +327,9 @@ func (u *Upstream) putPooledTLSConn(conn net.Conn) {
 }
 
 func exchangeFramedDNS(conn net.Conn, request []byte) ([]byte, error) {
+	if len(request) == 0 || len(request) > 0xFFFF {
+		return nil, errors.New("dns tcp request size out of range")
+	}
 	if err := conn.SetDeadline(time.Now().Add(dnsDialTimeout)); err != nil {
 		return nil, err
 	}
@@ -339,16 +341,7 @@ func exchangeFramedDNS(conn net.Conn, request []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	var lenBuf [2]byte
-	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		return nil, err
-	}
-	msgLen := int(binary.BigEndian.Uint16(lenBuf[:]))
-	response := make([]byte, msgLen)
-	if _, err := io.ReadFull(conn, response); err != nil {
-		return nil, err
-	}
-	return response, nil
+	return readFramedDNS(conn)
 }
 
 func (u *Upstream) lookupTLSKeepAlive(request []byte, dialers *Dialers) ([]byte, error) {

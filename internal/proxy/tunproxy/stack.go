@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -221,10 +223,7 @@ func (ts *Stack) Close() error {
 		ts.mu.Lock()
 		ts.closing = true
 		close(ts.closed)
-		toClose := make([]io.Closer, 0, len(ts.conns))
-		for c := range ts.conns {
-			toClose = append(toClose, c)
-		}
+		toClose := slices.Collect(maps.Keys(ts.conns))
 		ts.mu.Unlock()
 
 		for _, c := range toClose {
@@ -293,13 +292,11 @@ func (ts *Stack) handleTCPForward(r *tcp.ForwarderRequest) {
 	}
 
 	if ts.isVirtualDNS(dstIP, id.Local.Port()) {
-		ts.wg.Add(1)
-		go func() {
-			defer ts.wg.Done()
+		ts.wg.Go(func() {
 			defer ts.untrackConn(conn)
 			defer conn.Close()
 			ts.cfg.DNSTCPHandler(conn)
-		}()
+		})
 		return
 	}
 
@@ -308,13 +305,11 @@ func (ts *Stack) handleTCPForward(r *tcp.ForwarderRequest) {
 		Port: int(id.Local.Port()),
 	}
 
-	ts.wg.Add(1)
-	go func() {
-		defer ts.wg.Done()
+	ts.wg.Go(func() {
 		defer ts.untrackConn(conn)
 		defer conn.Close()
 		ts.cfg.TCPHandler(conn, dstAddr)
-	}()
+	})
 }
 
 func (ts *Stack) isVirtualDNS(dstIP netip.Addr, dstPort uint16) bool {
@@ -360,8 +355,7 @@ func (ts *Stack) handleUDPForward(r *udp.ForwarderRequest) bool {
 	}
 
 	if ts.isVirtualDNS(dstIP, id.Local.Port()) {
-		ts.wg.Add(1)
-		go ts.runDNSUDPSession(localConn)
+		ts.wg.Go(func() { ts.runDNSUDPSession(localConn) })
 		return true
 	}
 
@@ -374,13 +368,11 @@ func (ts *Stack) handleUDPForward(r *udp.ForwarderRequest) bool {
 		Port: int(id.Local.Port()),
 	}
 
-	ts.wg.Add(1)
-	go ts.runUDPSession(localConn, srcAddr, dstAddr)
+	ts.wg.Go(func() { ts.runUDPSession(localConn, srcAddr, dstAddr) })
 	return true
 }
 
 func (ts *Stack) runDNSUDPSession(localConn *gonet.UDPConn) {
-	defer ts.wg.Done()
 	defer ts.releaseUDPSession(localConn)
 	defer localConn.Close()
 
@@ -410,7 +402,6 @@ func (ts *Stack) releaseUDPSession(localConn io.Closer) {
 }
 
 func (ts *Stack) runUDPSession(localConn *gonet.UDPConn, srcAddr, dstAddr *net.UDPAddr) {
-	defer ts.wg.Done()
 	defer ts.releaseUDPSession(localConn)
 	defer localConn.Close()
 

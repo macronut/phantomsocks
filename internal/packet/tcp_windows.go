@@ -51,7 +51,7 @@ func GetOriginalDST(conn *net.TCPConn) (*net.TCPAddr, error) {
 			copy(ip4, fakeIP[:])
 			localTCPAddr.IP = ip4
 			remoteTCPAddr := conn.RemoteAddr().(*net.TCPAddr).IP.To4()
-			localTCPAddr.Port = int(remoteTCPAddr[2])<<8 | int(remoteTCPAddr[3])
+			localTCPAddr.Port = int(binary.BigEndian.Uint16(remoteTCPAddr[2:4]))
 		}
 	}
 

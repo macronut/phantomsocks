@@ -4,9 +4,9 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
-	"strings"
 	"time"
 
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/proxy"
 	"github.com/macronut/phantomsocks/internal/tlsutil"
 )
@@ -47,7 +47,7 @@ func Serve(client net.Conn) {
 				return
 			}
 		} else {
-			host = strings.TrimPrefix(strings.TrimSuffix(rawHost, "]"), "[")
+			host = netutil.CleanHost(rawHost)
 			port = 80
 		}
 		if net.ParseIP(host) != nil {

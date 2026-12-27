@@ -112,7 +112,7 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 		if offset+4 > responseLen {
 			break
 		}
-		ttl := max(binary.BigEndian.Uint32(response[offset:offset+4]), MinTTL)
+		ttl := max(binary.BigEndian.Uint32(response[offset:offset+4]), LoadMinTTL())
 
 		offset += 4
 		if offset+2 > responseLen {
@@ -181,23 +181,27 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 					}
 				case svcParamIPv4Hint:
 					var ipv4Hint []net.IP
-					for offset < svcParamEnd {
+					for offset+4 <= svcParamEnd {
 						data := response[offset : offset+4]
 						ipv4Hint = append(ipv4Hint, net.IPv4(data[0], data[1], data[2], data[3]))
 						offset += 4
 					}
-					records.IPv4Hint = &RecordAddresses{TTL: int64(ttl) + now, Addresses: ipv4Hint}
+					if len(ipv4Hint) > 0 {
+						records.IPv4Hint = &RecordAddresses{TTL: int64(ttl) + now, Addresses: ipv4Hint}
+					}
 				case svcParamECH:
 					records.ECH = make([]byte, svcParamLen)
 					copy(records.ECH, response[offset:svcParamEnd])
 				case svcParamIPv6Hint:
 					var ipv6Hint []net.IP
-					for offset < svcParamEnd {
+					for offset+16 <= svcParamEnd {
 						ip := net.IP(bytes.Clone(response[offset : offset+16]))
 						ipv6Hint = append(ipv6Hint, ip)
 						offset += 16
 					}
-					records.IPv6Hint = &RecordAddresses{TTL: int64(ttl) + now, Addresses: ipv6Hint}
+					if len(ipv6Hint) > 0 {
+						records.IPv6Hint = &RecordAddresses{TTL: int64(ttl) + now, Addresses: ipv6Hint}
+					}
 				}
 				offset = svcParamEnd
 			}

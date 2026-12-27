@@ -503,3 +503,39 @@ func TestReadDoHResponseValidation(t *testing.T) {
 		t.Fatalf("readDoHResponse OK = (%q, %v), want (\"ok\", nil)", got, err)
 	}
 }
+
+func TestLookupTCPLargeFragmentedAndUDPBounds(t *testing.T) {
+	wantResp := bytes.Repeat([]byte{0xab}, 2048)
+	binary.BigEndian.PutUint16(wantResp[:2], 0x1234)
+
+	dialFn := func(_ string, payload []byte) (net.Conn, error) {
+		c, s := net.Pipe()
+		go func() {
+			defer s.Close()
+			frame := make([]byte, 2+len(wantResp))
+			binary.BigEndian.PutUint16(frame[:2], uint16(len(wantResp)))
+			copy(frame[2:], wantResp)
+			// Drip the first 3 bytes individually to exercise fragmented TCP framing.
+			_, _ = s.Write(frame[:1])
+			_, _ = s.Write(frame[1:3])
+			_, _ = s.Write(frame[3:])
+		}()
+		return c, nil
+	}
+
+	req := PackRequest("large.example", 1, 0x1234, "", 0)
+	got, err := LookupTCP(req, "127.0.0.1:53", dialFn)
+	if err != nil {
+		t.Fatalf("LookupTCP large fragmented failed: %v", err)
+	}
+	if !bytes.Equal(got, wantResp) {
+		t.Fatalf("LookupTCP got %d bytes, want %d", len(got), len(wantResp))
+	}
+
+	if _, err := LookupTCP(nil, "127.0.0.1:53", dialFn); err == nil {
+		t.Fatal("expected error for empty TCP DNS request")
+	}
+	if _, err := lookupUDP([]byte{1, 2, 3}, "127.0.0.1:53", false, 0, nil); err == nil {
+		t.Fatal("expected error for short UDP DNS request")
+	}
+}

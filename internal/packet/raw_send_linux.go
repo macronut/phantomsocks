@@ -36,6 +36,13 @@ func getRawIPv6HdrInclFD(proto int) (int, error) {
 		_ = unix.Close(fd)
 		return -1, fmt.Errorf("set IPV6_HDRINCL: %w", err)
 	}
+	// Attach a reject-all BPF filter so this send-only raw socket never clones
+	// or queues inbound host IPv6 packets into its receive buffer.
+	dropAll := []unix.SockFilter{{Code: unix.BPF_RET | unix.BPF_K, K: 0}}
+	_ = unix.SetsockoptSockFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &unix.SockFprog{
+		Len:    uint16(len(dropAll)),
+		Filter: &dropAll[0],
+	})
 	rawIPv6HdrInclFDs[proto] = fd
 	return fd, nil
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
@@ -110,11 +111,7 @@ func formatHTTPProxyRequest(conn net.Conn, br *bufio.Reader, req *http.Request) 
 			fmt.Fprintf(&buf, "Transfer-Encoding: %s\r\n", strings.Join(req.TransferEncoding, ", "))
 		}
 		if len(req.Trailer) > 0 && req.Header.Get("Trailer") == "" {
-			keys := make([]string, 0, len(req.Trailer))
-			for k := range req.Trailer {
-				keys = append(keys, k)
-			}
-			slices.Sort(keys)
+			keys := slices.Sorted(maps.Keys(req.Trailer))
 			fmt.Fprintf(&buf, "Trailer: %s\r\n", strings.Join(keys, ", "))
 		}
 		if err = req.Header.Write(&buf); err != nil {

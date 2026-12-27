@@ -708,11 +708,10 @@ func (p *Profile) GetOutboundByIP(ip net.IP) *Outbound {
 
 	if ip4 := ip.To4(); ip4 != nil {
 		addr := binary.BigEndian.Uint32(ip4)
-		n := len(p.IPv4Ranges)
-		idx := sort.Search(n, func(i int) bool {
+		idx := sort.Search(len(p.IPv4Ranges), func(i int) bool {
 			return p.IPv4Ranges[i].end > addr
 		})
-		if idx >= 0 && idx < n && addr >= p.IPv4Ranges[idx].start {
+		if idx < len(p.IPv4Ranges) && addr >= p.IPv4Ranges[idx].start {
 			return p.IPv4Ranges[idx].outbound
 		}
 		return DefaultOutbound
@@ -729,12 +728,11 @@ func (p *Profile) GetOutboundByIP(ip net.IP) *Outbound {
 			}
 		}
 	}
-	n := len(p.IPv6Ranges)
 	addr := binary.BigEndian.Uint64(ip[:16])
-	idx := sort.Search(n, func(i int) bool {
+	idx := sort.Search(len(p.IPv6Ranges), func(i int) bool {
 		return p.IPv6Ranges[i].end > addr
 	})
-	if idx >= 0 && idx < n && addr >= p.IPv6Ranges[idx].start {
+	if idx < len(p.IPv6Ranges) && addr >= p.IPv6Ranges[idx].start {
 		return p.IPv6Ranges[idx].outbound
 	}
 
@@ -758,7 +756,13 @@ func CloseOutbounds() {
 // profile routing state so a host process (such as Android) can cleanly restart.
 func Reset() {
 	CloseOutbounds()
-	DefaultProfile = nil
+	profileLoadMu.Lock()
+	if DefaultProfile == nil {
+		DefaultProfile = new(Profile)
+	} else {
+		DefaultProfile.replaceFrom(new(Profile))
+	}
+	profileLoadMu.Unlock()
 	DefaultOutbound = nil
 	outboundsMap = nil
 	dnsMap = nil
@@ -998,7 +1002,13 @@ func initConnectIPOutbound(cfg OutboundConfig, outbound *Outbound, backend packe
 // ConfigureOutbounds builds the routes without launching a packet monitor.
 func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 	CloseOutbounds()
-	DefaultProfile = new(Profile)
+	profileLoadMu.Lock()
+	if DefaultProfile == nil {
+		DefaultProfile = new(Profile)
+	} else {
+		DefaultProfile.replaceFrom(new(Profile))
+	}
+	profileLoadMu.Unlock()
 	outboundsMap = make(map[string]*Outbound)
 
 	backend := packet.Current()

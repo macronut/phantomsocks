@@ -19,9 +19,8 @@ import (
 )
 
 const (
-	winDivertTFOCookieTTL      = 30 * time.Minute
-	winDivertMaxTFOCookies     = 1024
-	winDivertRandFlowIdleClose = 5 * time.Second
+	winDivertTFOCookieTTL  = 30 * time.Minute
+	winDivertMaxTFOCookies = 1024
 )
 
 type winDivertTFOCookie struct {
@@ -61,35 +60,16 @@ func (c *randFlowCloseConn) Unwrap() net.Conn {
 	return c.Conn
 }
 
-type winDivertFlowHandle struct {
-	raw       *godivert.WinDivertHandle
-	closeOnce sync.Once
-	closeErr  error
-}
-
-func (h *winDivertFlowHandle) close() error {
-	if h == nil {
-		return nil
-	}
-	h.closeOnce.Do(func() {
-		if h.raw != nil {
-			h.closeErr = h.raw.Close()
-		}
-	})
-	return h.closeErr
-}
-
 var (
-	tfoCookiesMu          sync.RWMutex
-	tfoCookies            = make(map[string]winDivertTFOCookie)
-	winDivertStartMu      sync.Once
-	winDivertLock         sync.Mutex
-	winDivert             *godivert.WinDivertHandle
-	winDivertRandFlowMu   sync.RWMutex
-	winDivertRandFlows    map[handshakeKey]*winDivertFlowEntry
-	winDivertRandFlowCnt  atomic.Int32
-	winDivertRandFlowHdl  *winDivertFlowHandle
-	winDivertRandFlowIdle *time.Timer
+	tfoCookiesMu         sync.RWMutex
+	tfoCookies           = make(map[string]winDivertTFOCookie)
+	winDivertStartMu     sync.Once
+	winDivertLock        sync.Mutex
+	winDivert            *godivert.WinDivertHandle
+	winDivertRandFlowMu  sync.RWMutex
+	winDivertRandFlows   map[handshakeKey]*winDivertFlowEntry
+	winDivertRandFlowCnt atomic.Int32
+	winDivertRandFlowHdl *godivert.WinDivertHandle
 )
 
 func loadWinDivertTFOCookie(dstIP string) ([]byte, bool) {
@@ -413,19 +393,14 @@ func registerWinDivertRandFlow(key handshakeKey, entry *winDivertFlowEntry) {
 		winDivertRandFlowCnt.Add(1)
 	}
 	winDivertRandFlows[key] = entry
-	if winDivertRandFlowIdle != nil {
-		winDivertRandFlowIdle.Stop()
-		winDivertRandFlowIdle = nil
-	}
 	if winDivertRandFlowHdl == nil {
 		const filter = "outbound and ipv6 and tcp and tcp.PayloadLength > 0 and !impostor"
 		raw, err := godivert.WinDivertOpen(filter, 0, 2, 0)
 		if err != nil {
 			slog.Error("winDivert rand-flow open failed", "err", err)
 		} else {
-			handle := &winDivertFlowHandle{raw: raw}
-			winDivertRandFlowHdl = handle
-			go monitorWinDivertRandFlow(handle)
+			winDivertRandFlowHdl = raw
+			go monitorWinDivertRandFlow(raw)
 		}
 	}
 	winDivertRandFlowMu.Unlock()
@@ -435,24 +410,7 @@ func unregisterWinDivertRandFlow(key handshakeKey, entry *winDivertFlowEntry) {
 	winDivertRandFlowMu.Lock()
 	if cur, ok := winDivertRandFlows[key]; ok && cur == entry {
 		delete(winDivertRandFlows, key)
-		if winDivertRandFlowCnt.Add(-1) == 0 && winDivertRandFlowHdl != nil {
-			if winDivertRandFlowIdle != nil {
-				winDivertRandFlowIdle.Stop()
-			}
-			winDivertRandFlowIdle = time.AfterFunc(winDivertRandFlowIdleClose, func() {
-				winDivertRandFlowMu.Lock()
-				if winDivertRandFlowCnt.Load() == 0 && winDivertRandFlowHdl != nil {
-					h := winDivertRandFlowHdl
-					winDivertRandFlowHdl = nil
-					winDivertRandFlowIdle = nil
-					winDivertRandFlowMu.Unlock()
-					_ = h.close()
-					return
-				}
-				winDivertRandFlowIdle = nil
-				winDivertRandFlowMu.Unlock()
-			})
-		}
+		winDivertRandFlowCnt.Add(-1)
 	}
 	winDivertRandFlowMu.Unlock()
 }
@@ -490,25 +448,19 @@ func maybeRandomizeWinDivertFlowLabel(raw []byte) {
 	}
 }
 
-func monitorWinDivertRandFlow(handle *winDivertFlowHandle) {
+func monitorWinDivertRandFlow(handle *godivert.WinDivertHandle) {
 	defer func() {
 		winDivertRandFlowMu.Lock()
 		if winDivertRandFlowHdl == handle {
 			winDivertRandFlowHdl = nil
 		}
 		winDivertRandFlowMu.Unlock()
-		_ = handle.close()
+		_ = handle.Close()
 	}()
 
 	for {
-		pkt, err := handle.raw.Recv()
+		pkt, err := handle.Recv()
 		if err != nil {
-			winDivertRandFlowMu.RLock()
-			closed := winDivertRandFlowHdl != handle
-			winDivertRandFlowMu.RUnlock()
-			if closed {
-				return
-			}
 			slog.Error("winDivert rand-flow recv failed", "err", err)
 			time.Sleep(5 * time.Millisecond)
 			continue
@@ -516,7 +468,7 @@ func monitorWinDivertRandFlow(handle *winDivertFlowHandle) {
 		if !pkt.Addr.Impostor() && winDivertRandFlowCnt.Load() > 0 {
 			maybeRandomizeWinDivertFlowLabel(pkt.Raw)
 		}
-		handle.raw.Send(pkt)
+		handle.Send(pkt)
 	}
 }
 

@@ -3,9 +3,11 @@
 package packet
 
 import (
+	"encoding/binary"
 	"errors"
 	"log/slog"
 	"net"
+	"slices"
 
 	"github.com/google/gopacket"
 	"golang.org/x/net/bpf"
@@ -99,6 +101,13 @@ func buildBPFL3SYNFilter(l2 uint32) ([]bpf.RawInstruction, error) {
 }
 
 func sendDuplicateSYN(ipLayer gopacket.NetworkLayer, rawTCP []byte) {
+	if len(rawTCP) >= 20 {
+		tcpCopy := slices.Clone(rawTCP)
+		tcpCopy[16] = 0
+		tcpCopy[17] = 0
+		binary.BigEndian.PutUint16(tcpCopy[16:18], computeTCPChecksum(ipLayer, tcpCopy))
+		rawTCP = tcpCopy
+	}
 	if err := sendRawTCPBytes(ipLayer, rawTCP, false, 0, 1); err != nil {
 		slog.Debug("BPF synx2 resend failed", "err", err)
 	}

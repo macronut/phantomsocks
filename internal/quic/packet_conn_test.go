@@ -2,6 +2,8 @@ package quic
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"net"
 	"syscall"
 	"testing"
@@ -210,5 +212,26 @@ func TestOOBRewritingPacketConnGSOSplit(t *testing.T) {
 	}
 	if len(base.oobWritten) != 1 || !bytes.Equal(base.oobWritten[0], shortBatch) {
 		t.Fatalf("expected non-Initial GSO batch to pass through untouched")
+	}
+}
+
+func TestOOBRewritingPacketConnQueuedShortBuffer(t *testing.T) {
+	addr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
+	base := &mockOOBPacketConn{
+		mockPacketConn: mockPacketConn{localAddr: addr, remoteAddr: addr},
+	}
+	wrapped := WrapPacketConn(base, WriteOptions{}, true).(*oobRewritingPacketConn)
+	big := bytes.Repeat([]byte{0x41}, 128)
+	next := []byte{0x40, 1, 2, 3, 4}
+	wrapped.queueRemainingReads([][]byte{big, next}, nil, addr)
+
+	smallBuf := make([]byte, 32)
+	if _, _, err := wrapped.ReadFrom(smallBuf); !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("ReadFrom oversized queued pkt err = %v, want io.ErrShortBuffer", err)
+	}
+	// Oversized packet must have been popped so the next read succeeds cleanly.
+	n, _, err := wrapped.ReadFrom(smallBuf)
+	if err != nil || !bytes.Equal(smallBuf[:n], next) {
+		t.Fatalf("ReadFrom after short buffer = (%x, %v), want (%x, nil)", smallBuf[:n], err, next)
 	}
 }

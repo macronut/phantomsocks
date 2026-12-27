@@ -761,3 +761,42 @@ func TestHTTP2ProxyConnFIFOControlQueue(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTP2StreamDeadlinesAfterCloseAndRecvShrink(t *testing.T) {
+	conn := &http2ProxyConn{
+		streams:    make(map[uint32]*http2ProxyStream),
+		ctrlNotify: make(chan struct{}, 1),
+		dataCh:     make(chan http2WriteOp, 4),
+		done:       make(chan struct{}),
+	}
+	st := newHTTP2ProxyStream(conn, 1, 65535, &net.TCPAddr{})
+
+	// Push >64 chunks and drain them; backing slice should shrink.
+	for range 100 {
+		st.pushData([]byte("x"))
+	}
+	buf := make([]byte, 128)
+	if n, err := st.Read(buf); err != nil || n != 100 {
+		t.Fatalf("Read = (%d, %v), want (100, nil)", n, err)
+	}
+	st.recvMu.Lock()
+	capAfter := cap(st.recvChunks)
+	st.recvMu.Unlock()
+	if capAfter != 0 {
+		t.Fatalf("expected recvChunks cap == 0 after drain, got %d", capAfter)
+	}
+
+	// Setting deadlines on a closed stream must not schedule dangling timers.
+	st.closeLocal(net.ErrClosed)
+	_ = st.SetReadDeadline(time.Now().Add(time.Minute))
+	_ = st.SetWriteDeadline(time.Now().Add(time.Minute))
+	st.recvMu.Lock()
+	rt := st.readTimer
+	st.recvMu.Unlock()
+	conn.mu.Lock()
+	wt := st.writeTimer
+	conn.mu.Unlock()
+	if rt != nil || wt != nil {
+		t.Fatalf("expected nil timers after close, got readTimer=%v writeTimer=%v", rt, wt)
+	}
+}

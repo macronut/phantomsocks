@@ -154,21 +154,13 @@ func handleCapturedAFPacket(
 
 	if !pkt.synAck {
 		_, doSYNX2, _, _ := w.recordSYN(pkt.seq, pkt.window, pkt.flowLabel)
-		if doSYNX2 {
-			if target := afPacketTargetAddr(from, pkt.isIPv6); target != nil && sendLinkFrame != nil {
-				ipCopy := slices.Clone(ipData)
-				ipLayer := pkt.outboundIPLayer(64)
-				rawTCP := slices.Clone(pkt.rawTCP)
-				go func() {
-					if err := sendLinkFrame(target, ipCopy); err != nil && dupSYN != nil {
-						dupSYN(ipLayer, rawTCP)
-					}
-				}()
-			} else if dupSYN != nil {
-				ipLayer := pkt.outboundIPLayer(64)
-				rawTCP := slices.Clone(pkt.rawTCP)
-				go dupSYN(ipLayer, rawTCP)
-			}
+		if doSYNX2 && dupSYN != nil {
+			// On AF_PACKET SOCK_DGRAM, outgoing frames populate from.Addr with the
+			// local interface's source MAC rather than the gateway's MAC; send the
+			// duplicate SYN through the raw IP socket so routing/ARP resolves dst MAC.
+			ipLayer := pkt.outboundIPLayer(64)
+			rawTCP := slices.Clone(pkt.rawTCP)
+			go dupSYN(ipLayer, rawTCP)
 		}
 		return
 	}

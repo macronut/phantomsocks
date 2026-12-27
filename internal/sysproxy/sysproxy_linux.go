@@ -16,11 +16,13 @@ import (
 var (
 	sysProxyMu       sync.Mutex
 	sysProxyCancel   context.CancelFunc
+	sysProxyDone     chan struct{}
 	origResolvPath   string
 	origResolvBackup []byte
 )
 
-func syncResolvFile(ctx context.Context, nameserver, path string) {
+func syncResolvFile(ctx context.Context, nameserver, path string, done chan struct{}) {
+	defer close(done)
 	resolvContent := []byte("nameserver " + nameserver + "\n")
 	writeOnce := func() {
 		content, err := os.ReadFile(path)
@@ -51,20 +53,40 @@ func SetProxy(dev, address string, enabled bool) error {
 	}
 
 	sysProxyMu.Lock()
+	for sysProxyCancel != nil || sysProxyDone != nil {
+		if sysProxyCancel != nil {
+			sysProxyCancel()
+			sysProxyCancel = nil
+		}
+		if done := sysProxyDone; done != nil {
+			sysProxyMu.Unlock()
+			<-done
+			sysProxyMu.Lock()
+			if sysProxyDone == done {
+				sysProxyDone = nil
+			}
+		}
+	}
 	defer sysProxyMu.Unlock()
 
-	if sysProxyCancel != nil {
-		sysProxyCancel()
-		sysProxyCancel = nil
+	restoreResolv := func() error {
+		if origResolvPath != "" && origResolvBackup != nil {
+			restoreErr := os.WriteFile(origResolvPath, origResolvBackup, 0644)
+			origResolvPath, origResolvBackup = "", nil
+			return restoreErr
+		}
+		origResolvPath, origResolvBackup = "", nil
+		return nil
 	}
 
 	if !enabled {
-		if origResolvPath != "" && origResolvBackup != nil {
-			err = os.WriteFile(origResolvPath, origResolvBackup, 0644)
-			origResolvPath, origResolvBackup = "", nil
-			return err
+		return restoreResolv()
+	}
+
+	if origResolvPath != "" && (u.Scheme != "dns" || origResolvPath != u.Path) {
+		if restoreErr := restoreResolv(); restoreErr != nil {
+			slog.Warn("restore previous resolv file failed", "err", restoreErr)
 		}
-		return nil
 	}
 
 	switch u.Scheme {
@@ -75,8 +97,10 @@ func SetProxy(dev, address string, enabled bool) error {
 			}
 		}
 		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
 		sysProxyCancel = cancel
-		go syncResolvFile(ctx, u.Host, u.Path)
+		sysProxyDone = done
+		go syncResolvFile(ctx, u.Host, u.Path, done)
 	}
 
 	return nil

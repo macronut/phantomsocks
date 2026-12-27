@@ -62,11 +62,6 @@ func WrapPacketConn(pconn net.PacketConn, opts WriteOptions, fragment bool) net.
 	if fragment {
 		rewriter = &InitialRewriter{}
 	}
-	base := rewritingPacketConn{
-		base:     pconn,
-		opts:     opts,
-		rewriter: rewriter,
-	}
 	if oob, ok := pconn.(oobPacketConn); ok {
 		var batch batchPacketConn
 		if bc, ok := pconn.(batchPacketConn); ok {
@@ -75,12 +70,20 @@ func WrapPacketConn(pconn net.PacketConn, opts WriteOptions, fragment bool) net.
 			batch = ipv4.NewPacketConn(pconn)
 		}
 		return &oobRewritingPacketConn{
-			rewritingPacketConn: base,
-			oob:                 oob,
-			batch:               batch,
+			rewritingPacketConn: rewritingPacketConn{
+				base:     pconn,
+				opts:     opts,
+				rewriter: rewriter,
+			},
+			oob:   oob,
+			batch: batch,
 		}
 	}
-	return &base
+	return &rewritingPacketConn{
+		base:     pconn,
+		opts:     opts,
+		rewriter: rewriter,
+	}
 }
 
 func writeDatagramSliceTo(pconn net.PacketConn, addr net.Addr, datagrams [][]byte, reverse bool) error {
@@ -180,25 +183,22 @@ func (c *oobRewritingPacketConn) SetWriteBuffer(bytes int) error {
 	return nil
 }
 
-func (c *oobRewritingPacketConn) popQueuedRead(maxLen int) (queuedPacket, bool, error) {
+func (c *oobRewritingPacketConn) popQueuedRead() (queuedPacket, bool) {
 	if c.rewriter == nil {
-		return queuedPacket{}, false, nil
+		return queuedPacket{}, false
 	}
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	if len(c.readQueue) == 0 {
-		return queuedPacket{}, false, nil
+		return queuedPacket{}, false
 	}
 	pkt := c.readQueue[0]
-	if len(pkt.data) > maxLen {
-		return pkt, true, io.ErrShortBuffer
-	}
 	c.readQueue[0] = queuedPacket{}
 	c.readQueue = c.readQueue[1:]
 	if len(c.readQueue) == 0 {
-		c.readQueue = c.readQueue[:0]
+		c.readQueue = nil
 	}
-	return pkt, true, nil
+	return pkt, true
 }
 
 func (c *oobRewritingPacketConn) queueRemainingReads(segs [][]byte, oob []byte, addr *net.UDPAddr) {
@@ -218,12 +218,46 @@ func (c *oobRewritingPacketConn) queueRemainingReads(segs [][]byte, oob []byte, 
 	c.readMu.Unlock()
 }
 
-func (c *oobRewritingPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	if pkt, ok, err := c.popQueuedRead(len(b)); ok {
-		if err != nil {
-			return 0, pkt.addr, err
+func (c *oobRewritingPacketConn) enqueueRemainingBatch(ms []ipv4.Message) {
+	for i := range ms {
+		msg := &ms[i]
+		if msg.N == 0 || len(msg.Buffers) == 0 || len(msg.Buffers[0]) == 0 {
+			continue
 		}
-		return copy(b, pkt.data), pkt.addr, nil
+		b := msg.Buffers[0][:msg.N]
+		oob := msg.OOB[:msg.NN]
+		udpAddr, _ := msg.Addr.(*net.UDPAddr)
+		if groSize := parseUDPGROReceiveSize(oob); groSize > 0 && groSize < len(b) {
+			if !hasLongHeaderSegment(b, groSize) {
+				c.queueRemainingReads([][]byte{b}, bytes.Clone(oob), udpAddr)
+				continue
+			}
+			var segs [][]byte
+			for off := 0; off < len(b); off += groSize {
+				seg := b[off:min(off+groSize, len(b))]
+				if seg[0]&0x80 != 0 {
+					seg = c.rewriter.RewriteServer(seg)
+				}
+				segs = append(segs, seg)
+			}
+			c.queueRemainingReads(segs, bytes.Clone(stripUDPGRO(oob)), udpAddr)
+			continue
+		}
+		out := b
+		if out[0]&0x80 != 0 {
+			out = c.rewriter.RewriteServer(out)
+		}
+		c.queueRemainingReads([][]byte{out}, bytes.Clone(oob), udpAddr)
+	}
+}
+
+func (c *oobRewritingPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	if pkt, ok := c.popQueuedRead(); ok {
+		n := copy(b, pkt.data)
+		if len(pkt.data) > len(b) {
+			return n, pkt.addr, io.ErrShortBuffer
+		}
+		return n, pkt.addr, nil
 	}
 	return c.rewritingPacketConn.ReadFrom(b)
 }
@@ -235,20 +269,21 @@ func (c *oobRewritingPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, e
 	if c.rewriter != nil {
 		drained := 0
 		for drained < len(ms) && len(ms[drained].Buffers) > 0 {
-			pkt, ok, err := c.popQueuedRead(len(ms[drained].Buffers[0]))
+			pkt, ok := c.popQueuedRead()
 			if !ok {
 				break
 			}
-			if err != nil {
-				if drained > 0 {
-					return drained, nil
-				}
-				return 0, err
-			}
-			ms[drained].N = copy(ms[drained].Buffers[0], pkt.data)
+			n := copy(ms[drained].Buffers[0], pkt.data)
+			ms[drained].N = n
 			ms[drained].NN = copy(ms[drained].OOB, pkt.oob)
 			ms[drained].Flags = 0
 			ms[drained].Addr = pkt.addr
+			if len(pkt.data) > len(ms[drained].Buffers[0]) {
+				if drained > 0 {
+					return drained, nil
+				}
+				return 0, io.ErrShortBuffer
+			}
 			drained++
 		}
 		if drained > 0 {
@@ -283,13 +318,21 @@ func (c *oobRewritingPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, e
 		b := msg.Buffers[0]
 		if groSize := parseUDPGROReceiveSize(msg.OOB[:msg.NN]); groSize > 0 && groSize < msg.N {
 			udpAddr, _ := msg.Addr.(*net.UDPAddr)
-			newN, newOOBN, newFlags, _, rerr := c.rewriteGRORead(b, msg.N, msg.OOB, msg.NN, msg.Flags, udpAddr, groSize)
+			newN, newOOBN, newFlags, _, splitQueued, rerr := c.rewriteGRORead(b, msg.N, msg.OOB, msg.NN, msg.Flags, udpAddr, groSize)
 			if rerr != nil {
-				return i, rerr
+				c.enqueueRemainingBatch(ms[i+1 : n])
+				if i > 0 {
+					return i, nil
+				}
+				return 0, rerr
 			}
 			msg.N = newN
 			msg.NN = newOOBN
 			msg.Flags = newFlags
+			if splitQueued {
+				c.enqueueRemainingBatch(ms[i+1 : n])
+				return i + 1, err
+			}
 			continue
 		}
 		if b[0]&0x80 == 0 {
@@ -298,7 +341,11 @@ func (c *oobRewritingPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, e
 		rewritten := c.rewriter.RewriteServer(b[:msg.N])
 		if len(rewritten) > 0 && &rewritten[0] != &b[0] {
 			if len(rewritten) > len(b) {
-				return i, io.ErrShortBuffer
+				c.enqueueRemainingBatch(ms[i+1 : n])
+				if i > 0 {
+					return i, nil
+				}
+				return 0, io.ErrShortBuffer
 			}
 			msg.N = copy(b, rewritten)
 		}
@@ -307,18 +354,21 @@ func (c *oobRewritingPacketConn) ReadBatch(ms []ipv4.Message, flags int) (int, e
 }
 
 func (c *oobRewritingPacketConn) ReadMsgUDP(b, oob []byte) (n, oobn, flags int, addr *net.UDPAddr, err error) {
-	if pkt, ok, qerr := c.popQueuedRead(len(b)); ok {
-		if qerr != nil {
-			return 0, 0, 0, pkt.addr, qerr
+	if pkt, ok := c.popQueuedRead(); ok {
+		n = copy(b, pkt.data)
+		oobn = copy(oob, pkt.oob)
+		if len(pkt.data) > len(b) {
+			return n, oobn, 0, pkt.addr, io.ErrShortBuffer
 		}
-		return copy(b, pkt.data), copy(oob, pkt.oob), 0, pkt.addr, nil
+		return n, oobn, 0, pkt.addr, nil
 	}
 	n, oobn, flags, addr, err = c.oob.ReadMsgUDP(b, oob)
 	if err != nil || c.rewriter == nil || n == 0 {
 		return n, oobn, flags, addr, err
 	}
 	if groSize := parseUDPGROReceiveSize(oob[:oobn]); groSize > 0 && groSize < n {
-		return c.rewriteGRORead(b, n, oob, oobn, flags, addr, groSize)
+		rn, roobn, rflags, raddr, _, rerr := c.rewriteGRORead(b, n, oob, oobn, flags, addr, groSize)
+		return rn, roobn, rflags, raddr, rerr
 	}
 	if b[0]&0x80 == 0 {
 		return n, oobn, flags, addr, nil
@@ -342,9 +392,9 @@ func hasLongHeaderSegment(b []byte, segSize int) bool {
 	return false
 }
 
-func (c *oobRewritingPacketConn) rewriteGRORead(b []byte, n int, oob []byte, oobn, flags int, addr *net.UDPAddr, groSize int) (int, int, int, *net.UDPAddr, error) {
+func (c *oobRewritingPacketConn) rewriteGRORead(b []byte, n int, oob []byte, oobn, flags int, addr *net.UDPAddr, groSize int) (int, int, int, *net.UDPAddr, bool, error) {
 	if !hasLongHeaderSegment(b[:n], groSize) {
-		return n, oobn, flags, addr, nil
+		return n, oobn, flags, addr, false, nil
 	}
 
 	var segs [][]byte
@@ -366,15 +416,15 @@ func (c *oobRewritingPacketConn) rewriteGRORead(b []byte, n int, oob []byte, oob
 			}
 			off += len(seg)
 		}
-		return n, oobn, flags, addr, nil
+		return n, oobn, flags, addr, false, nil
 	}
 
 	stripped := bytes.Clone(stripUDPGRO(oob[:oobn]))
 	c.queueRemainingReads(segs[1:], stripped, addr)
 	if len(segs[0]) > len(b) {
-		return 0, 0, flags, addr, io.ErrShortBuffer
+		return copy(b, segs[0]), copy(oob, stripped), flags, addr, len(segs) > 1, io.ErrShortBuffer
 	}
-	return copy(b, segs[0]), copy(oob, stripped), flags, addr, nil
+	return copy(b, segs[0]), copy(oob, stripped), flags, addr, len(segs) > 1, nil
 }
 
 func isRewritableInitial(p []byte) bool {

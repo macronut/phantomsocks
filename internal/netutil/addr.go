@@ -1,6 +1,7 @@
 package netutil
 
 import (
+	"bytes"
 	"net"
 	"net/netip"
 	"strconv"
@@ -54,6 +55,14 @@ func validOptionalPort(port string) bool {
 	return true
 }
 
+// CleanHost strips enclosing IPv6 brackets from host when present.
+func CleanHost(host string) string {
+	if len(host) >= 2 && host[0] == '[' && host[len(host)-1] == ']' {
+		return host[1 : len(host)-1]
+	}
+	return host
+}
+
 // SplitHostPort splits an optional host:port string, stripping IPv6 brackets.
 func SplitHostPort(hostport string) (host string, port int) {
 	host = hostport
@@ -64,16 +73,12 @@ func SplitHostPort(hostport string) (host string, port int) {
 		}
 	}
 
-	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
-		host = host[1 : len(host)-1]
-	}
-
-	return host, port
+	return CleanHost(host), port
 }
 
 // IsIPv6 reports whether addr starts with an IPv6 bracket.
 func IsIPv6(addr string) bool {
-	return addr[0] == '['
+	return len(addr) > 0 && addr[0] == '['
 }
 
 // GetLocalTCPAddr returns a local IPv4 or IPv6 TCPAddr bound to the named interface.
@@ -91,9 +96,7 @@ func GetLocalTCPAddr(name string, ipv6 bool) (*net.TCPAddr, error) {
 		if entry.ip == nil {
 			return nil, nil
 		}
-		ip := make([]byte, len(entry.ip))
-		copy(ip, entry.ip)
-		return &net.TCPAddr{IP: ip}, nil
+		return &net.TCPAddr{IP: bytes.Clone(entry.ip)}, nil
 	}
 	localAddrCacheMu.RUnlock()
 
@@ -111,8 +114,7 @@ func GetLocalTCPAddr(name string, ipv6 bool) (*net.TCPAddr, error) {
 				continue
 			}
 			if localAddr.IP[0] != 0 && !localAddr.IP.IsLinkLocalUnicast() {
-				ip := make([]byte, 16)
-				copy(ip[:16], localAddr.IP)
+				ip := bytes.Clone(localAddr.IP)
 				resolved = ip
 				if ip[0]&0x30 == 0x20 {
 					break
@@ -126,9 +128,7 @@ func GetLocalTCPAddr(name string, ipv6 bool) (*net.TCPAddr, error) {
 				continue
 			}
 			if ip4 := localAddr.IP.To4(); ip4 != nil {
-				ip := make([]byte, 4)
-				copy(ip[:4], ip4)
-				resolved = ip
+				resolved = bytes.Clone(ip4)
 				break
 			}
 		}
@@ -141,9 +141,7 @@ func GetLocalTCPAddr(name string, ipv6 bool) (*net.TCPAddr, error) {
 	if resolved == nil {
 		return nil, nil
 	}
-	ip := make([]byte, len(resolved))
-	copy(ip, resolved)
-	return &net.TCPAddr{IP: ip}, nil
+	return &net.TCPAddr{IP: bytes.Clone(resolved)}, nil
 }
 
 // GetAddressFromInterface returns a host string for the named network interface.

@@ -7,27 +7,39 @@ import (
 	"net"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
 	"golang.org/x/sys/unix"
 )
 
-var ipv6ZoneIDCache sync.Map // map[string]uint32
+const ipv6ZoneCacheTTL = 30 * time.Second
+
+type ipv6ZoneCacheEntry struct {
+	id      uint32
+	expires time.Time
+}
+
+var ipv6ZoneIDCache sync.Map // map[string]ipv6ZoneCacheEntry
 
 func resolveIPv6ZoneID(zone string) uint32 {
 	if zone == "" {
 		return 0
 	}
+	now := time.Now()
 	if cached, ok := ipv6ZoneIDCache.Load(zone); ok {
-		return cached.(uint32)
+		entry := cached.(ipv6ZoneCacheEntry)
+		if now.Before(entry.expires) {
+			return entry.id
+		}
 	}
 	iface, err := net.InterfaceByName(zone)
 	if err != nil {
 		return 0
 	}
 	id := uint32(iface.Index)
-	ipv6ZoneIDCache.Store(zone, id)
+	ipv6ZoneIDCache.Store(zone, ipv6ZoneCacheEntry{id: id, expires: now.Add(ipv6ZoneCacheTTL)})
 	return id
 }
 

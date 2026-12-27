@@ -13,7 +13,6 @@ import (
 	"unsafe"
 
 	"github.com/google/gopacket"
-	"github.com/google/gopacket/layers"
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
 )
@@ -308,12 +307,14 @@ func handleCapturedBPFFrame(dlt int, frame []byte, writeFrame func([]byte) error
 
 	_, clientWin, clientFlowLabel, _, _, _ := w.evaluateSYNACK(pkt.ack, false)
 	var (
-		link     *layers.Ethernet
+		link     gopacket.LinkLayer
 		sendLink func([]byte) error
 	)
 	if dlt == unix.DLT_EN10MB && writeFrame != nil {
-		link = invertEthernetHeader(frame)
-		sendLink = writeFrame
+		if eth := invertEthernetHeader(frame); eth != nil {
+			link = eth
+			sendLink = writeFrame
+		}
 	}
 	w.deliver(pkt.buildClientConnInfo(clientWin, clientFlowLabel, 64, 64, link, sendLink))
 }

@@ -224,7 +224,11 @@ func forwardBindSlot(q *bindPortQueue) {
 	q.mu.Lock()
 	if !q.listening && len(q.waiters) > 0 {
 		w := q.waiters[0]
+		q.waiters[0] = nil
 		q.waiters = q.waiters[1:]
+		if len(q.waiters) == 0 {
+			q.waiters = nil
+		}
 		w.popped = true
 		q.mu.Unlock()
 		w.notify <- struct{}{}

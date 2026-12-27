@@ -1,10 +1,10 @@
 package dns
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -73,20 +73,24 @@ func (d *Dialers) packetConnFunc() QUICPacketConnFunc {
 
 // LookupTCP sends a DNS request over TCP, using dialFn when provided.
 func LookupTCP(request []byte, address string, dialFn TCPDialFunc) ([]byte, error) {
-	data := make([]byte, 1024)
-	binary.BigEndian.PutUint16(data[:2], uint16(len(request)))
-	copy(data[2:], request)
+	if len(request) == 0 || len(request) > 0xFFFF {
+		return nil, errors.New("dns tcp request size out of range")
+	}
+	frame := make([]byte, len(request)+2)
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(request)))
+	copy(frame[2:], request)
 
 	var (
 		conn net.Conn
 		err  error
 	)
 	if dialFn != nil {
-		conn, err = dialFn(address, data[:len(request)+2])
+		conn, err = dialFn(address, frame)
 	} else {
-		conn, err = net.DialTimeout("tcp", address, 5*time.Second)
+		conn, err = net.DialTimeout("tcp", address, dnsDialTimeout)
 		if err == nil {
-			_, err = conn.Write(data[:len(request)+2])
+			_ = conn.SetDeadline(time.Now().Add(dnsDialTimeout))
+			_, err = conn.Write(frame)
 		}
 	}
 	if err != nil {
@@ -97,36 +101,31 @@ func LookupTCP(request []byte, address string, dialFn TCPDialFunc) ([]byte, erro
 	}
 	defer conn.Close()
 
-	n, err := conn.Read(data)
-	if err != nil || n < 2 {
+	if err := conn.SetReadDeadline(time.Now().Add(dnsDialTimeout)); err != nil {
 		return nil, err
 	}
-	length := int(binary.BigEndian.Uint16(data[:2]) + 2)
-	recvLen := n
-	for recvLen < length && n > 0 {
-		n, err = conn.Read(data[recvLen:])
-		if err != nil {
-			return nil, err
-		}
-		recvLen += n
-	}
-	return data[2:recvLen], nil
+	return readFramedDNS(conn)
 }
 
 // LookupTCPDNS64 queries an A record over TCP and synthesizes AAAA answers using prefix.
 func LookupTCPDNS64(request []byte, address string, offset int, prefix []byte, dialFn TCPDialFunc) ([]byte, error) {
-	response6 := make([]byte, 1024)
-	offset6 := offset
-	offset4 := offset
+	if offset < 16 || offset > len(request) || len(prefix) < 12 {
+		return nil, errors.New("invalid DNS64 request parameters")
+	}
 
 	binary.BigEndian.PutUint16(request[offset-4:offset-2], 1)
 	response, err := LookupTCP(request, address, dialFn)
 	if err != nil {
 		return nil, err
 	}
+	if len(response) < offset {
+		return nil, errors.New("DNS64 truncated response")
+	}
 
-	copy(response6, response[:offset])
+	response6 := make([]byte, 0, len(response)+64)
+	response6 = append(response6, response[:offset]...)
 	binary.BigEndian.PutUint16(response6[offset-4:offset-2], 28)
+	offset4 := offset
 
 	count := int(binary.BigEndian.Uint16(response[6:8]))
 	for range count {
@@ -151,53 +150,36 @@ func LookupTCPDNS64(request []byte, address string, offset int, prefix []byte, d
 				break
 			}
 		}
-		if offset+2 > len(response) {
+		if offset+10 > len(response) {
 			slog.Debug("DNS64 truncated response", "offset", offset)
 			return nil, nil
 		}
 
-		copy(response6[offset6:], response[offset4:offset])
-		offset6 += offset - offset4
+		response6 = append(response6, response[offset4:offset]...)
 		offset4 = offset
 
 		aType := binary.BigEndian.Uint16(response[offset : offset+2])
-		offset += 8
-		if offset+2 > len(response) {
+		dataLen := binary.BigEndian.Uint16(response[offset+8 : offset+10])
+		offset += 10
+		if offset+int(dataLen) > len(response) {
 			slog.Debug("DNS64 truncated response", "offset", offset)
 			return nil, nil
 		}
-		dataLen := binary.BigEndian.Uint16(response[offset : offset+2])
-		offset += 2
-
 		offset += int(dataLen)
-		if aType == 1 {
-			if offset > len(response) {
-				slog.Debug("DNS64 truncated response", "offset", offset)
-				return nil, nil
-			}
-			binary.BigEndian.PutUint16(response6[offset6:], 28)
-			offset6 += 2
-			offset4 += 2
-			copy(response6[offset6:], response[offset4:offset4+6])
-			offset6 += 6
-			offset4 += 6
-			binary.BigEndian.PutUint16(response6[offset6:], dataLen+12)
-			offset6 += 2
-			offset4 += 2
-
-			copy(response6[offset6:], prefix[:12])
-			offset6 += 12
-			copy(response6[offset6:], response[offset4:offset])
-			offset6 += offset - offset4
+		if aType == 1 && dataLen == 4 {
+			response6 = binary.BigEndian.AppendUint16(response6, 28)
+			response6 = append(response6, response[offset4+2:offset4+8]...)
+			response6 = binary.BigEndian.AppendUint16(response6, dataLen+12)
+			response6 = append(response6, prefix[:12]...)
+			response6 = append(response6, response[offset4+10:offset]...)
 			offset4 = offset
 		} else {
-			copy(response6[offset6:], response[offset4:offset])
-			offset6 += offset - offset4
+			response6 = append(response6, response[offset4:offset]...)
 			offset4 = offset
 		}
 	}
 
-	return response6[:offset6], nil
+	return response6, nil
 }
 
 // LookupUDP sends a DNS request over UDP, optionally ignoring replies faster than delay ms.
@@ -206,6 +188,9 @@ func LookupUDP(request []byte, address string, delay int) ([]byte, error) {
 }
 
 func lookupUDP(request []byte, address string, useDelay bool, deadline time.Duration, dialUDP UDPDialFunc) ([]byte, error) {
+	if len(request) < 12 {
+		return nil, errors.New("dns udp request shorter than header")
+	}
 	var (
 		conn net.Conn
 		err  error
@@ -226,8 +211,8 @@ func lookupUDP(request []byte, address string, useDelay bool, deadline time.Dura
 	if _, err = conn.Write(request); err != nil {
 		return nil, err
 	}
-	conn.SetReadDeadline(start.Add(5 * time.Second))
-	response := make([]byte, 1024)
+	_ = conn.SetReadDeadline(start.Add(dnsDialTimeout))
+	response := make([]byte, 4096)
 
 	if request[11] == 0 {
 		for {
@@ -253,7 +238,7 @@ func lookupUDP(request []byte, address string, useDelay bool, deadline time.Dura
 			slog.Debug("DNS ignore fast reply", "address", address)
 			continue
 		}
-		if request[11] == 0 || response[11] > 0 {
+		if n >= 12 && response[11] > 0 {
 			break
 		}
 	}
@@ -316,14 +301,10 @@ func lookupHTTPS(request []byte, u *url.URL, tlsConfig *tls.Config) ([]byte, err
 		Transport: tr,
 	}
 
-	endpoint := fmt.Sprintf("https://%s%s", u.Host, u.Path)
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(request))
+	req, err := newDoHRequest(u, request)
 	if err != nil {
 		return nil, err
 	}
-
-	req.Header.Add("Accept", "application/dns-message")
-	req.Header.Add("Content-Type", "application/dns-message")
 
 	resp, err := client.Do(req)
 	if err != nil {

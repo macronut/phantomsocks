@@ -868,3 +868,20 @@ func TestConfigureOutboundsBreaksFallbackCycle(t *testing.T) {
 		t.Fatalf("fallback cycle was not broken: a.Fallback=%v b.Fallback=%v", obA.Fallback, obB.Fallback)
 	}
 }
+
+func TestGetOutboundByIPExclusiveEnd(t *testing.T) {
+	ob := &Outbound{Protocol: ProtocolDirect}
+	p := new(Profile)
+	addProfileRoute(p, "192.0.2.0/24", ob)
+	addProfileRoute(p, "2001:db8:1::/48", ob)
+
+	if got := p.GetOutboundByIP([]byte{192, 0, 2, 0}); got != ob {
+		t.Fatalf("192.0.2.0 got %v, want ob", got)
+	}
+	if got := p.GetOutboundByIP([]byte{192, 0, 2, 255}); got != ob {
+		t.Fatalf("192.0.2.255 got %v, want ob", got)
+	}
+	if got := p.GetOutboundByIP([]byte{192, 0, 3, 0}); got == ob {
+		t.Fatal("192.0.3.0 (exclusive end) must not match 192.0.2.0/24")
+	}
+}

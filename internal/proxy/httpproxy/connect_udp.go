@@ -38,7 +38,7 @@ func parseConnectUDPTargetPath(rawPath string) (string, int, error) {
 	if err != nil || host == "" {
 		return "", 0, errors.New("invalid connect-udp target host")
 	}
-	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	host = netutil.CleanHost(host)
 	if host == "" {
 		return "", 0, errors.New("empty connect-udp target host")
 	}
