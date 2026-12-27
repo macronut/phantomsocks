@@ -435,11 +435,11 @@ func (session *udpSession) relayReplies() {
 func getUDPTarget(addr netip.Addr) (string, *config.Outbound) {
 	ip := net.IP(addr.AsSlice())
 	if index, ok := dns.ParseFakeIPIndex(ip); ok {
-		name, ob, ok := config.GetDNSLie(index)
+		name, outbound, ok := config.GetDNSLie(index)
 		if !ok {
 			return "", nil
 		}
-		return name, ob
+		return name, outbound
 	}
 
 	host := addr.String()

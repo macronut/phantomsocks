@@ -150,6 +150,9 @@ func sendRawIPTCP(
 	options gopacket.SerializeOptions,
 	count int,
 ) error {
+	if shouldSkipIPv6OnlyFake(ipLayer, hint) {
+		return nil
+	}
 	buffer := getSerializeBuffer()
 	defer putSerializeBuffer(buffer)
 	tcpLayer.SetNetworkLayerForChecksum(ipLayer)
@@ -158,6 +161,14 @@ func sendRawIPTCP(
 	}
 	rawTCP := buffer.Bytes()
 	patchBadOptTCP(ipLayer, rawTCP, hint, options.ComputeChecksums)
+	if ip6, ok := ipLayer.(*layers.IPv6); ok {
+		if extNextHdr, extHdr := BuildIPv6FakeExtHeader(hint); len(extHdr) > 0 {
+			rawPayload := make([]byte, len(extHdr)+len(rawTCP))
+			copy(rawPayload, extHdr)
+			copy(rawPayload[len(extHdr):], rawTCP)
+			return sendRawIPv6Packet(int(extNextHdr), ip6.SrcIP, ip6.DstIP, "", hint&TCPHintTTL != 0, ttl, rawPayload, count)
+		}
+	}
 	return sendRawTCPBytes(ipLayer, rawTCP, hint&TCPHintTTL != 0, ttl, count)
 }
 

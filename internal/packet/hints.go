@@ -1,6 +1,11 @@
 package packet
 
-import "github.com/macronut/phantomsocks/internal/dns"
+import (
+	"encoding/binary"
+	mathrand "math/rand/v2"
+
+	"github.com/macronut/phantomsocks/internal/dns"
+)
 
 // IP layer and address-family hint bitmasks.
 const (
@@ -12,33 +17,37 @@ const (
 
 // TCP transport, fragmentation, OOB, TFO, and fake-packet injection hint bitmasks.
 const (
-	TCPHintNone      uint32 = 0
-	TCPHintTTL       uint32 = 1 << 0
-	TCPHintWMD5      uint32 = 1 << 1
-	TCPHintNACK      uint32 = 1 << 2
-	TCPHintWACK      uint32 = 1 << 3
-	TCPHintWCSUM     uint32 = 1 << 4
-	TCPHintWSEQ      uint32 = 1 << 5
-	TCPHintWTIME     uint32 = 1 << 6
-	TCPHintOOB       uint32 = 1 << 7
-	TCPHintTFO       uint32 = 1 << 8
-	TCPHintNoTCP     uint32 = 1 << 9
-	TCPHintDelay     uint32 = 1 << 10
-	TCPHintReverse   uint32 = 1 << 11
-	TCPHintSAT       uint32 = 1 << 12
-	TCPHintRand      uint32 = 1 << 13
-	TCPHintFrag      uint32 = 1 << 14
-	TCPHintKeepAlive uint32 = 1 << 15
-	TCPHintSYNX2     uint32 = 1 << 16
-	TCPHintDF        uint32 = 1 << 17
-	TCPHintOFO       uint32 = 1 << 18
-	TCPHintRandFlow  uint32 = 1 << 19
-	TCPHintBadOpt    uint32 = 1 << 20
-	TCPHintRace      uint32 = 1 << 21
+	TCPHintNone        uint32 = 0
+	TCPHintTTL         uint32 = 1 << 0
+	TCPHintWMD5        uint32 = 1 << 1
+	TCPHintNACK        uint32 = 1 << 2
+	TCPHintWACK        uint32 = 1 << 3
+	TCPHintWCSUM       uint32 = 1 << 4
+	TCPHintWSEQ        uint32 = 1 << 5
+	TCPHintWTIME       uint32 = 1 << 6
+	TCPHintOOB         uint32 = 1 << 7
+	TCPHintTFO         uint32 = 1 << 8
+	TCPHintNoTCP       uint32 = 1 << 9
+	TCPHintDelay       uint32 = 1 << 10
+	TCPHintReverse     uint32 = 1 << 11
+	TCPHintSAT         uint32 = 1 << 12
+	TCPHintRand        uint32 = 1 << 13
+	TCPHintFrag        uint32 = 1 << 14
+	TCPHintKeepAlive   uint32 = 1 << 15
+	TCPHintSYNX2       uint32 = 1 << 16
+	TCPHintDF          uint32 = 1 << 17
+	TCPHintOFO         uint32 = 1 << 18
+	TCPHintRandFlow    uint32 = 1 << 19
+	TCPHintBadOpt      uint32 = 1 << 20
+	TCPHintRace        uint32 = 1 << 21
+	TCPHintIPv6AH      uint32 = 1 << 22
+	TCPHintIPv6DestOpt uint32 = 1 << 23
+	TCPHintIPv6PadN    uint32 = 1 << 24
 
-	TCPHintFake   = TCPHintTTL | TCPHintWMD5 | TCPHintBadOpt | TCPHintNACK | TCPHintWACK | TCPHintWCSUM | TCPHintWSEQ | TCPHintWTIME
-	TCPHintInject = TCPHintFake | TCPHintOFO
-	TCPHintModify = TCPHintInject | TCPHintTFO | TCPHintOOB | TCPHintFrag | TCPHintReverse | TCPHintRandFlow
+	TCPHintIPv6Fake = TCPHintIPv6AH | TCPHintIPv6DestOpt | TCPHintIPv6PadN
+	TCPHintFake     = TCPHintTTL | TCPHintWMD5 | TCPHintBadOpt | TCPHintNACK | TCPHintWACK | TCPHintWCSUM | TCPHintWSEQ | TCPHintWTIME | TCPHintIPv6Fake
+	TCPHintInject   = TCPHintFake | TCPHintOFO
+	TCPHintModify   = TCPHintInject | TCPHintTFO | TCPHintOOB | TCPHintFrag | TCPHintReverse | TCPHintRandFlow
 )
 
 // UDP transport hint bitmasks.
@@ -151,26 +160,29 @@ var allHints = map[string]Hints{
 	"tcp-ttl": {TCP: TCPHintTTL},
 	"df":      {TCP: TCPHintDF},
 
-	"w-md5":      {TCP: TCPHintWMD5},
-	"n-ack":      {TCP: TCPHintNACK},
-	"w-ack":      {TCP: TCPHintWACK},
-	"w-csum":     {TCP: TCPHintWCSUM},
-	"w-seq":      {TCP: TCPHintWSEQ},
-	"w-time":     {TCP: TCPHintWTIME},
-	"oob":        {TCP: TCPHintOOB},
-	"tfo":        {TCP: TCPHintTFO},
-	"no-tcp":     {TCP: TCPHintNoTCP},
-	"delay":      {TCP: TCPHintDelay},
-	"race":       {TCP: TCPHintRace},
-	"reverse":    {TCP: TCPHintReverse},
-	"ofo":        {TCP: TCPHintOFO},
-	"sat":        {TCP: TCPHintSAT},
-	"rand":       {TCP: TCPHintRand},
-	"tcp-frag":   {TCP: TCPHintFrag},
-	"keep-alive": {TCP: TCPHintKeepAlive},
-	"synx2":      {TCP: TCPHintSYNX2},
-	"rand-flow":  {TCP: TCPHintRandFlow},
-	"tcp-badopt": {TCP: TCPHintBadOpt},
+	"w-md5":        {TCP: TCPHintWMD5},
+	"n-ack":        {TCP: TCPHintNACK},
+	"w-ack":        {TCP: TCPHintWACK},
+	"w-csum":       {TCP: TCPHintWCSUM},
+	"w-seq":        {TCP: TCPHintWSEQ},
+	"w-time":       {TCP: TCPHintWTIME},
+	"oob":          {TCP: TCPHintOOB},
+	"tfo":          {TCP: TCPHintTFO},
+	"no-tcp":       {TCP: TCPHintNoTCP},
+	"delay":        {TCP: TCPHintDelay},
+	"race":         {TCP: TCPHintRace},
+	"reverse":      {TCP: TCPHintReverse},
+	"ofo":          {TCP: TCPHintOFO},
+	"sat":          {TCP: TCPHintSAT},
+	"rand":         {TCP: TCPHintRand},
+	"tcp-frag":     {TCP: TCPHintFrag},
+	"keep-alive":   {TCP: TCPHintKeepAlive},
+	"synx2":        {TCP: TCPHintSYNX2},
+	"rand-flow":    {TCP: TCPHintRandFlow},
+	"tcp-badopt":   {TCP: TCPHintBadOpt},
+	"ipv6-ah":      {TCP: TCPHintIPv6AH},
+	"ipv6-destopt": {TCP: TCPHintIPv6DestOpt},
+	"ipv6-padn":    {TCP: TCPHintIPv6PadN},
 
 	"udp":  {UDP: UDPHintUDP},
 	"quic": {UDP: UDPHintQUIC},
@@ -218,7 +230,7 @@ var tunnelHintMap = selectHints(
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
+	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "ipv6-ah", "ipv6-destopt", "ipv6-padn", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
 	"tfo", "udp", "quic", "no-tcp", "delay", "race",
 	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "tls-bad-fake", "keep-alive", "synx2", "udp-init-zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
@@ -234,7 +246,7 @@ var connectIPHintMap = selectHints(
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
+	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "ipv6-ah", "ipv6-destopt", "ipv6-padn", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
 	"tfo", "udp", "quic", "no-tcp", "delay", "race",
 	"reverse", "ofo", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "tls-bad-fake", "keep-alive", "synx2", "udp-init-zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
@@ -266,4 +278,74 @@ type DialConfig struct {
 	MaxTTL  byte
 	MTU     uint16
 	TCPHint uint32
+}
+
+const (
+	ipProtoTCP     uint8 = 6
+	ipProtoAH      uint8 = 51
+	ipProtoDestOpt uint8 = 60
+	ipv6DestOptLen       = 8
+	ipv6AHLen            = 24
+)
+
+// IPv6FakeExtHeaderLen returns the byte length of the IPv6 extension headers
+// generated by BuildIPv6FakeExtHeader for tcpHint.
+func IPv6FakeExtHeaderLen(tcpHint uint32) int {
+	n := 0
+	if tcpHint&(TCPHintIPv6DestOpt|TCPHintIPv6PadN) != 0 {
+		n += ipv6DestOptLen
+	}
+	if tcpHint&TCPHintIPv6AH != 0 {
+		n += ipv6AHLen
+	}
+	return n
+}
+
+// BuildIPv6FakeExtHeader constructs RFC 8200 §4.1-ordered IPv6 extension headers
+// (Destination Options -> AH -> TCP) that are silently dropped by default Linux
+// hosts while remaining cleartext TCP chains for middleboxes.
+func BuildIPv6FakeExtHeader(tcpHint uint32) (firstNextHeader uint8, ext []byte) {
+	if tcpHint&TCPHintIPv6Fake == 0 {
+		return ipProtoTCP, nil
+	}
+
+	hasDestOpt := tcpHint&(TCPHintIPv6DestOpt|TCPHintIPv6PadN) != 0
+	hasAH := tcpHint&TCPHintIPv6AH != 0
+
+	ext = make([]byte, 0, IPv6FakeExtHeaderLen(tcpHint))
+	if hasDestOpt {
+		destNext := ipProtoTCP
+		if hasAH {
+			destNext = ipProtoAH
+		}
+		switch {
+		case tcpHint&TCPHintIPv6DestOpt != 0 && tcpHint&TCPHintIPv6PadN != 0:
+			// Unknown 01 TLV (0x41, len=0) + non-zero PadN (0x01, len=2, data=[0x01, 0x00]).
+			ext = append(ext, destNext, 0x00, 0x41, 0x00, 0x01, 0x02, 0x01, 0x00)
+		case tcpHint&TCPHintIPv6DestOpt != 0:
+			// Unknown 01 TLV (0x41, len=4): silently discarded per RFC 8200 §4.2.
+			ext = append(ext, destNext, 0x00, 0x41, 0x04, 0x00, 0x00, 0x00, 0x00)
+		default:
+			// Non-zero PadN (0x01, len=4): silently discarded by Linux ip6_parse_tlv().
+			ext = append(ext, destNext, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x00)
+		}
+	}
+
+	if hasAH {
+		var ah [ipv6AHLen]byte
+		ah[0] = ipProtoTCP
+		ah[1] = 4 // (4 + 2) * 4 = 24 bytes
+		// Avoid IANA-reserved SPIs 0..255.
+		spi := uint32(256) + mathrand.Uint32N(0xFFFFFF00)
+		binary.BigEndian.PutUint32(ah[4:8], spi)
+		binary.BigEndian.PutUint32(ah[8:12], 1)
+		binary.BigEndian.PutUint64(ah[12:20], mathrand.Uint64())
+		binary.BigEndian.PutUint32(ah[20:24], mathrand.Uint32())
+		ext = append(ext, ah[:]...)
+	}
+
+	if hasDestOpt {
+		return ipProtoDestOpt, ext
+	}
+	return ipProtoAH, ext
 }

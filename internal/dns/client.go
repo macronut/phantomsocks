@@ -12,8 +12,15 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 )
+
+var dnsUDPBufPool = sync.Pool{
+	New: func() any {
+		return new([4096]byte)
+	},
+}
 
 // TCPDialFunc dials a TCP DNS upstream and writes the length-prefixed DNS payload.
 type TCPDialFunc func(address string, payload []byte) (net.Conn, error)
@@ -141,15 +148,22 @@ func LookupTCPDNS64(request []byte, address string, offset int, prefix []byte, d
 			if length == 0 {
 				break
 			}
-			if length < 63 {
+			if length&0xC0 == 0 {
 				offset += int(length)
 				if offset+2 > len(response) {
 					slog.Debug("DNS64 truncated response", "offset", offset)
 					return nil, errors.New("DNS64 truncated response")
 				}
-			} else {
+			} else if length&0xC0 == 0xC0 {
 				offset++
+				if offset > len(response) {
+					slog.Debug("DNS64 truncated response", "offset", offset)
+					return nil, errors.New("DNS64 truncated response")
+				}
 				break
+			} else {
+				slog.Debug("DNS64 invalid label", "length", length)
+				return nil, errors.New("DNS64 invalid label")
 			}
 		}
 		if offset+10 > len(response) {
@@ -214,25 +228,13 @@ func lookupUDP(request []byte, address string, useDelay bool, deadline time.Dura
 		return nil, err
 	}
 	_ = conn.SetReadDeadline(start.Add(dnsDialTimeout))
-	response := make([]byte, 4096)
+	bufPtr := dnsUDPBufPool.Get().(*[4096]byte)
+	defer dnsUDPBufPool.Put(bufPtr)
+	response := bufPtr[:]
 
-	if request[11] == 0 {
-		for {
-			n, err := conn.Read(response)
-			if err != nil {
-				return nil, err
-			}
-			if useDelay && time.Since(start) < deadline {
-				slog.Debug("DNS ignore fast reply", "address", address)
-				continue
-			}
-			return response[:n], nil
-		}
-	}
-
-	var n int
+	wantAdditional := request[11] != 0
 	for {
-		n, err = conn.Read(response)
+		n, err := conn.Read(response)
 		if err != nil {
 			return nil, err
 		}
@@ -240,11 +242,10 @@ func lookupUDP(request []byte, address string, useDelay bool, deadline time.Dura
 			slog.Debug("DNS ignore fast reply", "address", address)
 			continue
 		}
-		if n >= 12 && response[11] > 0 {
-			break
+		if !wantAdditional || (n >= 12 && response[11] > 0) {
+			return bytes.Clone(response[:n]), nil
 		}
 	}
-	return response[:n], nil
 }
 
 // LookupTLS sends a DNS request over DNS-over-TLS.

@@ -43,9 +43,14 @@ type CapsuleParser struct {
 
 // NewCapsuleParser wraps r in a buffered RFC 9297 capsule parser.
 func NewCapsuleParser(r io.Reader) *CapsuleParser {
+	return NewCapsuleParserSize(r, 32*1024)
+}
+
+// NewCapsuleParserSize wraps r in a buffered RFC 9297 capsule parser using the given buffer size.
+func NewCapsuleParserSize(r io.Reader, size int) *CapsuleParser {
 	br, ok := r.(*bufio.Reader)
 	if !ok {
-		br = bufio.NewReaderSize(r, 32*1024)
+		br = bufio.NewReaderSize(r, size)
 	}
 	return &CapsuleParser{br: br}
 }

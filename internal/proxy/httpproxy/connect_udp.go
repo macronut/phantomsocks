@@ -53,30 +53,30 @@ func parseConnectUDPTargetPath(rawPath string) (string, int, error) {
 func resolveConnectUDPOutbound(host string) (string, *config.Outbound) {
 	if ip := net.ParseIP(host); ip != nil {
 		if index, ok := dns.ParseFakeIPIndex(ip); ok {
-			if name, ob, valid := config.GetDNSLie(index); valid {
-				return name, ob
+			if name, outbound, valid := config.GetDNSLie(index); valid {
+				return name, outbound
 			}
 			return "", nil
 		}
 		if config.DefaultProfile != nil {
 			return host, config.DefaultProfile.GetOutboundByIP(ip)
 		}
-		return host, config.DefaultOutbound
+		return host, config.GetDefaultOutbound()
 	}
 	if config.DefaultProfile != nil {
-		ob, _ := config.DefaultProfile.GetOutbound(host)
-		return host, ob
+		outbound, _ := config.DefaultProfile.GetOutbound(host)
+		return host, outbound
 	}
-	return host, config.DefaultOutbound
+	return host, config.GetDefaultOutbound()
 }
 
-func connectUDPAllowed(ob *config.Outbound) bool {
-	if ob == nil {
+func connectUDPAllowed(outbound *config.Outbound) bool {
+	if outbound == nil {
 		return false
 	}
-	return ob.Hints.UDP&config.UDPHintAllow != 0 ||
-		ob.Protocol == config.ProtocolConnectIP || ob.Protocol == config.ProtocolWireGuard ||
-		ob.SupportsConnectUDP()
+	return outbound.Hints.UDP&config.UDPHintAllow != 0 ||
+		outbound.Protocol == config.ProtocolConnectIP || outbound.Protocol == config.ProtocolWireGuard ||
+		outbound.SupportsConnectUDP()
 }
 
 func writeHTTPError(w io.Writer, status int, text string) {
@@ -170,21 +170,21 @@ func OpenConnectUDP(path string) (net.Conn, int) {
 	if err != nil {
 		return nil, http.StatusBadRequest
 	}
-	target, ob := resolveConnectUDPOutbound(host)
-	if target == "" || !connectUDPAllowed(ob) {
+	target, outbound := resolveConnectUDPOutbound(host)
+	if target == "" || !connectUDPAllowed(outbound) {
 		return nil, http.StatusForbidden
 	}
-	c, err := dialConnectUDPUpstream(ob, target, port)
+	c, err := dialConnectUDPUpstream(outbound, target, port)
 	if err != nil {
 		slog.Error("CONNECT-UDP dial failed", "host", host, "port", port, "err", err)
 		return nil, http.StatusBadGateway
 	}
-	session := proxy.NewUDPSession(c, ob)
+	session := proxy.NewUDPSession(c, outbound)
 	if err = session.WriteZeroPadding(); err != nil {
 		c.Close()
 		return nil, http.StatusBadGateway
 	}
-	slog.Info("HTTP CONNECT-UDP", "host", target, "port", port, "outbound", ob)
+	slog.Info("HTTP CONNECT-UDP", "host", target, "port", port, "outbound", outbound)
 	return &udpUpstream{Conn: c, session: session}, 0
 }
 

@@ -663,3 +663,44 @@ func TestLookupTFOOneByteFragmentedReply(t *testing.T) {
 		t.Fatal("expected error for oversized TFO request")
 	}
 }
+
+func TestLookupTCPDNS64Max63ByteLabel(t *testing.T) {
+	label := strings.Repeat("a", 63)
+	domain := label + ".example"
+	req := PackRequest(domain, 28, 19, "", 0)
+	prefix := []byte{0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0}
+
+	// Build an A response using an uncompressed 63-byte label (0x3F) in the answer RR.
+	ipv4Req := PackRequest(domain, 1, 19, "", 0)
+	ipv4Resp := bytes.Clone(ipv4Req)
+	ipv4Resp[2], ipv4Resp[3] = 0x81, 0x80
+	binary.BigEndian.PutUint16(ipv4Resp[6:8], 1)
+	ipv4Resp = append(ipv4Resp, 63)
+	ipv4Resp = append(ipv4Resp, label...)
+	ipv4Resp = append(ipv4Resp, 7)
+	ipv4Resp = append(ipv4Resp, "example"...)
+	ipv4Resp = append(ipv4Resp, 0)
+	ipv4Resp = append(ipv4Resp, 0x00, 0x01, 0x00, 0x01) // TYPE=A, CLASS=IN
+	ipv4Resp = binary.BigEndian.AppendUint32(ipv4Resp, 60)
+	ipv4Resp = binary.BigEndian.AppendUint16(ipv4Resp, 4)
+	ipv4Resp = append(ipv4Resp, 192, 0, 2, 1)
+
+	got, err := LookupTCPDNS64(req, "127.0.0.1:53", len(req), prefix, func(_ string, _ []byte) (net.Conn, error) {
+		c, s := net.Pipe()
+		go func() {
+			defer s.Close()
+			var hdr [2]byte
+			binary.BigEndian.PutUint16(hdr[:], uint16(len(ipv4Resp)))
+			_, _ = s.Write(hdr[:])
+			_, _ = s.Write(ipv4Resp)
+		}()
+		return c, nil
+	})
+	if err != nil {
+		t.Fatalf("LookupTCPDNS64 failed for 63-byte label: %v", err)
+	}
+	wantSuffix := append(bytes.Clone(prefix), 192, 0, 2, 1)
+	if len(got) < len(wantSuffix) || !bytes.Equal(got[len(got)-len(wantSuffix):], wantSuffix) {
+		t.Fatalf("DNS64 synthesized answer missing expected IPv6 tail: got %x", got)
+	}
+}

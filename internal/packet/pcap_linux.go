@@ -21,6 +21,9 @@ func sendPcapDuplicateSYN(isEthernet bool, frame []byte, ipLayer gopacket.Networ
 }
 
 func (pcapBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []byte, hint uint32, ttl uint8, count int) error {
+	if shouldSkipIPv6OnlyFake(connInfo.IP, hint) {
+		return nil
+	}
 	if connInfo.Link != nil && connInfo.sendLink != nil {
 		return pcapWriteEthernetPacket(connInfo, payload, hint, ttl, count)
 	}

@@ -279,12 +279,12 @@ func getUDPTarget(ip net.IP, host string) (string, *config.Outbound) {
 
 	if host == "" && ip != nil {
 		if index, ok := dns.ParseFakeIPIndex(ip); ok {
-			name, ob, valid := config.GetDNSLie(index)
+			name, lieOutbound, valid := config.GetDNSLie(index)
 			if !valid {
 				slog.Warn("fake IP index out of range", "index", index, "ip", ip)
 				return "", nil
 			}
-			host, outbound = name, ob
+			host, outbound = name, lieOutbound
 		}
 	}
 

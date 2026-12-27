@@ -119,29 +119,33 @@ const (
 
 // TCP transport, fragmentation, OOB, TFO, and fake-packet injection hint bitmasks.
 const (
-	TCPHintNone      = packet.TCPHintNone
-	TCPHintTTL       = packet.TCPHintTTL
-	TCPHintWMD5      = packet.TCPHintWMD5
-	TCPHintNACK      = packet.TCPHintNACK
-	TCPHintWACK      = packet.TCPHintWACK
-	TCPHintWCSUM     = packet.TCPHintWCSUM
-	TCPHintWSEQ      = packet.TCPHintWSEQ
-	TCPHintWTIME     = packet.TCPHintWTIME
-	TCPHintOOB       = packet.TCPHintOOB
-	TCPHintTFO       = packet.TCPHintTFO
-	TCPHintNoTCP     = packet.TCPHintNoTCP
-	TCPHintDelay     = packet.TCPHintDelay
-	TCPHintReverse   = packet.TCPHintReverse
-	TCPHintSAT       = packet.TCPHintSAT
-	TCPHintRand      = packet.TCPHintRand
-	TCPHintFrag      = packet.TCPHintFrag
-	TCPHintKeepAlive = packet.TCPHintKeepAlive
-	TCPHintSYNX2     = packet.TCPHintSYNX2
-	TCPHintDF        = packet.TCPHintDF
-	TCPHintOFO       = packet.TCPHintOFO
-	TCPHintRandFlow  = packet.TCPHintRandFlow
-	TCPHintBadOpt    = packet.TCPHintBadOpt
-	TCPHintRace      = packet.TCPHintRace
+	TCPHintNone        = packet.TCPHintNone
+	TCPHintTTL         = packet.TCPHintTTL
+	TCPHintWMD5        = packet.TCPHintWMD5
+	TCPHintNACK        = packet.TCPHintNACK
+	TCPHintWACK        = packet.TCPHintWACK
+	TCPHintWCSUM       = packet.TCPHintWCSUM
+	TCPHintWSEQ        = packet.TCPHintWSEQ
+	TCPHintWTIME       = packet.TCPHintWTIME
+	TCPHintOOB         = packet.TCPHintOOB
+	TCPHintTFO         = packet.TCPHintTFO
+	TCPHintNoTCP       = packet.TCPHintNoTCP
+	TCPHintDelay       = packet.TCPHintDelay
+	TCPHintReverse     = packet.TCPHintReverse
+	TCPHintSAT         = packet.TCPHintSAT
+	TCPHintRand        = packet.TCPHintRand
+	TCPHintFrag        = packet.TCPHintFrag
+	TCPHintKeepAlive   = packet.TCPHintKeepAlive
+	TCPHintSYNX2       = packet.TCPHintSYNX2
+	TCPHintDF          = packet.TCPHintDF
+	TCPHintOFO         = packet.TCPHintOFO
+	TCPHintRandFlow    = packet.TCPHintRandFlow
+	TCPHintBadOpt      = packet.TCPHintBadOpt
+	TCPHintRace        = packet.TCPHintRace
+	TCPHintIPv6AH      = packet.TCPHintIPv6AH
+	TCPHintIPv6DestOpt = packet.TCPHintIPv6DestOpt
+	TCPHintIPv6PadN    = packet.TCPHintIPv6PadN
+	TCPHintIPv6Fake    = packet.TCPHintIPv6Fake
 
 	TCPHintFake   = packet.TCPHintFake
 	TCPHintInject = packet.TCPHintInject
@@ -535,6 +539,9 @@ var (
 	// DefaultOutbound is the fallback outbound named "default".
 	DefaultOutbound *Outbound
 
+	// runtimeMu guards DefaultOutbound, outboundsMap, dnsMap, and outboundClose.
+	// Lock order: never acquire profileLoadMu, Profile.mu, or call Close() while holding runtimeMu.
+	runtimeMu     sync.RWMutex
 	profileLoadMu sync.Mutex
 	dnsMap        map[string]*dns.Upstream
 	outboundsMap  map[string]*Outbound
@@ -552,16 +559,26 @@ func hasFallbackCycle(start *Outbound) bool {
 	return false
 }
 
-// RegisterOutboundCloser registers a cleanup callback invoked by CloseOutbounds.
-func RegisterOutboundCloser(fn func()) {
-	if fn != nil {
-		outboundClose = append(outboundClose, fn)
-	}
+// GetDefaultOutbound safely returns the active fallback outbound.
+func GetDefaultOutbound() *Outbound {
+	runtimeMu.RLock()
+	outbound := DefaultOutbound
+	runtimeMu.RUnlock()
+	return outbound
 }
 
-// CreateDNS initializes named upstream DNS instances that outbounds can reference by name.
-func CreateDNS(configs []DNSConfig) {
-	dnsMap = make(map[string]*dns.Upstream, len(configs))
+// RegisterOutboundCloser registers a cleanup callback invoked by CloseOutbounds.
+func RegisterOutboundCloser(fn func()) {
+	if fn == nil {
+		return
+	}
+	runtimeMu.Lock()
+	outboundClose = append(outboundClose, fn)
+	runtimeMu.Unlock()
+}
+
+func buildDNSMap(configs []DNSConfig) map[string]*dns.Upstream {
+	out := make(map[string]*dns.Upstream, len(configs))
 	for _, cfg := range configs {
 		if cfg.Name == "" {
 			continue
@@ -582,18 +599,59 @@ func CreateDNS(configs []DNSConfig) {
 			slog.Warn("invalid dns config", "name", cfg.Name, "err", err)
 			continue
 		}
-		dnsMap[cfg.Name] = upstream
+		out[cfg.Name] = upstream
 	}
+	return out
+}
+
+func closeSnapshots(oldOutbounds map[string]*Outbound, oldDNS map[string]*dns.Upstream, closers []func()) {
+	for _, outbound := range oldOutbounds {
+		if outbound != nil && outbound.Tunnel != nil {
+			_ = outbound.Tunnel.Close()
+		}
+	}
+	for _, fn := range closers {
+		fn()
+	}
+	for _, u := range oldDNS {
+		u.Close()
+	}
+}
+
+func resetDefaultProfile() {
+	profileLoadMu.Lock()
+	if DefaultProfile == nil {
+		DefaultProfile = new(Profile)
+	} else {
+		DefaultProfile.replaceFrom(new(Profile))
+	}
+	profileLoadMu.Unlock()
+}
+
+// CreateDNS initializes named upstream DNS instances that outbounds can reference by name.
+func CreateDNS(configs []DNSConfig) {
+	newDNS := buildDNSMap(configs)
+	runtimeMu.Lock()
+	oldDNS := dnsMap
+	dnsMap = newDNS
+	runtimeMu.Unlock()
+	closeSnapshots(nil, oldDNS, nil)
 }
 
 // GetDNS returns the named upstream DNS instance, or nil if not configured.
 func GetDNS(name string) *dns.Upstream {
-	return dnsMap[name]
+	runtimeMu.RLock()
+	u := dnsMap[name]
+	runtimeMu.RUnlock()
+	return u
 }
 
 // GetOutboundByName returns the named outbound, or nil if not configured.
 func GetOutboundByName(name string) *Outbound {
-	return outboundsMap[name]
+	runtimeMu.RLock()
+	outbound := outboundsMap[name]
+	runtimeMu.RUnlock()
+	return outbound
 }
 
 // AddDNSLie registers a pinned (non-expiring) FakeIP mapping from name to outbound.
@@ -648,7 +706,7 @@ func (p *Profile) possibleSuffixLength(n int) bool {
 // GetOutbound resolves the matching outbound for name using exact or suffix subdomain lookup.
 func (p *Profile) GetOutbound(name string) (*Outbound, int) {
 	if p == nil {
-		return DefaultOutbound, 0
+		return GetDefaultOutbound(), 0
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -657,7 +715,7 @@ func (p *Profile) GetOutbound(name string) (*Outbound, int) {
 		return cfg, 0
 	}
 	if p.maxSuffixLen == 0 {
-		return DefaultOutbound, 0
+		return GetDefaultOutbound(), 0
 	}
 
 	// Visit only configured lengths, longest first. Dense masks are
@@ -674,7 +732,7 @@ func (p *Profile) GetOutbound(name string) (*Outbound, int) {
 				}
 			}
 		}
-		return DefaultOutbound, 0
+		return GetDefaultOutbound(), 0
 	}
 	offset := max(0, len(name)-p.maxSuffixLen)
 	for offset < len(name) {
@@ -695,13 +753,13 @@ func (p *Profile) GetOutbound(name string) (*Outbound, int) {
 		offset++
 	}
 
-	return DefaultOutbound, 0
+	return GetDefaultOutbound(), 0
 }
 
 // GetOutboundByIP resolves the matching outbound for ip using IPv4/IPv6 CIDR ranges.
 func (p *Profile) GetOutboundByIP(ip net.IP) *Outbound {
 	if p == nil {
-		return DefaultOutbound
+		return GetDefaultOutbound()
 	}
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -714,17 +772,17 @@ func (p *Profile) GetOutboundByIP(ip net.IP) *Outbound {
 		if idx < len(p.IPv4Ranges) && addr >= p.IPv4Ranges[idx].start {
 			return p.IPv4Ranges[idx].outbound
 		}
-		return DefaultOutbound
+		return GetDefaultOutbound()
 	}
 
 	if len(ip) != net.IPv6len {
-		return DefaultOutbound
+		return GetDefaultOutbound()
 	}
 	if len(p.longIPv6Bits) > 0 {
 		addr := netip.AddrFrom16([16]byte(ip))
 		for _, bits := range p.longIPv6Bits {
-			if ob, ok := p.longIPv6[netip.PrefixFrom(addr, bits).Masked()]; ok {
-				return ob
+			if outbound, ok := p.longIPv6[netip.PrefixFrom(addr, bits).Masked()]; ok {
+				return outbound
 			}
 		}
 	}
@@ -736,49 +794,40 @@ func (p *Profile) GetOutboundByIP(ip net.IP) *Outbound {
 		return p.IPv6Ranges[idx].outbound
 	}
 
-	return DefaultOutbound
+	return GetDefaultOutbound()
 }
 
-// CloseOutbounds shuts down any active tunnel or proxy outbounds.
+// CloseOutbounds shuts down any active tunnel or proxy outbounds while keeping
+// package-level closer hooks registered for subsequent restarts or reloads.
 func CloseOutbounds() {
-	for _, ob := range outboundsMap {
-		if ob != nil && ob.Tunnel != nil {
-			_ = ob.Tunnel.Close()
-		}
-	}
-	for _, fn := range outboundClose {
-		fn()
-	}
-	outboundClose = nil
+	runtimeMu.RLock()
+	oldOutbounds := maps.Clone(outboundsMap)
+	closers := slices.Clone(outboundClose)
+	runtimeMu.RUnlock()
+	closeSnapshots(oldOutbounds, nil, closers)
 }
 
 // Reset shuts down active outbounds and clears all global DNS, outbound, and
 // profile routing state so a host process (such as Android) can cleanly restart.
 func Reset() {
-	CloseOutbounds()
-	profileLoadMu.Lock()
-	if DefaultProfile == nil {
-		DefaultProfile = new(Profile)
-	} else {
-		DefaultProfile.replaceFrom(new(Profile))
-	}
-	profileLoadMu.Unlock()
+	runtimeMu.Lock()
+	oldOutbounds := outboundsMap
+	oldDNS := dnsMap
+	closers := slices.Clone(outboundClose)
 	DefaultOutbound = nil
 	outboundsMap = nil
 	dnsMap = nil
+	runtimeMu.Unlock()
+
+	resetDefaultProfile()
 	dns.Reset()
+	closeSnapshots(oldOutbounds, oldDNS, closers)
 }
 
 // ResetProfile clears loaded routing rules and DNS cache/FakeIP mappings while
 // preserving configured DNS upstreams and outbounds for hot rule reloads.
 func ResetProfile() {
-	profileLoadMu.Lock()
-	if DefaultProfile == nil {
-		DefaultProfile = new(Profile)
-	} else {
-		DefaultProfile.replaceFrom(new(Profile))
-	}
-	profileLoadMu.Unlock()
+	resetDefaultProfile()
 	dns.Reset()
 }
 
@@ -804,19 +853,17 @@ func parseOutboundHints(raw string, hintMap map[string]Hints) Hints {
 	return hints
 }
 
-func resolveOutboundDNS(raw string) *dns.Upstream {
+func resolveOutboundDNS(raw string, dnsLookup, inlineDNS map[string]*dns.Upstream) *dns.Upstream {
 	if raw == "" {
 		return nil
 	}
-	if u, ok := dnsMap[raw]; ok {
+	if u, ok := dnsLookup[raw]; ok {
 		return u
 	}
 	if strings.Contains(raw, "://") {
-		if dnsMap == nil {
-			dnsMap = make(map[string]*dns.Upstream)
-		}
 		if u, err := dns.NewUpstream(raw, "", raw); err == nil {
-			dnsMap[raw] = u
+			dnsLookup[raw] = u
+			inlineDNS[raw] = u
 			return u
 		} else {
 			slog.Warn("invalid dns", "dns", raw, "err", err)
@@ -867,7 +914,7 @@ func applyBasicProtocol(cfg OutboundConfig, outbound *Outbound) {
 }
 
 func newBaseOutbound(cfg OutboundConfig, dnsUpstream *dns.Upstream, hints Hints) *Outbound {
-	ob := &Outbound{
+	outbound := &Outbound{
 		Device:  cfg.Device,
 		DNS:     dnsUpstream,
 		Hints:   hints,
@@ -878,9 +925,9 @@ func newBaseOutbound(cfg OutboundConfig, dnsUpstream *dns.Upstream, hints Hints)
 		Timeout: 65535,
 	}
 	if cfg.Timeout > 0 {
-		ob.Timeout = uint16(cfg.Timeout)
+		outbound.Timeout = uint16(cfg.Timeout)
 	}
-	return ob
+	return outbound
 }
 
 // OuterUDPDialer is installed by the proxy package to avoid a config import cycle.
@@ -999,17 +1046,70 @@ func initConnectIPOutbound(cfg OutboundConfig, outbound *Outbound, backend packe
 	}
 }
 
+// Apply atomically replaces DNS upstreams and outbounds with newly built
+// snapshots, then resets routing state and closes the previous resources.
+func Apply(dnsConfigs []DNSConfig, outbounds []OutboundConfig) []string {
+	newDNS := buildDNSMap(dnsConfigs)
+	newOutbounds, newDefault, _, devices := buildOutbounds(outbounds, newDNS)
+	if newDefault == nil {
+		slog.Warn("no default outbound")
+	}
+
+	runtimeMu.Lock()
+	oldOutbounds := outboundsMap
+	oldDNS := dnsMap
+	closers := slices.Clone(outboundClose)
+	dnsMap = newDNS
+	outboundsMap = newOutbounds
+	DefaultOutbound = newDefault
+	runtimeMu.Unlock()
+
+	resetDefaultProfile()
+	dns.Reset()
+	closeSnapshots(oldOutbounds, oldDNS, closers)
+	return devices
+}
+
 // ConfigureOutbounds builds the routes without launching a packet monitor.
 func ConfigureOutbounds(outbounds []OutboundConfig) []string {
-	CloseOutbounds()
-	profileLoadMu.Lock()
-	if DefaultProfile == nil {
-		DefaultProfile = new(Profile)
-	} else {
-		DefaultProfile.replaceFrom(new(Profile))
+	runtimeMu.RLock()
+	dnsCopy := maps.Clone(dnsMap)
+	runtimeMu.RUnlock()
+	if dnsCopy == nil {
+		dnsCopy = make(map[string]*dns.Upstream)
 	}
-	profileLoadMu.Unlock()
-	outboundsMap = make(map[string]*Outbound)
+
+	newOutbounds, newDefault, inlineDNS, devices := buildOutbounds(outbounds, dnsCopy)
+	if newDefault == nil {
+		slog.Warn("no default outbound")
+	}
+
+	runtimeMu.Lock()
+	oldOutbounds := outboundsMap
+	closers := slices.Clone(outboundClose)
+	if len(inlineDNS) > 0 {
+		if dnsMap == nil {
+			dnsMap = make(map[string]*dns.Upstream, len(inlineDNS))
+		}
+		maps.Copy(dnsMap, inlineDNS)
+	}
+	outboundsMap = newOutbounds
+	if newDefault != nil {
+		DefaultOutbound = newDefault
+	}
+	runtimeMu.Unlock()
+
+	resetDefaultProfile()
+	closeSnapshots(oldOutbounds, nil, closers)
+	return devices
+}
+
+func buildOutbounds(outbounds []OutboundConfig, dnsLookup map[string]*dns.Upstream) (map[string]*Outbound, *Outbound, map[string]*dns.Upstream, []string) {
+	if dnsLookup == nil {
+		dnsLookup = make(map[string]*dns.Upstream)
+	}
+	built := make(map[string]*Outbound)
+	inlineDNS := make(map[string]*dns.Upstream)
 
 	backend := packet.Current()
 	backendHints := backend.Hints()
@@ -1043,7 +1143,7 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 		}
 
 		hints := parseOutboundHints(cfg.Hint, hintMap)
-		outbound := newBaseOutbound(cfg, resolveOutboundDNS(cfg.DNS), hints)
+		outbound := newBaseOutbound(cfg, resolveOutboundDNS(cfg.DNS, dnsLookup, inlineDNS), hints)
 
 		switch cfg.Protocol {
 		case "6in4", "6to4":
@@ -1076,14 +1176,14 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 			applyBasicProtocol(cfg, outbound)
 		}
 
-		outboundsMap[cfg.Name] = outbound
+		built[cfg.Name] = outbound
 
 		usesHostTCPFake := !isTunnel || outbound.ConnectIPUsesHTTP2()
 		if usesHostTCPFake && hints.TCP&(TCPHintInject|TCPHintRandFlow) != 0 {
 			if outbound.Device == "" {
 				outbound.Device = backend.DefaultDevice()
 			}
-			if _, ok := outboundsMap[outbound.Device]; !ok && !slices.Contains(devices, outbound.Device) {
+			if _, ok := built[outbound.Device]; !ok && !slices.Contains(devices, outbound.Device) {
 				devices = append(devices, outbound.Device)
 			}
 		}
@@ -1122,7 +1222,7 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 		failed := make(map[string]bool, len(deferredRef))
 		var resolveRef func(cfg OutboundConfig) *Outbound
 		resolveRef = func(cfg OutboundConfig) *Outbound {
-			if existing, ok := outboundsMap[cfg.Name]; ok {
+			if existing, ok := built[cfg.Name]; ok {
 				return existing
 			}
 			if failed[cfg.Name] {
@@ -1137,7 +1237,7 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 			defer delete(resolving, cfg.Name)
 
 			targetName := strings.TrimPrefix(cfg.Device, "@")
-			target := outboundsMap[targetName]
+			target := built[targetName]
 			if target == nil {
 				if nextCfg, ok := refByName[targetName]; ok {
 					target = resolveRef(nextCfg)
@@ -1178,7 +1278,7 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 			}
 			hints := parseOutboundHints(cfg.Hint, hintMap)
 
-			outbound := newBaseOutbound(cfg, resolveOutboundDNS(cfg.DNS), hints)
+			outbound := newBaseOutbound(cfg, resolveOutboundDNS(cfg.DNS, dnsLookup, inlineDNS), hints)
 			outbound.DeviceOutbound = target
 			if cfg.Protocol == "wireguard" {
 				outbound.Protocol = ProtocolWireGuard
@@ -1234,7 +1334,7 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 				}
 			}
 
-			outboundsMap[cfg.Name] = outbound
+			built[cfg.Name] = outbound
 			return outbound
 		}
 
@@ -1248,26 +1348,20 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 		if cfg.Fallback == "" {
 			continue
 		}
-		ob, ok := outboundsMap[cfg.Name]
-		if !ok || ob == nil {
+		outbound, ok := built[cfg.Name]
+		if !ok || outbound == nil {
 			continue
 		}
-		fallback, ok := outboundsMap[cfg.Fallback]
-		if !ok || fallback == ob {
+		fallback, ok := built[cfg.Fallback]
+		if !ok || fallback == outbound {
 			continue
 		}
-		ob.Fallback = fallback
-		if hasFallbackCycle(ob) {
+		outbound.Fallback = fallback
+		if hasFallbackCycle(outbound) {
 			slog.Warn("breaking cyclic outbound fallback", "outbound", cfg.Name, "fallback", cfg.Fallback)
-			ob.Fallback = nil
+			outbound.Fallback = nil
 		}
 	}
 
-	if ob, ok := outboundsMap["default"]; ok {
-		DefaultOutbound = ob
-	} else {
-		slog.Warn("no default outbound")
-	}
-
-	return devices
+	return built, built["default"], inlineDNS, devices
 }

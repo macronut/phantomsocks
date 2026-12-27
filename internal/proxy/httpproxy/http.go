@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/macronut/phantomsocks/internal/netutil"
@@ -23,37 +24,21 @@ const (
 	maxInlineHTTPBody      = 64 * 1024
 )
 
-type aheadConn struct {
-	net.Conn
-	ahead []byte
-	off   int
+var httpReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 8192)
+	},
 }
 
-func (c *aheadConn) Read(b []byte) (int, error) {
-	if c.off < len(c.ahead) {
-		n := copy(b, c.ahead[c.off:])
-		c.off += n
-		return n, nil
-	}
-	return c.Conn.Read(b)
+func getHTTPReader(r io.Reader) *bufio.Reader {
+	br := httpReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br
 }
 
-func (c *aheadConn) WriteTo(w io.Writer) (int64, error) {
-	var written int64
-	if c.off < len(c.ahead) {
-		n, err := w.Write(c.ahead[c.off:])
-		written += int64(n)
-		c.off += n
-		if err != nil {
-			return written, err
-		}
-	}
-	n, err := io.Copy(w, c.Conn)
-	return written + n, err
-}
-
-func (c *aheadConn) ReadFrom(r io.Reader) (int64, error) {
-	return io.Copy(c.Conn, r)
+func putHTTPReader(br *bufio.Reader) {
+	br.Reset(nil)
+	httpReaderPool.Put(br)
 }
 
 func formatHTTPProxyRequest(conn net.Conn, br *bufio.Reader, req *http.Request) (header []byte, client net.Conn, err error) {
@@ -124,7 +109,7 @@ func formatHTTPProxyRequest(conn net.Conn, br *bufio.Reader, req *http.Request) 
 	if len(leftover) == 0 {
 		return buf.Bytes(), conn, nil
 	}
-	return buf.Bytes(), &aheadConn{Conn: conn, ahead: leftover}, nil
+	return buf.Bytes(), netutil.NewPrefixConn(conn, leftover), nil
 }
 
 func parseHTTPProxy(conn net.Conn, initial []byte) (header []byte, client net.Conn, err error) {
@@ -147,7 +132,7 @@ func readLeftover(br *bufio.Reader) []byte {
 
 func wrapAheadConn(conn net.Conn, br *bufio.Reader) net.Conn {
 	if leftover := readLeftover(br); len(leftover) > 0 {
-		return &aheadConn{Conn: conn, ahead: leftover}
+		return netutil.NewPrefixConn(conn, leftover)
 	}
 	return conn
 }
@@ -157,31 +142,41 @@ func Serve(client net.Conn) {
 	defer client.Close()
 
 	_ = client.SetReadDeadline(time.Now().Add(httpInitialReadTimeout))
-	br := bufio.NewReaderSize(client, 8192)
+	br := getHTTPReader(client)
 	req, err := http.ReadRequest(br)
 	if err != nil {
+		putHTTPReader(br)
 		slog.Error("HTTP proxy read failed", "client", client.RemoteAddr(), "err", err)
 		return
 	}
-	_ = client.SetReadDeadline(time.Time{})
 
 	if req.Method == http.MethodConnect {
+		_ = client.SetReadDeadline(time.Time{})
 		_ = req.Body.Close()
 		host, port := netutil.SplitHostPort(req.Host)
 		if host == "" || port < 0 || port > 65535 {
+			putHTTPReader(br)
 			return
 		}
 		if port == 0 {
 			port = 443
 		}
-		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
+		_ = client.SetWriteDeadline(time.Now().Add(httpInitialReadTimeout))
+		_, err := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n")
+		_ = client.SetWriteDeadline(time.Time{})
+		if err != nil {
+			putHTTPReader(br)
 			return
 		}
-		proxy.TCPRedirect(wrapAheadConn(client, br), &net.TCPAddr{Port: port}, host, nil)
+		wrapped := wrapAheadConn(client, br)
+		putHTTPReader(br)
+		proxy.TCPRedirect(wrapped, &net.TCPAddr{Port: port}, host, nil)
 		return
 	}
 
 	if req.Method == http.MethodGet && strings.HasPrefix(req.RequestURI, "/") {
+		_ = client.SetReadDeadline(time.Time{})
+		// Do not return br to the pool: serveConnectUDPRequest retains it for the session lifetime.
 		serveConnectUDPRequest(client, br, req)
 		return
 	}
@@ -194,9 +189,12 @@ func Serve(client net.Conn) {
 		port = 80
 	}
 
+	// Keep the initial read deadline active while formatHTTPProxyRequest reads inline bodies.
 	header, proxyConn, err := formatHTTPProxyRequest(client, br, req)
+	putHTTPReader(br)
 	if err != nil {
 		return
 	}
+	_ = client.SetReadDeadline(time.Time{})
 	proxy.TCPRedirect(proxyConn, &net.TCPAddr{Port: port}, host, header)
 }

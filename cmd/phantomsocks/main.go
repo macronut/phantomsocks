@@ -196,6 +196,7 @@ func pacServer(listenAddr, profile, proxyAddr string) {
 
 		go func() {
 			defer client.Close()
+			_ = client.SetDeadline(time.Now().Add(10 * time.Second))
 			var b [1024]byte
 			if _, err := client.Read(b[:]); err != nil {
 				return

@@ -431,9 +431,9 @@ func ValidateProfileWithConfig(content, configJSON string) error {
 		}
 	}
 	names := make([]string, 0, len(cfg.Outbounds))
-	for _, ob := range cfg.Outbounds {
-		if ob.Name != "" {
-			names = append(names, ob.Name)
+	for _, outbound := range cfg.Outbounds {
+		if outbound.Name != "" {
+			names = append(names, outbound.Name)
 		}
 	}
 	return config.ValidateProfileWithOutbounds(content, names)
@@ -477,8 +477,6 @@ func applyConfigLocked(cfg config.ServiceConfig) error {
 	} else {
 		_ = dns.SetVirtualAddrPrefix(dns.DefaultVirtualAddrPrefix.String())
 	}
-	config.Reset()
-	config.CreateDNS(cfg.DNS)
-	config.ConfigureOutbounds(cfg.Outbounds)
+	config.Apply(cfg.DNS, cfg.Outbounds)
 	return nil
 }

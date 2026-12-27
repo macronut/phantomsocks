@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -247,5 +248,17 @@ func TestDoQKeepAliveReuseReconnectAndCertVerification(t *testing.T) {
 
 	if sawNonZeroID.Load() {
 		t.Fatal("DoQ client sent non-zero DNS Message ID on wire (violates RFC 9250 §4.2.1)")
+	}
+}
+
+func TestDoQFrameBoundsAndZeroLengthReply(t *testing.T) {
+	if _, _, err := encodeDoQFrame(nil); err == nil {
+		t.Fatal("expected encodeDoQFrame to reject empty request")
+	}
+	if _, _, err := encodeDoQFrame(make([]byte, 0x10000)); err == nil {
+		t.Fatal("expected encodeDoQFrame to reject >0xFFFF request")
+	}
+	if _, err := readFramedDNS(bytes.NewReader([]byte{0, 0})); err == nil {
+		t.Fatal("expected readFramedDNS to reject zero-length frame")
 	}
 }

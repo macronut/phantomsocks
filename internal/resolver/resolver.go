@@ -44,19 +44,19 @@ var TCPDialer func(outbound *config.Outbound, host string, port int, payload []b
 // It is registered by internal/proxy at package initialization.
 var UDPDialer func(outbound *config.Outbound, host string, port int) (net.Conn, error)
 
-func isDirectTunnelOutbound(ob *config.Outbound) bool {
-	return ob != nil && ob.UsesTunnel() && !ob.IsProxyProtocol() &&
-		ob.Protocol != config.ProtocolNAT64 && ob.Protocol != config.ProtocolRedirect
+func isDirectTunnelOutbound(outbound *config.Outbound) bool {
+	return outbound != nil && outbound.UsesTunnel() && !outbound.IsProxyProtocol() &&
+		outbound.Protocol != config.ProtocolNAT64 && outbound.Protocol != config.ProtocolRedirect
 }
 
-func isDirectProto41Outbound(ob *config.Outbound) bool {
-	return isDirectTunnelOutbound(ob) && ob.UsesProto41Tunnel()
+func isDirectProto41Outbound(outbound *config.Outbound) bool {
+	return isDirectTunnelOutbound(outbound) && outbound.UsesProto41Tunnel()
 }
 
 // An implicit route to a proxy server must not re-enter the WireGuard
 // tunnel whose own encrypted datagrams depend on that proxy.
-func wireGuardDependsOn(ob *config.Outbound, host string, port int) bool {
-	base := ob.TunnelBase()
+func wireGuardDependsOn(outbound *config.Outbound, host string, port int) bool {
+	base := outbound.TunnelBase()
 	if base == nil || base.Protocol != config.ProtocolWireGuard {
 		return false
 	}
@@ -90,21 +90,21 @@ func wireGuardDependsOn(ob *config.Outbound, host string, port int) bool {
 	}
 	return false
 }
-func isQUICOutbound(ob *config.Outbound) bool {
-	return ob != nil && (ob.UsesConnectIPTunnel() || ob.IsHTTP3Proxy())
+func isQUICOutbound(outbound *config.Outbound) bool {
+	return outbound != nil && (outbound.UsesConnectIPTunnel() || outbound.IsHTTP3Proxy())
 }
 
-func isProxyOutbound(ob *config.Outbound) bool {
-	return ob != nil && ob.Protocol != config.ProtocolDirect && !isDirectTunnelOutbound(ob)
+func isProxyOutbound(outbound *config.Outbound) bool {
+	return outbound != nil && outbound.Protocol != config.ProtocolDirect && !isDirectTunnelOutbound(outbound)
 }
 
-func tunnelAddrPort(ob *config.Outbound, ip net.IP, port int) (netip.AddrPort, bool) {
+func tunnelAddrPort(outbound *config.Outbound, ip net.IP, port int) (netip.AddrPort, bool) {
 	addr, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return netip.AddrPort{}, false
 	}
 	addr = addr.Unmap()
-	if !ob.TunnelAcceptsAddr(addr) {
+	if !outbound.TunnelAcceptsAddr(addr) {
 		return netip.AddrPort{}, false
 	}
 	return netip.AddrPortFrom(addr, uint16(port)), true
@@ -338,12 +338,12 @@ func dialDNSTFO(addr *net.TCPAddr, payload []byte) (net.Conn, error) {
 	return conn, nil
 }
 
-func shouldUseStreamHints(ob *config.Outbound) bool {
-	if ob == nil || TCPDialer == nil {
+func shouldUseStreamHints(outbound *config.Outbound) bool {
+	if outbound == nil || TCPDialer == nil {
 		return false
 	}
-	return ob.Hints.TCP&(config.TCPHintModify|config.TCPHintDF|config.TCPHintSYNX2) != 0 ||
-		ob.Hints.TLS&config.TLSHintRecordFrag != 0
+	return outbound.Hints.TCP&(config.TCPHintModify|config.TCPHintDF|config.TCPHintSYNX2) != 0 ||
+		outbound.Hints.TLS&config.TLSHintRecordFrag != 0
 }
 
 type deferredHintConn struct {
@@ -555,17 +555,18 @@ func dialDNSStream(ctx context.Context, address, serverName string) (net.Conn, e
 }
 
 func matchDNSOutbound(address, serverName string, resolvedIP net.IP) *config.Outbound {
+	defaultOutbound := config.GetDefaultOutbound()
 	profile := config.DefaultProfile
 	if profile == nil {
-		return config.DefaultOutbound
+		return defaultOutbound
 	}
 
 	matchIP := func(ip net.IP) *config.Outbound {
 		if ip == nil {
 			return nil
 		}
-		if ob, _ := profile.GetOutbound(ip.String()); ob != nil && ob != config.DefaultOutbound {
-			return ob
+		if outbound, _ := profile.GetOutbound(ip.String()); outbound != nil && outbound != defaultOutbound {
+			return outbound
 		}
 		return profile.GetOutboundByIP(ip)
 	}
@@ -578,28 +579,28 @@ func matchDNSOutbound(address, serverName string, resolvedIP net.IP) *config.Out
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
-		ob := matchIP(ip)
-		if ob != nil && ob != config.DefaultOutbound {
-			return ob
+		outbound := matchIP(ip)
+		if outbound != nil && outbound != defaultOutbound {
+			return outbound
 		}
 		if serverName != "" && net.ParseIP(serverName) == nil {
-			if domainOb, _ := profile.GetOutbound(serverName); domainOb != nil && domainOb != config.DefaultOutbound {
-				return domainOb
+			if domainOutbound, _ := profile.GetOutbound(serverName); domainOutbound != nil && domainOutbound != defaultOutbound {
+				return domainOutbound
 			}
 		}
-		return ob
+		return outbound
 	}
 
-	ob, _ := profile.GetOutbound(host)
-	if ob != nil && ob != config.DefaultOutbound {
-		return ob
+	outbound, _ := profile.GetOutbound(host)
+	if outbound != nil && outbound != defaultOutbound {
+		return outbound
 	}
 	if resolvedIP != nil {
-		if ipOb := matchIP(resolvedIP); ipOb != nil {
-			return ipOb
+		if ipOutbound := matchIP(resolvedIP); ipOutbound != nil {
+			return ipOutbound
 		}
 	}
-	return ob
+	return outbound
 }
 
 func dialDNSQUIC(ctx context.Context, address, serverName, defaultPort string) (net.PacketConn, *net.UDPAddr, error) {
@@ -649,15 +650,15 @@ func lookupExplicitDeviceOutbound(device string) (*config.Outbound, bool, error)
 	if !strings.HasPrefix(device, "@") {
 		return nil, false, nil
 	}
-	ob := config.GetOutboundByName(strings.TrimPrefix(device, "@"))
-	if ob == nil {
+	outbound := config.GetOutboundByName(strings.TrimPrefix(device, "@"))
+	if outbound == nil {
 		return nil, true, fmt.Errorf("unknown outer outbound %q", device)
 	}
-	return ob, true, nil
+	return outbound, true, nil
 }
 
-func isOuterTCPRecursive(ob *config.Outbound) bool {
-	return ob != nil && (ob.UsesConnectIPTunnel() || ob.IsHTTP2Proxy() || ob.IsHTTP3Proxy())
+func isOuterTCPRecursive(outbound *config.Outbound) bool {
+	return outbound != nil && (outbound.UsesConnectIPTunnel() || outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy())
 }
 
 func mergeOuterTCPOpts(dst *config.Outbound, opts masque.OuterTCPConfig) {
@@ -949,7 +950,7 @@ func OpenOuterTCPConn(
 }
 
 func preferDNSHTTP3(address, serverName string) bool {
-	if ob := matchDNSOutbound(address, serverName, nil); ob != nil && ob.Hints.HTTP&config.HTTPHintHTTP3 != 0 {
+	if outbound := matchDNSOutbound(address, serverName, nil); outbound != nil && outbound.Hints.HTTP&config.HTTPHintHTTP3 != 0 {
 		return true
 	}
 	host := address
@@ -973,7 +974,7 @@ func preferDNSHTTP3(address, serverName string) bool {
 			}
 			dns.RecordMutex.RUnlock()
 			for _, ipStr := range ips {
-				if ob := matchDNSOutbound(ipStr, serverName, nil); ob != nil && ob.Hints.HTTP&config.HTTPHintHTTP3 != 0 {
+				if outbound := matchDNSOutbound(ipStr, serverName, nil); outbound != nil && outbound.Hints.HTTP&config.HTTPHintHTTP3 != 0 {
 					return true
 				}
 			}
@@ -1536,23 +1537,24 @@ func GetRemoteAddresses(outbound *config.Outbound, host string, port int) ([]*ne
 				return nil, err
 			}
 		}
-		var ob *config.Outbound
+		defaultOutbound := config.GetDefaultOutbound()
+		var proxyOutbound *config.Outbound
 		if config.DefaultProfile != nil {
-			ob, _ = config.DefaultProfile.GetOutbound(proxyHost)
+			proxyOutbound, _ = config.DefaultProfile.GetOutbound(proxyHost)
 		}
-		if (ob == nil || ob == config.DefaultOutbound) && outbound.UsesTunnel() {
+		if (proxyOutbound == nil || proxyOutbound == defaultOutbound) && outbound.UsesTunnel() {
 			for cur := outbound; cur != nil; cur = cur.DeviceOutbound {
 				if cur.DNS != nil {
-					ob = cur
+					proxyOutbound = cur
 					break
 				}
 			}
-			if ob == nil || ob == config.DefaultOutbound {
-				ob = outbound.TunnelBase()
+			if proxyOutbound == nil || proxyOutbound == defaultOutbound {
+				proxyOutbound = outbound.TunnelBase()
 			}
-		} else if ob == nil {
-			ob = config.DefaultOutbound
+		} else if proxyOutbound == nil {
+			proxyOutbound = defaultOutbound
 		}
-		return ResolveTCPAddrs(ob, proxyHost, proxyPort)
+		return ResolveTCPAddrs(proxyOutbound, proxyHost, proxyPort)
 	}
 }

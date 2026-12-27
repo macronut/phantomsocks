@@ -104,6 +104,9 @@ func monitorBPFDevice(device string) {
 	slog.Info("AF_PACKET monitoring device", "device", device)
 
 	buf := make([]byte, 65536)
+	const maxAFPacketErrs = 64
+	consecutiveErrs := 0
+	backoff := 10 * time.Millisecond
 	for {
 		n, sa, err := unix.Recvfrom(fd, buf, 0)
 		if err != nil {
@@ -111,11 +114,20 @@ func monitorBPFDevice(device string) {
 				continue
 			}
 			slog.Error("AF_PACKET recv failed", "device", device, "err", err)
-			if errors.Is(err, unix.EBADF) || errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENETDOWN) {
+			if errors.Is(err, unix.EBADF) || errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENETDOWN) ||
+				errors.Is(err, unix.ENODEV) || errors.Is(err, unix.EIO) || errors.Is(err, unix.EINVAL) {
 				return
 			}
+			consecutiveErrs++
+			if consecutiveErrs >= maxAFPacketErrs {
+				return
+			}
+			time.Sleep(backoff)
+			backoff = min(backoff*2, 500*time.Millisecond)
 			continue
 		}
+		consecutiveErrs = 0
+		backoff = 10 * time.Millisecond
 		from, _ := sa.(*unix.SockaddrLinklayer)
 		handleCapturedAFPacket(buf[:n], from, sendFrame, sendDuplicateSYN)
 	}

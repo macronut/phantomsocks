@@ -239,6 +239,16 @@ func putSerializeBuffer(sb gopacket.SerializeBuffer) {
 	serializeBufPool.Put(sb)
 }
 
+// shouldSkipIPv6OnlyFake reports whether a fake-packet injection must be skipped
+// because the connection is IPv4 and only IPv6-specific fake hints are set
+// (otherwise a valid fake segment would corrupt the IPv4 TCP stream).
+func shouldSkipIPv6OnlyFake(ipLayer gopacket.NetworkLayer, tcpHint uint32) bool {
+	if _, isV6 := ipLayer.(*layers.IPv6); isV6 {
+		return false
+	}
+	return tcpHint&TCPHintIPv6Fake != 0 && tcpHint&(TCPHintFake&^TCPHintIPv6Fake) == 0
+}
+
 // serializePacketLayers serializes optional Ethernet link + IP + TCP + payload with optional TTL override.
 func serializePacketLayers(
 	link *layers.Ethernet,
@@ -253,6 +263,7 @@ func serializePacketLayers(
 	defer putSerializeBuffer(buffer)
 	tcpLayer.SetNetworkLayerForChecksum(ipLayer)
 
+	var extHdr []byte
 	switch ip := ipLayer.(type) {
 	case *layers.IPv4:
 		if tcpHint&TCPHintTTL != 0 {
@@ -267,11 +278,22 @@ func serializePacketLayers(
 		if tcpHint&TCPHintTTL != 0 {
 			ip.HopLimit = ttl
 		}
-		if link != nil {
-			gopacket.SerializeLayers(buffer, options, link, ip, tcpLayer, gopacket.Payload(payload))
-		} else {
-			gopacket.SerializeLayers(buffer, options, ip, tcpLayer, gopacket.Payload(payload))
+		ipCopy := *ip
+		var extNextHdr uint8
+		extNextHdr, extHdr = BuildIPv6FakeExtHeader(tcpHint)
+		if len(extHdr) > 0 {
+			ipCopy.NextHeader = layers.IPProtocol(extNextHdr)
 		}
+		serLayers := make([]gopacket.SerializableLayer, 0, 5)
+		if link != nil {
+			serLayers = append(serLayers, link)
+		}
+		serLayers = append(serLayers, &ipCopy)
+		if len(extHdr) > 0 {
+			serLayers = append(serLayers, gopacket.Payload(extHdr))
+		}
+		serLayers = append(serLayers, tcpLayer, gopacket.Payload(payload))
+		gopacket.SerializeLayers(buffer, options, serLayers...)
 	}
 
 	raw := append([]byte(nil), buffer.Bytes()...)
@@ -286,7 +308,7 @@ func serializePacketLayers(
 				tcpStart += int(raw[tcpStart]&0x0F) * 4
 			}
 		case *layers.IPv6:
-			tcpStart += 40
+			tcpStart += 40 + len(extHdr)
 		}
 		if tcpStart < len(raw) {
 			patchBadOptTCP(ipLayer, raw[tcpStart:], tcpHint, options.ComputeChecksums)

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -10,7 +11,6 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-	"syscall"
 	"time"
 
 	"github.com/macronut/phantomsocks/internal/config"
@@ -713,6 +713,9 @@ func randomFragTOS() int {
 
 func sendMagicPacket(sender packet.PacketSender, payload []byte, tcpHint uint32, ttl uint8, count int, mtu uint16) error {
 	mss := uint32(safeMSS(mtu))
+	if extLen := uint32(packet.IPv6FakeExtHeaderLen(tcpHint)); extLen > 0 && mss > extLen+64 {
+		mss -= extLen
+	}
 	var segment uint32
 	totalLen := uint32(len(payload))
 	initSeq := sender.Seq()
@@ -911,53 +914,6 @@ func writeInjectionPayload(sender packet.PacketSender, conn net.Conn, b, fakePay
 	return nil
 }
 
-type prefixConn struct {
-	net.Conn
-	prefix []byte
-}
-
-func (c *prefixConn) Read(p []byte) (int, error) {
-	if len(c.prefix) > 0 {
-		n := copy(p, c.prefix)
-		c.prefix = c.prefix[n:]
-		return n, nil
-	}
-	return c.Conn.Read(p)
-}
-
-func (c *prefixConn) WriteTo(w io.Writer) (int64, error) {
-	var written int64
-	if len(c.prefix) > 0 {
-		n, err := w.Write(c.prefix)
-		written += int64(n)
-		c.prefix = c.prefix[n:]
-		if err != nil {
-			return written, err
-		}
-	}
-	n, err := io.Copy(w, c.Conn)
-	return written + n, err
-}
-
-func (c *prefixConn) ReadFrom(r io.Reader) (int64, error) {
-	return io.Copy(c.Conn, r)
-}
-
-func (c *prefixConn) SyscallConn() (syscall.RawConn, error) {
-	sc, ok := c.Conn.(syscall.Conn)
-	if !ok {
-		return nil, errors.New("underlying connection does not support SyscallConn")
-	}
-	return sc.SyscallConn()
-}
-
-func (c *prefixConn) SetNoDelay(noDelay bool) error {
-	if nd, ok := c.Conn.(interface{ SetNoDelay(bool) error }); ok {
-		return nd.SetNoDelay(noDelay)
-	}
-	return nil
-}
-
 func isTLSFatalHandshakeAlert(b []byte) bool {
 	// Plaintext TLS Fatal Alert: handshake_failure (40), illegal_parameter (47), decode_error (50), protocol_version (70).
 	if len(b) < 7 || b[0] != 0x15 || b[1] != 0x03 || b[3] != 0x00 || b[4] != 0x02 || b[5] != 0x02 {
@@ -1010,7 +966,7 @@ func dialWithBadFakeRetry(
 			continue
 		}
 		if n > 0 {
-			conn = &prefixConn{Conn: conn, prefix: append([]byte(nil), peek[:n]...)}
+			conn = netutil.NewPrefixConn(conn, bytes.Clone(peek[:n]))
 		}
 		if readErr != nil && n == 0 {
 			conn.Close()

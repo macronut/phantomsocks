@@ -345,6 +345,24 @@ func TestSendMagicPacketRaceSkipsSleep(t *testing.T) {
 	}
 }
 
+func TestSendMagicPacketIPv6ExtHeaderMSS(t *testing.T) {
+	backend := &recordingBackend{stubBackend: stubBackend{injection: true}}
+	connInfo := &packet.ConnectionInfo{}
+	sender := packet.NewBackendSender(backend, connInfo)
+
+	payload := bytes.Repeat([]byte("A"), 1300)
+	if err := sendMagicPacket(sender, payload, config.TCPHintIPv6AH|config.TCPHintRace, 64, 1, 0); err != nil {
+		t.Fatalf("sendMagicPacket(ipv6-ah): %v", err)
+	}
+	// Default safeMSS(0) is 1220; AH header is 24 bytes -> chunk size 1196, remainder 104.
+	if len(backend.magicCalls) != 2 {
+		t.Fatalf("ModifyAndSendPacket calls = %d, want 2", len(backend.magicCalls))
+	}
+	if len(backend.magicCalls[0].payload) != 1196 || len(backend.magicCalls[1].payload) != 104 {
+		t.Fatalf("chunk sizes = [%d, %d], want [1196, 104]", len(backend.magicCalls[0].payload), len(backend.magicCalls[1].payload))
+	}
+}
+
 func TestWriteUserspacePayloadRandFlowToggle(t *testing.T) {
 	origSend := sendWithOption
 	origFlow := setIPv6AutoFlowLabel

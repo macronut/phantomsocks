@@ -89,12 +89,12 @@ func resolveRedirectTarget(addr *net.TCPAddr, domain string) (string, *config.Ou
 
 	if domain == "" {
 		if index, ok := dns.ParseFakeIPIndex(addr.IP); ok {
-			name, ob, valid := config.GetDNSLie(index)
+			name, lieOutbound, valid := config.GetDNSLie(index)
 			if !valid {
 				slog.Warn("fake IP index out of range", "index", index, "ip", addr.IP)
 				return "", nil, false
 			}
-			domain, outbound = name, ob
+			domain, outbound = name, lieOutbound
 			addr.IP = nil
 		}
 	}

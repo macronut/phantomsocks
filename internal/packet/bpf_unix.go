@@ -208,6 +208,9 @@ func monitorBPFDevice(device string) {
 	slog.Info("BPF monitoring device", "device", device, "dlt", dlt, "buflen", bufLen, "writable", canWrite)
 
 	buf := make([]byte, bufLen)
+	const maxBPFErrs = 64
+	consecutiveErrs := 0
+	backoff := 10 * time.Millisecond
 	for {
 		n, err := unix.Read(fd, buf)
 		if err != nil {
@@ -215,11 +218,20 @@ func monitorBPFDevice(device string) {
 				continue
 			}
 			slog.Error("BPF read failed", "device", device, "err", err)
-			if errors.Is(err, unix.EBADF) || errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENETDOWN) {
+			if errors.Is(err, unix.EBADF) || errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENETDOWN) ||
+				errors.Is(err, unix.ENODEV) || errors.Is(err, unix.EIO) || errors.Is(err, unix.EINVAL) {
 				return
 			}
+			consecutiveErrs++
+			if consecutiveErrs >= maxBPFErrs {
+				return
+			}
+			time.Sleep(backoff)
+			backoff = min(backoff*2, 500*time.Millisecond)
 			continue
 		}
+		consecutiveErrs = 0
+		backoff = 10 * time.Millisecond
 
 		parseBPFBuffer(buf[:n], func(frame []byte) {
 			handleCapturedBPFFrame(dlt, frame, writeFrame, sendDuplicateSYN)

@@ -475,3 +475,53 @@ func TestHTTPConnectConsumesFullHeaders(t *testing.T) {
 	}
 	_ = cSide.Close()
 }
+
+type deadlineTrackingConn struct {
+	net.Conn
+	mu       sync.Mutex
+	deadline time.Time
+}
+
+func (c *deadlineTrackingConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadline = t
+	c.mu.Unlock()
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *deadlineTrackingConn) lastReadDeadline() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline
+}
+
+func TestServeKeepsReadDeadlineForInlineBody(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	tracked := &deadlineTrackingConn{Conn: serverConn}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Serve(tracked)
+	}()
+
+	req := "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 64\r\n\r\n"
+	if _, err := clientConn.Write([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Give Serve a moment to parse headers and enter io.ReadAll(req.Body).
+	time.Sleep(50 * time.Millisecond)
+	if deadline := tracked.lastReadDeadline(); deadline.IsZero() {
+		t.Fatal("Serve cleared read deadline before reading inline HTTP body")
+	}
+
+	// Closing the client unblocks io.ReadAll so Serve exits promptly.
+	_ = clientConn.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not exit after client closed")
+	}
+}

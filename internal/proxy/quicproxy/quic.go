@@ -190,7 +190,7 @@ func Serve(address string) {
 		}
 
 		slog.Info("QUIC", "client", clientAddr, "sni", sni)
-		go func(addr netip.AddrPort, host string, ob *config.Outbound, initDgrams [][]byte, sess *quicSession) {
+		go func(addr netip.AddrPort, host string, outbound *config.Outbound, initDgrams [][]byte, sess *quicSession) {
 			cleanup := func() {
 				sess.mu.Lock()
 				sess.closed = true
@@ -203,7 +203,7 @@ func Serve(address string) {
 				connLock.Unlock()
 			}
 
-			remoteConn, dialErr := proxy.DialUDPWithDeadline(ob, host, 443, time.Now().Add(quicSetupTimeout))
+			remoteConn, dialErr := proxy.DialUDPWithDeadline(outbound, host, 443, time.Now().Add(quicSetupTimeout))
 			<-dialSem
 			if dialErr != nil {
 				slog.Error("QUIC dial failed", "sni", host, "err", dialErr)
@@ -211,7 +211,7 @@ func Serve(address string) {
 				return
 			}
 
-			sess.UDPSession = proxy.NewUDPSession(remoteConn, ob)
+			sess.UDPSession = proxy.NewUDPSession(remoteConn, outbound)
 			if err := sess.WriteZeroPadding(); err != nil {
 				slog.Error("QUIC zero write failed", "sni", host, "err", err)
 				remoteConn.Close()

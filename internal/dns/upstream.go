@@ -302,6 +302,7 @@ func (u *Upstream) getPooledTLSConn() net.Conn {
 	for len(u.tlsPool) > 0 {
 		last := len(u.tlsPool) - 1
 		entry := u.tlsPool[last]
+		u.tlsPool[last] = pooledTLSConn{}
 		u.tlsPool = u.tlsPool[:last]
 		if now.Sub(entry.idleSince) <= dotIdleTimeout {
 			return entry.conn

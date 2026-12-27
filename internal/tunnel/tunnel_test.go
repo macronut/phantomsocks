@@ -683,6 +683,63 @@ func TestTunnelTCPAndUDPInjection(t *testing.T) {
 		}
 	})
 
+	checkIPv6Ext := func(name string, hint uint32, wantNext uint8, wantExt int, verifySeg func(ext []byte, seg header.TCP)) {
+		t.Helper()
+		pkts, err := ts.buildModifiedTCPPackets([]byte("fake-payload-123"), hint, 0)
+		if err != nil || len(pkts) != 1 {
+			t.Fatalf("%s: buildModifiedTCPPackets = (%d, %v), want (1, nil)", name, len(pkts), err)
+		}
+		raw := pkts[0]
+		ip := header.IPv6(raw)
+		if ip.NextHeader() != wantNext {
+			t.Fatalf("%s: IPv6 NextHeader = %d, want %d", name, ip.NextHeader(), wantNext)
+		}
+		if int(ip.PayloadLength()) != len(raw)-header.IPv6MinimumSize {
+			t.Fatalf("%s: IPv6 PayloadLength = %d, want %d", name, ip.PayloadLength(), len(raw)-header.IPv6MinimumSize)
+		}
+		ext := raw[header.IPv6MinimumSize : header.IPv6MinimumSize+wantExt]
+		seg := header.TCP(raw[header.IPv6MinimumSize+wantExt:])
+		pseudo := header.PseudoHeaderChecksum(header.TCPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(len(seg)))
+		if checksum.Checksum(seg, pseudo) != 0xFFFF {
+			t.Fatalf("%s: expected valid TCP checksum", name)
+		}
+		if verifySeg != nil {
+			verifySeg(ext, seg)
+		}
+	}
+	checkIPv6Ext("ipv6-ah", packet.TCPHintIPv6AH, 51, 24, func(ext []byte, _ header.TCP) {
+		if ext[0] != 6 || ext[1] != 4 {
+			t.Fatalf("unexpected AH header: %x", ext)
+		}
+	})
+	checkIPv6Ext("ipv6-destopt", packet.TCPHintIPv6DestOpt, 60, 8, func(ext []byte, _ header.TCP) {
+		if !bytes.Equal(ext, []byte{6, 0, 0x41, 4, 0, 0, 0, 0}) {
+			t.Fatalf("unexpected DestOpt header: %x", ext)
+		}
+	})
+	checkIPv6Ext("ipv6-padn", packet.TCPHintIPv6PadN, 60, 8, func(ext []byte, _ header.TCP) {
+		if !bytes.Equal(ext, []byte{6, 0, 0x01, 4, 1, 0, 0, 0}) {
+			t.Fatalf("unexpected PadN header: %x", ext)
+		}
+	})
+	checkIPv6Ext("ipv6-destopt+ah", packet.TCPHintIPv6DestOpt|packet.TCPHintIPv6AH, 60, 32, func(ext []byte, _ header.TCP) {
+		if ext[0] != 51 || ext[8] != 6 || ext[9] != 4 {
+			t.Fatalf("unexpected DestOpt+AH chain: %x", ext)
+		}
+	})
+	checkIPv6Ext("ipv6-ah+badopt", packet.TCPHintIPv6AH|packet.TCPHintBadOpt, 51, 24, func(_ []byte, seg header.TCP) {
+		opts := seg.Options()
+		if len(opts) != 40 || !bytes.Equal(opts[36:], []byte{253, 255, 0, 0}) {
+			t.Fatalf("unexpected badopt options: %x", opts)
+		}
+	})
+	checkIPv6Ext("ipv6-destopt+w-md5", packet.TCPHintIPv6DestOpt|packet.TCPHintWMD5, 60, 8, func(_ []byte, seg header.TCP) {
+		opts := seg.Options()
+		if len(opts) != 20 || opts[2] != 19 || opts[3] != 18 {
+			t.Fatalf("unexpected MD5 options: %x", opts)
+		}
+	})
+
 	// Inject a HopLimit=2 fake payload (dropped by linkA before stackB), then send real payload.
 	if err := sender.SendModifiedPacket([]byte("POISON_DATA_XXXX"), packet.TCPHintTTL, 2, 1); err != nil {
 		t.Fatalf("SendModifiedPacket: %v", err)

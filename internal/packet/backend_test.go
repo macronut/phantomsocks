@@ -1,6 +1,8 @@
 package packet
 
 import (
+	"bytes"
+	"encoding/binary"
 	"net"
 	"runtime"
 	"testing"
@@ -89,6 +91,35 @@ func TestCurrentBackend(t *testing.T) {
 	if _, ok := hints["rand-flow"]; ok != wantRandFlow {
 		t.Fatalf("%s/%s backend rand-flow support = %v, want %v", runtime.GOOS, b.Name(), ok, wantRandFlow)
 	}
+
+	ipv6FakeNames := []struct {
+		name string
+		bit  uint32
+	}{
+		{"ipv6-ah", TCPHintIPv6AH},
+		{"ipv6-destopt", TCPHintIPv6DestOpt},
+		{"ipv6-padn", TCPHintIPv6PadN},
+	}
+	for _, tc := range ipv6FakeNames {
+		if allHints[tc.name].TCP != tc.bit || allHints[tc.name].IP != 0 {
+			t.Fatalf("allHints[%q] = %+v, want TCP=%#x IP=0", tc.name, allHints[tc.name], tc.bit)
+		}
+		if TunnelHints()[tc.name].TCP != tc.bit {
+			t.Fatalf("TunnelHints() missing %q", tc.name)
+		}
+		if ConnectIPHints()[tc.name].TCP != tc.bit {
+			t.Fatalf("ConnectIPHints() missing %q", tc.name)
+		}
+		if _, ok := ProxyDeviceHints()[tc.name]; ok {
+			t.Fatalf("ProxyDeviceHints() must not include %q", tc.name)
+		}
+		if _, ok := hints[tc.name]; ok != b.SupportsInjection() {
+			t.Fatalf("%s backend %q support = %v, want %v", b.Name(), tc.name, ok, b.SupportsInjection())
+		}
+		if TCPHintFake&tc.bit == 0 || TCPHintInject&tc.bit == 0 || TCPHintModify&tc.bit == 0 {
+			t.Fatalf("%q bit %#x must be included in TCPHintFake, TCPHintInject, and TCPHintModify", tc.name, tc.bit)
+		}
+	}
 }
 
 func TestEnsureFastOpenNonTCPAndTFOInjected(t *testing.T) {
@@ -176,5 +207,60 @@ func TestRandFlowTrackerAndHelpers(t *testing.T) {
 			t.Fatalf("adjacent NextFlowLabel() repeated %#x", fl)
 		}
 		prev = fl
+	}
+}
+
+func TestBuildIPv6FakeExtHeader(t *testing.T) {
+	if next, ext := BuildIPv6FakeExtHeader(TCPHintNone); next != ipProtoTCP || len(ext) != 0 || IPv6FakeExtHeaderLen(TCPHintNone) != 0 {
+		t.Fatalf("none: next=%d len=%d want next=6 len=0", next, len(ext))
+	}
+
+	// Single ipv6-ah: 24 bytes, NextHeader=6, PayloadLen=4, Reserved=0, SPI>=256, Seq=1.
+	if next, ext := BuildIPv6FakeExtHeader(TCPHintIPv6AH); next != ipProtoAH || len(ext) != ipv6AHLen || IPv6FakeExtHeaderLen(TCPHintIPv6AH) != ipv6AHLen {
+		t.Fatalf("ipv6-ah: next=%d len=%d", next, len(ext))
+	} else {
+		spi := binary.BigEndian.Uint32(ext[4:8])
+		seq := binary.BigEndian.Uint32(ext[8:12])
+		if ext[0] != ipProtoTCP || ext[1] != 4 || ext[2] != 0 || ext[3] != 0 || spi < 256 || seq != 1 {
+			t.Fatalf("ipv6-ah malformed header: %x (spi=%d seq=%d)", ext, spi, seq)
+		}
+	}
+
+	// Single ipv6-destopt: 8 bytes, unknown 01 TLV (0x41).
+	wantDestOpt := []byte{ipProtoTCP, 0x00, 0x41, 0x04, 0x00, 0x00, 0x00, 0x00}
+	if next, ext := BuildIPv6FakeExtHeader(TCPHintIPv6DestOpt); next != ipProtoDestOpt || !bytes.Equal(ext, wantDestOpt) || IPv6FakeExtHeaderLen(TCPHintIPv6DestOpt) != ipv6DestOptLen {
+		t.Fatalf("ipv6-destopt: next=%d ext=%x, want next=60 ext=%x", next, ext, wantDestOpt)
+	}
+
+	// Single ipv6-padn: 8 bytes, non-zero PadN (0x01).
+	wantPadN := []byte{ipProtoTCP, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x00}
+	if next, ext := BuildIPv6FakeExtHeader(TCPHintIPv6PadN); next != ipProtoDestOpt || !bytes.Equal(ext, wantPadN) || IPv6FakeExtHeaderLen(TCPHintIPv6PadN) != ipv6DestOptLen {
+		t.Fatalf("ipv6-padn: next=%d ext=%x, want next=60 ext=%x", next, ext, wantPadN)
+	}
+
+	// Combined ipv6-destopt + ipv6-padn: still 8 bytes.
+	wantBothDest := []byte{ipProtoTCP, 0x00, 0x41, 0x00, 0x01, 0x02, 0x01, 0x00}
+	if next, ext := BuildIPv6FakeExtHeader(TCPHintIPv6DestOpt | TCPHintIPv6PadN); next != ipProtoDestOpt || !bytes.Equal(ext, wantBothDest) || IPv6FakeExtHeaderLen(TCPHintIPv6DestOpt|TCPHintIPv6PadN) != ipv6DestOptLen {
+		t.Fatalf("destopt+padn: next=%d ext=%x, want next=60 ext=%x", next, ext, wantBothDest)
+	}
+
+	// Combined ipv6-destopt + ipv6-ah: RFC 8200 order DestOpt(60) -> AH(51) -> TCP(6), 32 bytes.
+	combo := TCPHintIPv6DestOpt | TCPHintIPv6AH
+	if next, ext := BuildIPv6FakeExtHeader(combo); next != ipProtoDestOpt || len(ext) != ipv6DestOptLen+ipv6AHLen || IPv6FakeExtHeaderLen(combo) != ipv6DestOptLen+ipv6AHLen {
+		t.Fatalf("destopt+ah: next=%d len=%d", next, len(ext))
+	} else {
+		if ext[0] != ipProtoAH || ext[8] != ipProtoTCP || ext[9] != 4 || binary.BigEndian.Uint32(ext[12:16]) < 256 {
+			t.Fatalf("destopt+ah invalid chain: %x", ext)
+		}
+	}
+
+	// Combined ipv6-padn + ipv6-ah: DestOpt(60, non-zero PadN) -> AH(51) -> TCP(6), 32 bytes.
+	comboPad := TCPHintIPv6PadN | TCPHintIPv6AH
+	if next, ext := BuildIPv6FakeExtHeader(comboPad); next != ipProtoDestOpt || len(ext) != ipv6DestOptLen+ipv6AHLen || IPv6FakeExtHeaderLen(comboPad) != ipv6DestOptLen+ipv6AHLen {
+		t.Fatalf("padn+ah: next=%d len=%d", next, len(ext))
+	} else {
+		if ext[0] != ipProtoAH || ext[2] != 0x01 || ext[4] != 0x01 || ext[8] != ipProtoTCP {
+			t.Fatalf("padn+ah invalid chain: %x", ext)
+		}
 	}
 }

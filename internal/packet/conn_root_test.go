@@ -4,6 +4,7 @@ package packet
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"testing"
 
@@ -100,5 +101,116 @@ func TestBuildModifiedTCPAndHints(t *testing.T) {
 	}
 	if gotSum := computeTCPChecksum(info.IP, tcpBytes); gotSum != 0 {
 		t.Fatalf("expected valid TCP checksum (residual 0), got %#04x", gotSum)
+	}
+}
+
+func TestSerializeIPv6FakeExtHeaders(t *testing.T) {
+	ip6 := &layers.IPv6{
+		Version:    6,
+		NextHeader: layers.IPProtocolTCP,
+		HopLimit:   64,
+		SrcIP:      net.ParseIP("2001:db8::1"),
+		DstIP:      net.ParseIP("2001:db8::2"),
+	}
+	info := &ConnectionInfo{
+		IP: ip6,
+		TCP: layers.TCP{
+			SrcPort: 12345,
+			DstPort: 443,
+			Seq:     1000,
+			Ack:     2000,
+			Window:  32768,
+			Options: []layers.TCPOption{
+				{OptionType: layers.TCPOptionKindTimestamps, OptionLength: 8, OptionData: []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+			},
+		},
+	}
+	eth := &layers.Ethernet{
+		SrcMAC:       net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+		DstMAC:       net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x02},
+		EthernetType: layers.EthernetTypeIPv6,
+	}
+
+	cases := []struct {
+		name      string
+		link      *layers.Ethernet
+		hint      uint32
+		wantNext  uint8
+		wantExt   int
+		wantBad   bool
+		wantNoSum bool
+	}{
+		{"ipv6-ah", nil, TCPHintIPv6AH, ipProtoAH, 24, false, false},
+		{"ipv6-destopt", nil, TCPHintIPv6DestOpt, ipProtoDestOpt, 8, false, false},
+		{"ipv6-padn", nil, TCPHintIPv6PadN, ipProtoDestOpt, 8, false, false},
+		{"ipv6-ah+badopt", nil, TCPHintIPv6AH | TCPHintBadOpt, ipProtoAH, 24, true, false},
+		{"ipv6-ah+w-csum", nil, TCPHintIPv6AH | TCPHintWCSUM, ipProtoAH, 24, false, true},
+		{"eth+destopt+ah", eth, TCPHintIPv6DestOpt | TCPHintIPv6AH, ipProtoDestOpt, 32, false, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tcpLayer := buildModifiedTCP(info, tc.hint, false)
+			payload, opts := applyTCPHints(tcpLayer, []byte("hello"), tc.hint)
+			raw := serializePacketLayers(tc.link, info.IP, tcpLayer, payload, tc.hint, 64, opts)
+
+			// info.IP.NextHeader must never be mutated in place.
+			if ip6.NextHeader != layers.IPProtocolTCP {
+				t.Fatalf("ip6.NextHeader mutated to %d, want %d", ip6.NextHeader, layers.IPProtocolTCP)
+			}
+
+			ipStart := 0
+			if tc.link != nil {
+				ipStart = 14
+			}
+			if raw[ipStart+6] != tc.wantNext {
+				t.Fatalf("IPv6 NextHeader = %d, want %d", raw[ipStart+6], tc.wantNext)
+			}
+			gotPayloadLen := int(binary.BigEndian.Uint16(raw[ipStart+4 : ipStart+6]))
+			wantPayloadLen := len(raw) - (ipStart + 40)
+			if gotPayloadLen != wantPayloadLen {
+				t.Fatalf("IPv6 PayloadLength = %d, want %d", gotPayloadLen, wantPayloadLen)
+			}
+
+			tcpStart := ipStart + 40 + tc.wantExt
+			tcpBytes := raw[tcpStart:]
+			if tc.wantExt == 32 && raw[ipStart+40] != ipProtoAH {
+				t.Fatalf("DestOpt next header = %d, want %d", raw[ipStart+40], ipProtoAH)
+			}
+			if tc.wantBad {
+				hdrLen := int(tcpBytes[12]>>4) * 4
+				if hdrLen != 60 || !bytes.Equal(tcpBytes[hdrLen-4:hdrLen], []byte{253, 255, 0, 0}) {
+					t.Fatalf("expected badopt at TCP offset %d, got hdrLen=%d tail=%x", tcpStart, hdrLen, tcpBytes[hdrLen-4:hdrLen])
+				}
+			}
+			residual := computeTCPChecksum(info.IP, tcpBytes)
+			if tc.wantNoSum && residual == 0 {
+				t.Fatalf("expected invalid TCP checksum for w-csum, got residual 0")
+			}
+			if !tc.wantNoSum && residual != 0 {
+				t.Fatalf("expected valid TCP checksum (residual 0), got %#04x", residual)
+			}
+		})
+	}
+}
+
+func TestShouldSkipIPv6OnlyFake(t *testing.T) {
+	ip4 := &layers.IPv4{Version: 4, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(192, 0, 2, 1), DstIP: net.IPv4(198, 51, 100, 2)}
+	ip6 := &layers.IPv6{Version: 6, NextHeader: layers.IPProtocolTCP, SrcIP: net.ParseIP("2001:db8::1"), DstIP: net.ParseIP("2001:db8::2")}
+
+	if !shouldSkipIPv6OnlyFake(ip4, TCPHintIPv6AH) {
+		t.Fatal("expected IPv4 + ipv6-ah to be skipped")
+	}
+	if !shouldSkipIPv6OnlyFake(ip4, TCPHintIPv6DestOpt|TCPHintIPv6PadN) {
+		t.Fatal("expected IPv4 + ipv6-destopt|ipv6-padn to be skipped")
+	}
+	if shouldSkipIPv6OnlyFake(ip4, TCPHintIPv6AH|TCPHintTTL) {
+		t.Fatal("expected IPv4 + ipv6-ah|ttl NOT to be skipped")
+	}
+	if shouldSkipIPv6OnlyFake(ip4, TCPHintNone) {
+		t.Fatal("expected IPv4 + none NOT to be skipped")
+	}
+	if shouldSkipIPv6OnlyFake(ip6, TCPHintIPv6AH) {
+		t.Fatal("expected IPv6 + ipv6-ah NOT to be skipped")
 	}
 }

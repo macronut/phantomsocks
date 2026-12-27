@@ -11,21 +11,92 @@ import (
 	"syscall"
 )
 
-func copyConn(dst, src net.Conn) error {
-	// Let io.Copy use ReaderFrom/WriterTo (e.g. Linux splice(2) on *net.TCPConn) when available;
-	// otherwise reuse a pooled 32 KiB buffer to avoid per-connection allocations.
+// Copy transfers data from src to dst, preserving ReaderFrom/WriterTo zero-copy
+// paths (such as splice(2) on *net.TCPConn) and otherwise reusing copyBufPool.
+func Copy(dst io.Writer, src io.Reader) (int64, error) {
 	if _, ok := dst.(io.ReaderFrom); ok {
-		_, err := io.Copy(dst, src)
-		return err
+		return io.Copy(dst, src)
 	}
 	if _, ok := src.(io.WriterTo); ok {
-		_, err := io.Copy(dst, src)
-		return err
+		return io.Copy(dst, src)
 	}
 	bufPtr := GetCopyBuf()
 	defer PutCopyBuf(bufPtr)
-	_, err := io.CopyBuffer(dst, src, *bufPtr)
+	return io.CopyBuffer(dst, src, *bufPtr)
+}
+
+func copyConn(dst, src net.Conn) error {
+	_, err := Copy(dst, src)
 	return err
+}
+
+// PrefixConn replays unread prefix bytes before delegating reads to Conn,
+// releasing the prefix backing slice once drained and reusing copyBufPool.
+type PrefixConn struct {
+	net.Conn
+	prefix []byte
+}
+
+// NewPrefixConn wraps conn so prefix is read before bytes from conn.
+func NewPrefixConn(conn net.Conn, prefix []byte) net.Conn {
+	if len(prefix) == 0 {
+		return conn
+	}
+	return &PrefixConn{Conn: conn, prefix: prefix}
+}
+
+func (c *PrefixConn) consume(n int) {
+	c.prefix = c.prefix[n:]
+	if len(c.prefix) == 0 {
+		c.prefix = nil
+	}
+}
+
+// Read returns buffered prefix bytes before reading from the underlying connection.
+func (c *PrefixConn) Read(p []byte) (int, error) {
+	if len(c.prefix) > 0 {
+		n := copy(p, c.prefix)
+		c.consume(n)
+		return n, nil
+	}
+	return c.Conn.Read(p)
+}
+
+// WriteTo writes any remaining prefix bytes, then copies from Conn via Copy.
+func (c *PrefixConn) WriteTo(w io.Writer) (int64, error) {
+	var written int64
+	if len(c.prefix) > 0 {
+		n, err := w.Write(c.prefix)
+		written += int64(n)
+		c.consume(n)
+		if err != nil {
+			return written, err
+		}
+	}
+	n, err := Copy(w, c.Conn)
+	return written + n, err
+}
+
+// ReadFrom copies from r into Conn via Copy.
+func (c *PrefixConn) ReadFrom(r io.Reader) (int64, error) {
+	return Copy(c.Conn, r)
+}
+
+// SyscallConn forwards raw socket access to the underlying connection if supported.
+func (c *PrefixConn) SyscallConn() (syscall.RawConn, error) {
+	sc, ok := c.Conn.(syscall.Conn)
+	if !ok {
+		return nil, errors.New("underlying connection does not support SyscallConn")
+	}
+	return sc.SyscallConn()
+}
+
+// SetNoDelay forwards TCP_NODELAY configuration to the underlying connection if supported.
+func (c *PrefixConn) SetNoDelay(noDelay bool) error {
+	if nd, ok := c.Conn.(interface{ SetNoDelay(bool) error }); ok {
+		return nd.SetNoDelay(noDelay)
+	}
+	return nil
 }
 
 // Relay copies data bidirectionally between left and right until either side finishes.

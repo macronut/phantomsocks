@@ -27,6 +27,12 @@ func (conn *testConn) SetReadDeadline(time.Time) error  { return nil }
 func (conn *testConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestServeTCPShortRequest(t *testing.T) {
+	var scratch [2048]byte
+	for _, wire := range [][]byte{{0, 0}, {0, 5, 1, 2, 3, 4, 5}, {0, 11}} {
+		if _, err := readTCPDNSMessage(bytes.NewReader(wire), scratch[:]); err == nil {
+			t.Fatalf("expected readTCPDNSMessage to reject short frame %x", wire)
+		}
+	}
 	conn := &testConn{Reader: bytes.NewReader([]byte{0, 0})}
 	ServeTCP(conn)
 }

@@ -18,6 +18,9 @@ func (rawBackend) Hints() map[string]Hints { return rawHintMap }
 func (rawBackend) SupportsInjection() bool { return true }
 
 func (rawBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []byte, hint uint32, ttl uint8, count int) error {
+	if shouldSkipIPv6OnlyFake(connInfo.IP, hint) {
+		return nil
+	}
 	tcpLayer := buildModifiedTCP(connInfo, hint, len(connInfo.TCP.Options) > 0)
 	payload, options := applyTCPHints(tcpLayer, payload, hint)
 	if connInfo.sendLink != nil {

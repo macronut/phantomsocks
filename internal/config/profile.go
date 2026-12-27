@@ -22,10 +22,12 @@ const maxProfileLineBytes = 1024 * 1024
 // ValidateProfile checks profile syntax against currently configured outbounds
 // (or any syntactically valid section name when no outbounds are configured yet).
 func ValidateProfile(content string) error {
-	var names []string
+	runtimeMu.RLock()
+	names := make([]string, 0, len(outboundsMap))
 	for name := range outboundsMap {
 		names = append(names, name)
 	}
+	runtimeMu.RUnlock()
 	return ValidateProfileWithOutbounds(content, names)
 }
 
@@ -145,7 +147,7 @@ func LoadProfile(filename string) error {
 
 	scanner := bufio.NewScanner(conf)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxProfileLineBytes)
-	currentOutbound := DefaultOutbound
+	currentOutbound := GetDefaultOutbound()
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -172,7 +174,7 @@ func LoadProfile(filename string) error {
 			continue
 		}
 		if section, ok := strings.CutPrefix(key, "["); ok {
-			if outbound, ok := outboundsMap[strings.TrimSuffix(section, "]")]; ok {
+			if outbound := GetOutboundByName(strings.TrimSuffix(section, "]")); outbound != nil {
 				currentOutbound = outbound
 				slog.Debug("profile outbound", "section", key, "outbound", currentOutbound)
 			} else {
@@ -180,7 +182,7 @@ func LoadProfile(filename string) error {
 			}
 			continue
 		}
-		addProfileRoute(staged, key, currentOutbound)
+		addProfileRouteEntry(staged, key, currentOutbound, false)
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -188,6 +190,9 @@ func LoadProfile(filename string) error {
 		return err
 	}
 
+	slices.SortFunc(staged.longIPv6Bits, func(a, b int) int {
+		return cmp.Compare(b, a)
+	})
 	slices.SortStableFunc(staged.IPv4Ranges, func(a, b ipv4Range) int {
 		return cmp.Compare(a.start, b.start)
 	})
@@ -313,41 +318,52 @@ func addProfileRecords(p *Profile, key, val string, currentOutbound *Outbound) {
 }
 
 func addProfileRoute(p *Profile, key string, currentOutbound *Outbound) {
-	if addr, err := net.ResolveTCPAddr("tcp", key); err == nil {
-		p.setDomain(addr.String(), currentOutbound)
-		return
+	addProfileRouteEntry(p, key, currentOutbound, true)
+}
+
+func addProfileRouteEntry(p *Profile, key string, currentOutbound *Outbound, sortBits bool) {
+	if strings.IndexByte(key, '/') >= 0 {
+		if prefix, err := netip.ParsePrefix(key); err == nil {
+			if prefix.Addr().Is4() {
+				length := uint32(1) << (32 - prefix.Bits())
+				start := binary.BigEndian.Uint32(prefix.Masked().Addr().AsSlice())
+				p.IPv4Ranges = append(
+					p.IPv4Ranges,
+					ipv4Range{start: start, end: start + length, outbound: currentOutbound},
+				)
+			} else if prefix.Addr().Is6() {
+				// The fast range index below only stores the upper 64 bits.
+				if bits := prefix.Bits(); bits > 64 {
+					if p.longIPv6 == nil {
+						p.longIPv6 = make(map[netip.Prefix]*Outbound)
+					}
+					p.longIPv6[prefix.Masked()] = currentOutbound
+					if !slices.Contains(p.longIPv6Bits, bits) {
+						p.longIPv6Bits = append(p.longIPv6Bits, bits)
+						if sortBits {
+							slices.SortFunc(p.longIPv6Bits, func(a, b int) int {
+								return cmp.Compare(b, a)
+							})
+						}
+					}
+					return
+				}
+				length := uint64(1) << (64 - prefix.Bits())
+				start := binary.BigEndian.Uint64(prefix.Masked().Addr().AsSlice()[:16])
+				p.IPv6Ranges = append(
+					p.IPv6Ranges,
+					ipv6Range{start: start, end: start + length, outbound: currentOutbound},
+				)
+			}
+			return
+		}
 	}
 
-	if prefix, err := netip.ParsePrefix(key); err == nil {
-		if prefix.Addr().Is4() {
-			length := uint32(1) << (32 - prefix.Bits())
-			start := binary.BigEndian.Uint32(prefix.Masked().Addr().AsSlice())
-			p.IPv4Ranges = append(
-				p.IPv4Ranges,
-				ipv4Range{start: start, end: start + length, outbound: currentOutbound},
-			)
-		} else if prefix.Addr().Is6() {
-			// The fast range index below only stores the upper 64 bits.
-			if bits := prefix.Bits(); bits > 64 {
-				if p.longIPv6 == nil {
-					p.longIPv6 = make(map[netip.Prefix]*Outbound)
-				}
-				p.longIPv6[prefix.Masked()] = currentOutbound
-				if !slices.Contains(p.longIPv6Bits, bits) {
-					p.longIPv6Bits = append(p.longIPv6Bits, bits)
-					slices.Sort(p.longIPv6Bits)
-					slices.Reverse(p.longIPv6Bits)
-				}
-				return
-			}
-			length := uint64(1) << (64 - prefix.Bits())
-			start := binary.BigEndian.Uint64(prefix.Masked().Addr().AsSlice()[:16])
-			p.IPv6Ranges = append(
-				p.IPv6Ranges,
-				ipv6Range{start: start, end: start + length, outbound: currentOutbound},
-			)
+	if strings.IndexByte(key, ':') >= 0 {
+		if addr, err := net.ResolveTCPAddr("tcp", key); err == nil {
+			p.setDomain(addr.String(), currentOutbound)
+			return
 		}
-		return
 	}
 
 	if ip := net.ParseIP(key); ip != nil {

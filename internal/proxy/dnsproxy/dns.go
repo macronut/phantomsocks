@@ -63,7 +63,7 @@ func readTCPDNSMessage(r io.Reader, scratch []byte) ([]byte, error) {
 		return nil, err
 	}
 	msgLen := int(binary.BigEndian.Uint16(scratch[:2]))
-	if msgLen == 0 {
+	if msgLen < 12 {
 		return nil, io.ErrUnexpectedEOF
 	}
 	if msgLen <= dnsMaxTCPMsgLength {
@@ -109,9 +109,11 @@ func ServeTCP(client net.Conn) {
 			return
 		}
 		_, response := resolver.NSRequest(request, true)
+		_ = client.SetWriteDeadline(time.Now().Add(dnsTCPIdleTimeout))
 		if err := writeTCPDNSMessage(client, response, data[:]); err != nil {
 			return
 		}
+		_ = client.SetWriteDeadline(time.Time{})
 	}
 }
 

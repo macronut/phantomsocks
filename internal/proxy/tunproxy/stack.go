@@ -570,11 +570,11 @@ func udpAllowed(outbound *config.Outbound, data []byte) bool {
 func defaultUDPTarget(dstAddr *net.UDPAddr) (string, *config.Outbound) {
 	ip := dstAddr.IP
 	if index, ok := dns.ParseFakeIPIndex(ip); ok {
-		name, ob, valid := config.GetDNSLie(index)
+		name, outbound, valid := config.GetDNSLie(index)
 		if !valid {
 			return "", nil
 		}
-		return name, ob
+		return name, outbound
 	}
 
 	host := ip.String()

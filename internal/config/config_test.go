@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/macronut/phantomsocks/internal/dns"
@@ -883,5 +884,71 @@ func TestGetOutboundByIPExclusiveEnd(t *testing.T) {
 	}
 	if got := p.GetOutboundByIP([]byte{192, 0, 3, 0}); got == ob {
 		t.Fatal("192.0.3.0 (exclusive end) must not match 192.0.2.0/24")
+	}
+}
+
+func TestCloseOutboundsKeepsClosersAndApplyIsAtomic(t *testing.T) {
+	prevProfile := DefaultProfile
+	prevDefault := DefaultOutbound
+	prevOutbounds := outboundsMap
+	prevDNS := dnsMap
+	runtimeMu.Lock()
+	prevClosers := outboundClose
+	outboundClose = nil
+	runtimeMu.Unlock()
+	t.Cleanup(func() {
+		runtimeMu.Lock()
+		DefaultOutbound = prevDefault
+		outboundsMap = prevOutbounds
+		dnsMap = prevDNS
+		outboundClose = prevClosers
+		runtimeMu.Unlock()
+		DefaultProfile = prevProfile
+	})
+
+	var calls atomic.Int32
+	RegisterOutboundCloser(func() { calls.Add(1) })
+	CloseOutbounds()
+	CloseOutbounds()
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected closer hook to run twice across CloseOutbounds calls, got %d", got)
+	}
+
+	dnsConfigs := []DNSConfig{{Name: "local", Address: "127.0.0.1:53"}}
+	outboundConfigs := []OutboundConfig{{Name: "default", Protocol: "direct"}}
+	Apply(dnsConfigs, outboundConfigs)
+	if GetDefaultOutbound() == nil {
+		t.Fatal("expected non-nil default outbound after Apply")
+	}
+
+	var (
+		wg      sync.WaitGroup
+		stop    atomic.Bool
+		sawNil  atomic.Bool
+	)
+	for range 4 {
+		wg.Go(func() {
+			for !stop.Load() {
+				if GetDefaultOutbound() == nil {
+					sawNil.Store(true)
+				}
+				_, _ = DefaultProfile.GetOutbound("example.com")
+				_ = GetOutboundByName("default")
+				_ = GetDNS("local")
+			}
+		})
+	}
+	for range 10 {
+		Apply(dnsConfigs, outboundConfigs)
+	}
+	stop.Store(true)
+	wg.Wait()
+	if sawNil.Load() {
+		t.Fatal("saw nil default outbound during concurrent Apply")
+	}
+
+	Reset()
+	if GetDefaultOutbound() != nil || GetDNS("local") != nil {
+		t.Fatal("expected Reset to clear default outbound and dnsMap")
 	}
 }

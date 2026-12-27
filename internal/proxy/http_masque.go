@@ -158,7 +158,7 @@ func expandConnectUDPURI(authority, tmpl, targetHost string, targetPort int) (*u
 func NewCapsuleConnectUDPConn(conn net.Conn, r io.Reader, remote net.Addr) net.Conn {
 	return &capsuleConnectUDPConn{
 		conn:   conn,
-		parser: quic.NewCapsuleParser(r),
+		parser: quic.NewCapsuleParserSize(r, 4096),
 		remote: remote,
 	}
 }

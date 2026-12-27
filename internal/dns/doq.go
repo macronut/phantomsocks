@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"time"
@@ -95,7 +96,10 @@ func openDoQPacketConn(ctx context.Context, address, serverName, defaultPort str
 	return pconn, remoteAddr, network, nil
 }
 
-func encodeDoQFrame(request []byte) ([]byte, [2]byte) {
+func encodeDoQFrame(request []byte) ([]byte, [2]byte, error) {
+	if len(request) == 0 || len(request) > 0xFFFF {
+		return nil, [2]byte{}, errors.New("doq request size out of range")
+	}
 	var origID [2]byte
 	if len(request) >= 2 {
 		origID[0], origID[1] = request[0], request[1]
@@ -107,7 +111,7 @@ func encodeDoQFrame(request []byte) ([]byte, [2]byte) {
 	if len(request) >= 2 {
 		frame[2], frame[3] = 0, 0
 	}
-	return frame, origID
+	return frame, origID, nil
 }
 
 func restoreDoQMessageID(response []byte, origID [2]byte) []byte {
@@ -123,6 +127,9 @@ func readFramedDNS(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	msgLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if msgLen == 0 {
+		return nil, io.ErrUnexpectedEOF
+	}
 	response := make([]byte, msgLen)
 	if _, err := io.ReadFull(r, response); err != nil {
 		return nil, err
@@ -153,7 +160,10 @@ func LookupQUIC(request []byte, address, serverName string) ([]byte, error) {
 	}
 	defer conn.close()
 
-	frame, origID := encodeDoQFrame(request)
+	frame, origID, err := encodeDoQFrame(request)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := conn.exchange(ctx, frame)
 	if err != nil {
 		return nil, err
@@ -201,7 +211,10 @@ func (u *Upstream) getOrDialQUIC(ctx context.Context, failed doqConn, packetConn
 }
 
 func (u *Upstream) lookupQUIC(request []byte, packetConnFn QUICPacketConnFunc) ([]byte, error) {
-	frame, origID := encodeDoQFrame(request)
+	frame, origID, err := encodeDoQFrame(request)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), dnsDialTimeout)
 	defer cancel()
 

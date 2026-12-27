@@ -35,7 +35,7 @@ var winDivertHintMap = selectHints(
 	"https", "h2", "h3",
 	"ipv4", "ipv6", "fakeip",
 	"move", "strip", "fronting", "tls1.3",
-	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
+	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "ipv6-ah", "ipv6-destopt", "ipv6-padn", "n-ack", "w-ack", "w-csum", "w-seq", "w-time",
 	"tfo", "udp", "quic", "no-tcp", "delay", "race",
 	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "tls-bad-fake", "keep-alive", "synx2", "udp-init-zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
@@ -341,6 +341,10 @@ func (b winDivertBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload 
 		}
 		cookie, _ := loadWinDivertTFOCookie(dstIP)
 		return b.sendTFOSYN(connInfo, payload, cookie, count)
+	}
+
+	if shouldSkipIPv6OnlyFake(connInfo.IP, hint) {
+		return nil
 	}
 
 	tcpLayer := buildModifiedTCP(connInfo, hint, len(connInfo.TCP.Options) > 0)

@@ -243,15 +243,16 @@ func (s *tunnelPacketSender) buildModifiedTCPPackets(payload []byte, tcpHint uin
 		payload = shifted
 	}
 
+	extNextHdr, extHdr := packet.BuildIPv6FakeExtHeader(tcpHint)
 	opts := s.buildTCPOptions(tcpHint)
 	tcpHdrLen := header.TCPMinimumSize + len(opts)
 	mtu := s.stack.mtu
 	if mtu <= 0 {
 		mtu = defaultMTU
 	}
-	maxPayload := mtu - header.IPv6MinimumSize - tcpHdrLen
+	maxPayload := mtu - header.IPv6MinimumSize - len(extHdr) - tcpHdrLen
 	if maxPayload <= 0 {
-		return nil, fmt.Errorf("tunnel MTU %d too small for TCP header (%d bytes)", mtu, tcpHdrLen)
+		return nil, fmt.Errorf("tunnel MTU %d too small for TCP header (%d bytes)", mtu, len(extHdr)+tcpHdrLen)
 	}
 
 	hopLimit := s.defaultHopLimit
@@ -260,16 +261,19 @@ func (s *tunnelPacketSender) buildModifiedTCPPackets(payload []byte, tcpHint uin
 	}
 
 	buildOne := func(segSeq uint32, chunk []byte) []byte {
-		totalLen := header.IPv6MinimumSize + tcpHdrLen + len(chunk)
+		totalLen := header.IPv6MinimumSize + len(extHdr) + tcpHdrLen + len(chunk)
 		pkt := make([]byte, totalLen)
 		copy(pkt[:header.IPv6MinimumSize], s.ipHeader[:])
 
 		ip := header.IPv6(pkt)
-		ip.SetPayloadLength(uint16(tcpHdrLen + len(chunk)))
-		ip.SetNextHeader(uint8(header.TCPProtocolNumber))
+		ip.SetPayloadLength(uint16(len(extHdr) + tcpHdrLen + len(chunk)))
+		ip.SetNextHeader(extNextHdr)
 		ip.SetHopLimit(hopLimit)
 
-		seg := header.TCP(pkt[header.IPv6MinimumSize:])
+		if len(extHdr) > 0 {
+			copy(pkt[header.IPv6MinimumSize:], extHdr)
+		}
+		seg := header.TCP(pkt[header.IPv6MinimumSize+len(extHdr):])
 		seg.SetSourcePort(s.srcPort)
 		seg.SetDestinationPort(s.dstPort)
 		seg.SetSequenceNumber(segSeq)

@@ -20,7 +20,7 @@ type inboundCapsule struct {
 
 func readClientCapsules(ctx context.Context, r io.Reader, events chan<- inboundCapsule) {
 	defer close(events)
-	p := quic.NewCapsuleParser(r)
+	p := quic.NewCapsuleParserSize(r, 4096)
 	for {
 		kind, cr, err := p.Next()
 		if err != nil {

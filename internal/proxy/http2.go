@@ -351,7 +351,7 @@ func (c *http2ProxyClient) DialUDP(ctx context.Context, host string, port int) (
 
 	return &capsuleConnectUDPConn{
 		conn:   st,
-		parser: quic.NewCapsuleParser(st),
+		parser: quic.NewCapsuleParserSize(st, 4096),
 		remote: httpProxyAddr{network: "udp", addr: target},
 	}, nil
 }
