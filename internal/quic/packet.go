@@ -76,7 +76,7 @@ func parseInitialPacket(data []byte) (*initialParse, error) {
 	}
 	scid := data[pos : pos+scidLen]
 	pos += scidLen
-	tokenLen, n, err := readVarint(data[pos:])
+	tokenLen, n, err := ParseVarint(data[pos:])
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +86,7 @@ func parseInitialPacket(data []byte) (*initialParse, error) {
 	}
 	token := data[pos : pos+int(tokenLen)]
 	pos += int(tokenLen)
-	payloadLen, n, err := readVarint(data[pos:])
+	payloadLen, n, err := ParseVarint(data[pos:])
 	if err != nil {
 		return nil, err
 	}
@@ -174,9 +174,9 @@ func encryptInitialWithPNLen(version uint32, dcid, scid, token []byte, pn uint64
 	header = append(header, dcid...)
 	header = append(header, byte(len(scid)))
 	header = append(header, scid...)
-	header = append(header, writeVarint(uint64(len(token)))...)
+	header = AppendVarint(header, uint64(len(token)))
 	header = append(header, token...)
-	header = append(header, writeVarint(uint64(pnLen+len(plaintext)+16))...)
+	header = AppendVarint(header, uint64(pnLen+len(plaintext)+16))
 	pnOffset := len(header)
 	header = append(header, pnBytes...)
 
@@ -218,7 +218,7 @@ func longPacketEnd(data []byte) (packetType byte, end int, err error) {
 		return packetType, len(data), nil
 	}
 	if packetType == quicPacketInitial {
-		tokenLen, n, err := readVarint(data[pos:])
+		tokenLen, n, err := ParseVarint(data[pos:])
 		if err != nil {
 			return 0, 0, err
 		}
@@ -228,7 +228,7 @@ func longPacketEnd(data []byte) (packetType byte, end int, err error) {
 		}
 		pos += int(tokenLen)
 	}
-	payloadLen, n, err := readVarint(data[pos:])
+	payloadLen, n, err := ParseVarint(data[pos:])
 	if err != nil {
 		return 0, 0, err
 	}
@@ -260,23 +260,10 @@ func locateInitial(data []byte) (prefix, packet, suffix []byte, retry bool, err 
 	return nil, nil, nil, false, errInitialNotFound
 }
 
-func varintEncodedLen(v uint64) int {
-	switch {
-	case v <= 63:
-		return 1
-	case v <= 16383:
-		return 2
-	case v <= 1073741823:
-		return 4
-	default:
-		return 8
-	}
-}
-
 func initialPacketSize(pkt *initialParse, pnLen, plainLen int) int {
 	payloadLen := pnLen + plainLen + 16
-	headerPrefix := 7 + len(pkt.dcid) + len(pkt.scid) + varintEncodedLen(uint64(len(pkt.token))) + len(pkt.token)
-	return headerPrefix + varintEncodedLen(uint64(payloadLen)) + payloadLen
+	headerPrefix := 7 + len(pkt.dcid) + len(pkt.scid) + VarintLen(uint64(len(pkt.token))) + len(pkt.token)
+	return headerPrefix + VarintLen(uint64(payloadLen)) + payloadLen
 }
 
 func encryptPaddedInitial(pkt *initialParse, pn uint64, pnLen int, plaintext, key, iv, hp []byte, otherDatagramBytes int) ([]byte, error) {

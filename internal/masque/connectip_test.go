@@ -33,6 +33,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+
+	"github.com/macronut/phantomsocks/internal/quic"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
@@ -65,17 +67,17 @@ func newTestCert(t *testing.T, dnsName string) tls.Certificate {
 }
 
 func TestParseCapsuleProtocolHeader(t *testing.T) {
-	ok, err := parseCapsuleProtocolHeader([]string{"?1"})
+	ok, err := quic.ParseCapsuleProtocolHeader([]string{"?1"})
 	if err != nil || !ok {
 		t.Fatalf("?1: got (%v, %v), want (true, nil)", ok, err)
 	}
-	ok, err = parseCapsuleProtocolHeader([]string{"?0"})
+	ok, err = quic.ParseCapsuleProtocolHeader([]string{"?0"})
 	if err != nil || ok {
 		t.Fatalf("?0: got (%v, %v), want (false, nil)", ok, err)
 	}
 	for _, bad := range [][]string{nil, {"?1", "?1"}, {"1"}, {""}} {
-		if _, err := parseCapsuleProtocolHeader(bad); err == nil {
-			t.Fatalf("parseCapsuleProtocolHeader(%v) succeeded, want error", bad)
+		if _, err := quic.ParseCapsuleProtocolHeader(bad); err == nil {
+			t.Fatalf("ParseCapsuleProtocolHeader(%v) succeeded, want error", bad)
 		}
 	}
 }
@@ -280,31 +282,29 @@ func newPeerEchoStack(t *testing.T, peerIP4, peerIP6 netip.Addr) (*stack.Stack, 
 func TestVarintAndCapsuleParser(t *testing.T) {
 	values := []uint64{0, 1, 63, 64, 16383, 16384, (1 << 30) - 1, 1 << 30, (1 << 62) - 1}
 	for _, v := range values {
-		enc := appendVarint(nil, v)
-		if len(enc) != varintLen(v) {
-			t.Fatalf("varintLen(%d) = %d, encoded len = %d", v, varintLen(v), len(enc))
+		enc := quic.AppendVarint(nil, v)
+		if len(enc) != quic.VarintLen(v) {
+			t.Fatalf("VarintLen(%d) = %d, encoded len = %d", v, quic.VarintLen(v), len(enc))
 		}
-		got, n, err := parseVarint(enc)
+		got, n, err := quic.ParseVarint(enc)
 		if err != nil || got != v || n != len(enc) {
-			t.Fatalf("parseVarint(%d) = (%d, %d, %v)", v, got, n, err)
+			t.Fatalf("ParseVarint(%d) = (%d, %d, %v)", v, got, n, err)
 		}
-		gotR, err := readVarint(bytes.NewReader(enc))
+		gotR, err := quic.ReadVarint(bytes.NewReader(enc))
 		if err != nil || gotR != v {
-			t.Fatalf("readVarint(%d) = (%d, %v)", v, gotR, err)
+			t.Fatalf("ReadVarint(%d) = (%d, %v)", v, gotR, err)
 		}
 	}
 
 	var stream bytes.Buffer
 	appendCap := func(ct capsuleType, payload []byte) {
-		stream.Write(appendVarint(nil, uint64(ct)))
-		stream.Write(appendVarint(nil, uint64(len(payload))))
-		stream.Write(payload)
+		stream.Write(quic.AppendCapsule(nil, ct, payload))
 	}
 	appendCap(capsuleDatagram, []byte{0x00, 0x45, 0x00})
 	appendCap(0x99, []byte("skip-me-partially"))
 	appendCap(capsuleAddressAssign, []byte("done"))
 
-	p := newCapsuleParser(&stream)
+	p := quic.NewCapsuleParser(&stream)
 	ct, r, err := p.Next()
 	if err != nil || ct != capsuleDatagram {
 		t.Fatalf("cap 1 = (%d, %v)", ct, err)
@@ -630,10 +630,7 @@ func (ts *testConnectIPHTTP2Server) serveConn(tc *tls.Conn) {
 	}
 
 	writeCap := func(ct capsuleType, val []byte) error {
-		buf := appendVarint(nil, uint64(ct))
-		buf = appendVarint(buf, uint64(len(val)))
-		buf = append(buf, val...)
-		return writeData(streamID, buf)
+		return writeData(streamID, quic.AppendCapsule(nil, ct, val))
 	}
 
 	if !ts.staticMode {
@@ -666,7 +663,7 @@ func (ts *testConnectIPHTTP2Server) serveConn(tc *tls.Conn) {
 				return
 			}
 			view := pkt.ToView()
-			dgram := appendVarint(nil, ipDatagramContextID)
+			dgram := quic.AppendVarint(nil, ipDatagramContextID)
 			dgram = append(dgram, view.AsSlice()...)
 			view.Release()
 			pkt.DecRef()
@@ -679,7 +676,7 @@ func (ts *testConnectIPHTTP2Server) serveConn(tc *tls.Conn) {
 
 	// Parse client capsules from bodyPipe.
 	go func() {
-		parser := newCapsuleParser(bodyPipe)
+		parser := quic.NewCapsuleParser(bodyPipe)
 		for {
 			ct, cr, err := parser.Next()
 			if err != nil {
@@ -691,7 +688,7 @@ func (ts *testConnectIPHTTP2Server) serveConn(tc *tls.Conn) {
 				if err != nil {
 					return
 				}
-				cid, n, err := parseVarint(dgram)
+				cid, n, err := quic.ParseVarint(dgram)
 				if err != nil || cid != ipDatagramContextID {
 					continue
 				}
@@ -1163,5 +1160,117 @@ func TestConnectIPServerNameOverride(t *testing.T) {
 	defer epOverride.Close()
 	if got := epOverride.(*ConnectIPEndpoint).serverName(); got != "front.example.com" {
 		t.Fatalf("expected overridden serverName front.example.com, got %q", got)
+	}
+}
+
+func TestH2StreamPipeFlowControlBound(t *testing.T) {
+	p := newH2StreamPipe()
+	chunk := make([]byte, 64<<10)
+	for i := range int(h2RecvWindowSize) / len(chunk) {
+		if err := p.push(chunk); err != nil {
+			t.Fatalf("push #%d failed unexpectedly: %v", i, err)
+		}
+	}
+	var se http2.StreamError
+	if err := p.push([]byte("x")); !errors.As(err, &se) || se.Code != http2.ErrCodeFlowControl {
+		t.Fatalf("expected ErrCodeFlowControl, got %v", err)
+	}
+}
+
+func TestConnectIPDecodeEntryLimit(t *testing.T) {
+	entries := make([]assignedAddress, maxCapsuleEntries+1)
+	for i := range entries {
+		entries[i] = assignedAddress{RequestID: uint64(i + 1), Prefix: netip.MustParsePrefix("10.0.0.1/32")}
+	}
+	encodedAssign, err := encodeAddressAssign(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeAddressAssign(bytes.NewReader(encodedAssign)); err == nil {
+		t.Fatal("expected decodeAddressAssign to reject > maxCapsuleEntries")
+	}
+
+	ranges := make([]ipAddressRange, maxCapsuleEntries+1)
+	for i := range ranges {
+		ranges[i] = prefixToRange(netip.MustParsePrefix("10.0.0.0/24"), 0)
+	}
+	encodedRoutes, err := encodeRouteAdvertisement(ranges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeRouteAdvertisement(bytes.NewReader(encodedRoutes)); err == nil {
+		t.Fatal("expected decodeRouteAdvertisement to reject > maxCapsuleEntries")
+	}
+}
+
+func TestH2ServerRejectsZeroWindowUpdate(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var l h2Listener
+	defer l.close()
+	go l.serve(ln, cert, http.NotFoundHandler())
+
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"h2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	if _, err := conn.Write([]byte(http2.ClientPreface)); err != nil {
+		t.Fatal(err)
+	}
+	fr := http2.NewFramer(conn, conn)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	// Stream-level zero WINDOW_UPDATE must yield RST_STREAM(PROTOCOL_ERROR).
+	if err := fr.WriteRawFrame(http2.FrameWindowUpdate, 0, 1, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	gotRST := false
+	for !gotRST {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			t.Fatalf("expected RST_STREAM(PROTOCOL_ERROR), got err=%v", err)
+		}
+		if rst, ok := f.(*http2.RSTStreamFrame); ok {
+			if rst.StreamID == 1 && rst.ErrCode == http2.ErrCodeProtocol {
+				gotRST = true
+			}
+		}
+	}
+
+	// Connection-level zero WINDOW_UPDATE must close the connection.
+	if err := fr.WriteRawFrame(http2.FrameWindowUpdate, 0, 0, []byte{0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := fr.ReadFrame(); err != nil {
+			return
+		}
 	}
 }

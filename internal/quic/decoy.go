@@ -62,8 +62,8 @@ func appendTLSExt(dst []byte, extType uint16, body []byte) []byte {
 }
 
 func appendQUICTransportParam(dst []byte, id uint64, val []byte) []byte {
-	dst = append(dst, writeVarint(id)...)
-	dst = append(dst, writeVarint(uint64(len(val)))...)
+	dst = AppendVarint(dst, id)
+	dst = AppendVarint(dst, uint64(len(val)))
 	return append(dst, val...)
 }
 
@@ -112,10 +112,10 @@ func buildTLS13ClientHello(sni string, scid []byte) ([]byte, error) {
 
 	// quic_transport_parameters (0x0039)
 	var tp []byte
-	tp = appendQUICTransportParam(tp, 0x01, writeVarint(30000))   // max_idle_timeout
-	tp = appendQUICTransportParam(tp, 0x04, writeVarint(1048576)) // initial_max_data
-	tp = appendQUICTransportParam(tp, 0x05, writeVarint(262144))  // initial_max_stream_data_bidi_local
-	tp = appendQUICTransportParam(tp, 0x08, writeVarint(100))     // initial_max_streams_bidi
+	tp = appendQUICTransportParam(tp, 0x01, AppendVarint(nil, 30000))   // max_idle_timeout
+	tp = appendQUICTransportParam(tp, 0x04, AppendVarint(nil, 1048576)) // initial_max_data
+	tp = appendQUICTransportParam(tp, 0x05, AppendVarint(nil, 262144))  // initial_max_stream_data_bidi_local
+	tp = appendQUICTransportParam(tp, 0x08, AppendVarint(nil, 100))     // initial_max_streams_bidi
 	tp = appendQUICTransportParam(tp, 0x0f, scid)                 // initial_source_connection_id
 	exts = appendTLSExt(exts, 0x0039, tp)
 

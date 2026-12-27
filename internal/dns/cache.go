@@ -23,7 +23,30 @@ const (
 type Lie struct {
 	Name    string
 	Target  any
-	Expires int64 // Unix timestamp seconds; 0 means pinned (never expires)
+	Expires int64 // Unix timestamp seconds; PermanentTTL means pinned (never expires)
+}
+
+type virtualAddrConfig struct {
+	prefix   netip.Prefix
+	base     uint32
+	hostMask uint32
+	maxSlots uint32
+}
+
+func makeVirtualAddrConfig(prefix netip.Prefix) *virtualAddrConfig {
+	prefix = prefix.Masked()
+	hostBits := 32 - prefix.Bits()
+	hostMask := uint32((uint64(1) << hostBits) - 1)
+	slots := hostMask
+	if slots < 2 {
+		slots = 2
+	}
+	return &virtualAddrConfig{
+		prefix:   prefix,
+		base:     binary.BigEndian.Uint32(prefix.Addr().AsSlice()),
+		hostMask: hostMask,
+		maxSlots: slots,
+	}
 }
 
 // DefaultVirtualAddrPrefix is the default IPv4 CIDR used for synthetic FakeIP addresses.
@@ -35,7 +58,8 @@ var DefaultVirtualAddrPrefix6 = netip.MustParsePrefix("fd00:fabe::/112")
 var (
 	// VirtualAddrPrefix is the IPv4 CIDR used for synthetic FakeIP addresses.
 	VirtualAddrPrefix   = DefaultVirtualAddrPrefix
-	virtualAddrPrefixMu sync.RWMutex
+	virtualAddrPrefixMu sync.Mutex
+	virtualAddrCfg      atomic.Pointer[virtualAddrConfig]
 	minTTL              atomic.Uint32
 
 	// CacheMutex guards Cache and nextEvictThreshold.
@@ -46,10 +70,14 @@ var (
 	// Cache maps domain names to cached DNS records.
 	Cache = make(map[string]*Records)
 
-	lies     = []Lie{{Name: "phantom.socks"}}
+	lies     = []Lie{{Name: "phantom.socks", Expires: PermanentTTL}}
 	liesNext uint32
 	liesLock sync.Mutex
 )
+
+func init() {
+	virtualAddrCfg.Store(makeVirtualAddrConfig(DefaultVirtualAddrPrefix))
+}
 
 // SetVirtualAddrPrefix parses and sets the IPv4 CIDR used for synthetic FakeIP addresses.
 func SetVirtualAddrPrefix(cidr string) error {
@@ -75,30 +103,19 @@ func SetVirtualAddrPrefix(cidr string) error {
 	if prefix.Bits() < 1 || prefix.Bits() > 30 {
 		return fmt.Errorf("virtual address CIDR %q prefix length must be between /1 and /30", cidr)
 	}
+	cfg := makeVirtualAddrConfig(prefix)
 	virtualAddrPrefixMu.Lock()
-	VirtualAddrPrefix = prefix.Masked()
+	VirtualAddrPrefix = cfg.prefix
+	virtualAddrCfg.Store(cfg)
 	virtualAddrPrefixMu.Unlock()
 	return nil
 }
 
-func loadVirtualAddrPrefix() netip.Prefix {
-	virtualAddrPrefixMu.RLock()
-	prefix := VirtualAddrPrefix.Masked()
-	virtualAddrPrefixMu.RUnlock()
-	if !prefix.IsValid() || !prefix.Addr().Is4() {
-		return DefaultVirtualAddrPrefix
-	}
-	return prefix
-}
-
 // FakeIPv4 encodes a FakeIP table index into an IPv4 address within VirtualAddrPrefix.
 func FakeIPv4(index uint32) [4]byte {
-	prefix := loadVirtualAddrPrefix()
-	base := binary.BigEndian.Uint32(prefix.Addr().AsSlice())
-	hostBits := 32 - prefix.Bits()
-	hostMask := uint32((uint64(1) << hostBits) - 1)
+	cfg := virtualAddrCfg.Load()
 	var out [4]byte
-	binary.BigEndian.PutUint32(out[:], base|(index&hostMask))
+	binary.BigEndian.PutUint32(out[:], cfg.base|(index&cfg.hostMask))
 	return out
 }
 
@@ -118,13 +135,11 @@ func ParseFakeIPIndex(ip net.IP) (int, bool) {
 		if !ok {
 			return 0, false
 		}
-		prefix := loadVirtualAddrPrefix()
-		if !prefix.Contains(addr) {
+		cfg := virtualAddrCfg.Load()
+		if !cfg.prefix.Contains(addr) {
 			return 0, false
 		}
-		hostBits := 32 - prefix.Bits()
-		hostMask := uint32((uint64(1) << hostBits) - 1)
-		return int(binary.BigEndian.Uint32(ip4) & hostMask), true
+		return int(binary.BigEndian.Uint32(ip4) & cfg.hostMask), true
 	}
 	if len(ip) == net.IPv6len {
 		addr, ok := netip.AddrFromSlice(ip)
@@ -181,16 +196,11 @@ func StoreCache(qname string, records *Records) {
 	Cache[qname] = records
 }
 
-func isStaticHint(h *RecordAddresses) bool {
-	return h != nil && (h.TTL == 0 || h.TTL == 0x7FFFFFFFFFFFFFFF)
-}
-
-func isDynamicHint(h *RecordAddresses) bool {
-	return h != nil && h.TTL > 0 && h.TTL < 0x7FFFFFFFFFFFFFFF
-}
-
 func isPinnedRecordLocked(name string, rec *Records) bool {
-	if rec.CNAME != "" || len(rec.ECH) > 0 || isStaticHint(rec.IPv4Hint) || isStaticHint(rec.IPv6Hint) {
+	if rec.CNAME != "" ||
+		(rec.ECH != nil && rec.ECH.TTL == PermanentTTL) ||
+		(rec.IPv4Hint != nil && rec.IPv4Hint.TTL == PermanentTTL) ||
+		(rec.IPv6Hint != nil && rec.IPv6Hint.TTL == PermanentTTL) {
 		return true
 	}
 	return rec.Index != 0 && isLiePinnedLocked(rec.Index, name)
@@ -203,23 +213,25 @@ func canEvictRecordLocked(name string, rec *Records, now int64, expiredOnly bool
 	if isPinnedRecordLocked(name, rec) {
 		return false
 	}
-	if rec.Index == 0 && rec.IPv4Hint == nil && rec.IPv6Hint == nil {
+	echDynamic := rec.ECH != nil && rec.ECH.TTL != PermanentTTL
+	if rec.Index == 0 && rec.IPv4Hint == nil && rec.IPv6Hint == nil && !echDynamic {
 		return true
 	}
-	v4Dynamic := isDynamicHint(rec.IPv4Hint)
-	v6Dynamic := isDynamicHint(rec.IPv6Hint)
+	v4Dynamic := rec.IPv4Hint != nil && rec.IPv4Hint.TTL != PermanentTTL
+	v6Dynamic := rec.IPv6Hint != nil && rec.IPv6Hint.TTL != PermanentTTL
 	if !expiredOnly {
 		if rec.Index != 0 {
 			return !matchLieLocked(rec.Index, name, now)
 		}
-		return v4Dynamic || v6Dynamic
+		return v4Dynamic || v6Dynamic || echDynamic
 	}
 	v4Expired := rec.IPv4Hint == nil || (v4Dynamic && rec.IPv4Hint.TTL <= now)
 	v6Expired := rec.IPv6Hint == nil || (v6Dynamic && rec.IPv6Hint.TTL <= now)
+	echExpired := !echDynamic || rec.ECH.TTL <= now
 	if rec.Index != 0 {
-		return !matchLieLocked(rec.Index, name, now) && v4Expired && v6Expired
+		return !matchLieLocked(rec.Index, name, now) && v4Expired && v6Expired && echExpired
 	}
-	return (v4Dynamic || v6Dynamic) && v4Expired && v6Expired
+	return (v4Dynamic || v6Dynamic || echDynamic) && v4Expired && v6Expired && echExpired
 }
 
 func evictCacheLocked(now int64) {
@@ -252,12 +264,16 @@ func clearDynamicHints(records *Records) bool {
 		return false
 	}
 	flushed := false
-	if records.IPv4Hint != nil && records.IPv4Hint.TTL != 0 {
+	if records.IPv4Hint != nil && records.IPv4Hint.TTL != PermanentTTL {
 		records.IPv4Hint = nil
 		flushed = true
 	}
-	if records.IPv6Hint != nil && records.IPv6Hint.TTL != 0 {
+	if records.IPv6Hint != nil && records.IPv6Hint.TTL != PermanentTTL {
 		records.IPv6Hint = nil
+		flushed = true
+	}
+	if records.ECH != nil && records.ECH.TTL != PermanentTTL {
+		records.ECH = nil
 		flushed = true
 	}
 	return flushed
@@ -294,12 +310,7 @@ func FlushAllCache() int {
 }
 
 func maxLieSlots() uint32 {
-	prefix := loadVirtualAddrPrefix()
-	slots := uint32((uint64(1) << (32 - prefix.Bits())) - 1)
-	if slots < 2 {
-		return 2
-	}
-	return slots
+	return virtualAddrCfg.Load().maxSlots
 }
 
 func nameMatchesLie(lieName, name string) bool {
@@ -308,7 +319,7 @@ func nameMatchesLie(lieName, name string) bool {
 
 func isLiePinnedLocked(index uint32, name string) bool {
 	idx := int(index)
-	return idx > 0 && idx < len(lies) && lies[idx].Expires == 0 && nameMatchesLie(lies[idx].Name, name)
+	return idx > 0 && idx < len(lies) && lies[idx].Expires == PermanentTTL && nameMatchesLie(lies[idx].Name, name)
 }
 
 func matchLieLocked(index uint32, name string, now int64) bool {
@@ -317,10 +328,7 @@ func matchLieLocked(index uint32, name string, now int64) bool {
 		return false
 	}
 	l := lies[idx]
-	if !nameMatchesLie(l.Name, name) {
-		return false
-	}
-	return l.Expires == 0 || now < l.Expires
+	return nameMatchesLie(l.Name, name) && now < l.Expires
 }
 
 func findExpiredLieLocked(now int64) uint32 {
@@ -334,7 +342,7 @@ func findExpiredLieLocked(now int64) uint32 {
 	}
 	for off := range n - 1 {
 		idx := 1 + ((start - 1 + off) % (n - 1))
-		if lies[idx].Expires > 0 && now >= lies[idx].Expires {
+		if now >= lies[idx].Expires {
 			next := idx + 1
 			if next >= n {
 				next = 1
@@ -347,7 +355,7 @@ func findExpiredLieLocked(now int64) uint32 {
 }
 
 func addLieLocked(name string, target any, ttl uint32, now int64) uint32 {
-	var expires int64
+	expires := PermanentTTL
 	if ttl > 0 {
 		expires = now + int64(ttl)
 	}
@@ -391,7 +399,7 @@ func RefreshLie(index uint32, ttl uint32) {
 	expires := time.Now().Unix() + int64(ttl)
 	liesLock.Lock()
 	idx := int(index)
-	if idx > 0 && idx < len(lies) && lies[idx].Expires > 0 && expires > lies[idx].Expires {
+	if idx > 0 && idx < len(lies) && expires > lies[idx].Expires {
 		lies[idx].Expires = expires
 	}
 	liesLock.Unlock()
@@ -419,7 +427,7 @@ func MatchAndRefreshLie(index uint32, name string, now int64, ttl uint32) bool {
 		return false
 	}
 	idx := int(index)
-	if ttl > 0 && lies[idx].Expires > 0 {
+	if ttl > 0 {
 		if expires := now + int64(ttl); expires > lies[idx].Expires {
 			lies[idx].Expires = expires
 		}
@@ -455,7 +463,7 @@ func Reset() {
 	CacheMutex.Unlock()
 
 	liesLock.Lock()
-	lies = []Lie{{Name: "phantom.socks"}}
+	lies = []Lie{{Name: "phantom.socks", Expires: PermanentTTL}}
 	liesNext = 0
 	liesLock.Unlock()
 

@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"net"
 	"sync"
+
+	"github.com/macronut/phantomsocks/internal/netutil"
 )
 
 // UDPConn wraps the relay socket of a SOCKS5 UDP association, adding the
@@ -13,8 +15,6 @@ type UDPConn struct {
 	tcpConn net.Conn
 	header  []byte
 	mutex   sync.Mutex
-	wbuf    []byte
-	rbuf    []byte
 }
 
 // NewUDPConn constructs a SOCKS5 UDP encapsulation wrapper around conn and its TCP control socket.
@@ -44,8 +44,6 @@ func NewUDPConn(conn, tcpConn net.Conn, host string, port int) *UDPConn {
 		Conn:    conn,
 		tcpConn: tcpConn,
 		header:  header,
-		wbuf:    make([]byte, 2048),
-		rbuf:    make([]byte, 2048),
 	}
 }
 
@@ -86,12 +84,18 @@ func (conn *UDPConn) Write(b []byte) (int, error) {
 	defer conn.mutex.Unlock()
 
 	hdrLen := len(conn.header)
-	if hdrLen+len(b) > len(conn.wbuf) {
-		conn.wbuf = make([]byte, hdrLen+len(b))
+	need := hdrLen + len(b)
+	var out []byte
+	if need <= netutil.UDPBufferSize {
+		bufPtr := netutil.GetUDPBuf()
+		defer netutil.PutUDPBuf(bufPtr)
+		out = (*bufPtr)[:need]
+	} else {
+		out = make([]byte, need)
 	}
-	copy(conn.wbuf, conn.header)
-	copy(conn.wbuf[hdrLen:], b)
-	if _, err := conn.Conn.Write(conn.wbuf[:hdrLen+len(b)]); err != nil {
+	copy(out, conn.header)
+	copy(out[hdrLen:], b)
+	if _, err := conn.Conn.Write(out); err != nil {
 		return 0, err
 	}
 
@@ -99,19 +103,22 @@ func (conn *UDPConn) Write(b []byte) (int, error) {
 }
 
 func (conn *UDPConn) Read(b []byte) (int, error) {
+	bufPtr := netutil.GetUDPBuf()
+	defer netutil.PutUDPBuf(bufPtr)
+	rbuf := *bufPtr
 	for {
-		n, err := conn.Conn.Read(conn.rbuf)
+		n, err := conn.Conn.Read(rbuf)
 		if err != nil {
 			return 0, err
 		}
 
 		// drop malformed, fragmented and empty datagrams
-		hdrLen := UDPHeaderLen(conn.rbuf[:n])
-		if hdrLen == 0 || conn.rbuf[2] != 0 || n <= hdrLen {
+		hdrLen := UDPHeaderLen(rbuf[:n])
+		if hdrLen == 0 || rbuf[2] != 0 || n <= hdrLen {
 			continue
 		}
 
-		return copy(b, conn.rbuf[hdrLen:n]), nil
+		return copy(b, rbuf[hdrLen:n]), nil
 	}
 }
 

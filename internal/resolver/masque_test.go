@@ -153,8 +153,8 @@ dual.example.com=198.51.100.10,2001:db8:2::10
 		Hints:    config.Hints{IP: config.IPHintIPv4},
 	}
 	dns.StoreCache("v4only.example.com", &dns.Records{
-		IPv4Hint: &dns.RecordAddresses{Addresses: []net.IP{net.ParseIP("198.51.100.20")}},
-		IPv6Hint: &dns.RecordAddresses{Addresses: []net.IP{net.ParseIP("2001:db8:2::20")}},
+		IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{net.ParseIP("198.51.100.20")}},
+		IPv6Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{net.ParseIP("2001:db8:2::20")}},
 	})
 	_, ips := NSLookup(obV4, "v4only.example.com", 0)
 	if len(ips) != 1 || !ips[0].Equal(net.ParseIP("198.51.100.20")) {

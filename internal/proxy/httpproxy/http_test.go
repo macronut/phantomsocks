@@ -14,6 +14,7 @@ import (
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/proxy"
+	"github.com/macronut/phantomsocks/internal/quic"
 )
 
 type testConn struct {
@@ -285,7 +286,7 @@ func TestHTTPProxyConnectUDP(t *testing.T) {
 		!proxy.HeaderContainsToken(resp.Header.Values("Upgrade"), "connect-udp") {
 		t.Fatalf("unexpected upgrade response headers: %v", resp.Header)
 	}
-	if ok, err := proxy.ParseCapsuleProtocolHeader(resp.Header.Values("Capsule-Protocol")); err != nil || !ok {
+	if ok, err := quic.ParseCapsuleProtocolHeader(resp.Header.Values("Capsule-Protocol")); err != nil || !ok {
 		t.Fatalf("Capsule-Protocol = (%v, %v), want (true, nil)", ok, err)
 	}
 

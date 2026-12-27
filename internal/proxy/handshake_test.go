@@ -48,13 +48,13 @@ func TestSOCKS5EmptyDNSAnswer(t *testing.T) {
 			dns.Cache[host] = records
 		}
 	})
-	dns.StoreCache(host, &dns.Records{IPv4Hint: &dns.RecordAddresses{Addresses: []net.IP{}}})
+	dns.StoreCache(host, &dns.Records{IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{}}})
 	dnsUpstream, err := dns.NewUpstream("test", "", "udp://127.0.0.1:53")
 	if err != nil {
 		t.Fatal(err)
 	}
 	outbound := &config.Outbound{Protocol: config.ProtocolSOCKS5, DNS: dnsUpstream, Hints: config.Hints{IP: config.IPHintIPv4}}
-	conn := &testConn{Reader: bytes.NewReader([]byte{5, 0, 5, 0})}
+	conn := &testConn{Reader: bytes.NewReader([]byte{5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0})}
 	if _, err := Handshake(outbound, conn, nil, host, 443); err != nil {
 		t.Fatal(err)
 	}
@@ -489,4 +489,86 @@ func TestStripTLSConfigVerification(t *testing.T) {
 			t.Fatalf("expected empty SNI for fronting, got %q", sni)
 		}
 	})
+}
+
+func TestHandshakeSOCKS5BoundsAndClose(t *testing.T) {
+	ob := &config.Outbound{Protocol: config.ProtocolSOCKS5}
+
+	// 1. Oversized domain (>255B) must fail without panic and return non-nil conn.
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	go func() {
+		defer s1.Close()
+		buf := make([]byte, 16)
+		_, _ = s1.Read(buf)
+		_, _ = s1.Write([]byte{0x05, 0x00})
+	}()
+	longHost := strings.Repeat("a", 300)
+	retConn, _, err := handshakeSOCKS5(ob, c1, nil, longHost, 443, 0)
+	if err == nil || retConn != c1 {
+		t.Fatalf("oversized host: got (conn=%v, err=%v), want (c1, error)", retConn, err)
+	}
+
+	// 2. Auth failure must return non-nil conn so callers close the socket.
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	go func() {
+		defer s2.Close()
+		buf := make([]byte, 16)
+		_, _ = s2.Read(buf)
+		_, _ = s2.Write([]byte{0x05, 0xFF})
+	}()
+	retConn, _, err = handshakeSOCKS5(ob, c2, nil, "example.com", 443, 0)
+	if err == nil || retConn != c2 {
+		t.Fatalf("auth failure: got (conn=%v, err=%v), want (c2, error)", retConn, err)
+	}
+
+	// 3. Byte-by-byte fragmented SOCKS5 reply preserves trailing payload without drift.
+	c3, s3 := net.Pipe()
+	defer c3.Close()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer s3.Close()
+		buf := make([]byte, 64)
+		_, _ = s3.Read(buf)
+		_, _ = s3.Write([]byte{0x05, 0x00})
+		_, _ = s3.Read(buf)
+		reply := []byte{0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x04, 0x38}
+		for _, b := range reply {
+			_, _ = s3.Write([]byte{b})
+		}
+		_, _ = s3.Write([]byte("NEXT"))
+	}()
+	retConn, _, err = handshakeSOCKS5(ob, c3, nil, "example.com", 443, 0)
+	if err != nil || retConn != c3 {
+		t.Fatalf("fragmented reply failed: conn=%v err=%v", retConn, err)
+	}
+	_ = c3.SetReadDeadline(time.Now().Add(time.Second))
+	tail := make([]byte, 4)
+	if _, err := io.ReadFull(c3, tail); err != nil || string(tail) != "NEXT" {
+		t.Fatalf("trailing payload corrupted: %q, %v", tail, err)
+	}
+	wg.Wait()
+}
+
+func TestReadHTTPProxyResponseHeadLongAndFragmented(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	resp := "HTTP/1.1 200 Connection Established\r\nX-Pad: " + strings.Repeat("Z", 200) + "\r\n\r\nTLS"
+	go func() {
+		defer s.Close()
+		for i := 0; i < len(resp); i += 3 {
+			_, _ = s.Write([]byte(resp[i:min(i+3, len(resp))]))
+		}
+	}()
+	head, err := readHTTPProxyResponseHead(c, maxHTTPProxyRespHeader)
+	if err != nil || !isHTTPProxyOK(head) {
+		t.Fatalf("readHTTPProxyResponseHead = (%q, %v)", head, err)
+	}
+	tail := make([]byte, 3)
+	if _, err := io.ReadFull(c, tail); err != nil || !bytes.Equal(tail, []byte("TLS")) {
+		t.Fatalf("over-read past header end: got %q, err=%v", tail, err)
+	}
 }

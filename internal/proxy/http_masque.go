@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -19,6 +18,7 @@ import (
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/masque"
 	"github.com/macronut/phantomsocks/internal/netutil"
+	"github.com/macronut/phantomsocks/internal/quic"
 	"github.com/macronut/phantomsocks/internal/resolver"
 )
 
@@ -29,10 +29,7 @@ const (
 	capsuleProtocolHeaderName = "Capsule-Protocol"
 	capsuleTypeDatagram       = uint64(0x00)
 	maxConnectUDPCapsuleSize  = 65535 + 16
-	proxyVarintMax1           = (1 << 6) - 1
-	proxyVarintMax2           = (1 << 14) - 1
-	proxyVarintMax4           = (1 << 30) - 1
-	proxyVarintMax8           = (1 << 62) - 1
+	maxConnectUDPDiscardSize  = 1 << 20
 )
 
 var http1OpenOuterConn = resolver.OpenOuterTCPConn
@@ -156,45 +153,18 @@ func expandConnectUDPURI(authority, tmpl, targetHost string, targetPort int) (*u
 	}, nil
 }
 
-// ParseCapsuleProtocolHeader parses an RFC 9297 Section 3.4 Capsule-Protocol header.
-func ParseCapsuleProtocolHeader(values []string) (bool, error) {
-	return parseCapsuleProtocolHeader(values)
-}
-
-// HeaderContainsToken reports whether any comma-separated value in values matches token case-insensitively.
-func HeaderContainsToken(values []string, token string) bool {
-	return headerContainsToken(values, token)
-}
-
 // NewCapsuleConnectUDPConn wraps conn (reading from r to preserve any buffered bytes) as a
 // net.Conn carrying RFC 9298 UDP payloads in RFC 9297 DATAGRAM capsules (Type 0x00, Context ID 0).
 func NewCapsuleConnectUDPConn(conn net.Conn, r io.Reader, remote net.Addr) net.Conn {
 	return &capsuleConnectUDPConn{
 		conn:   conn,
-		parser: newProxyCapsuleParser(r),
+		parser: quic.NewCapsuleParser(r),
 		remote: remote,
 	}
 }
 
-func parseCapsuleProtocolHeader(values []string) (bool, error) {
-	if len(values) == 0 {
-		return false, errors.New("missing Capsule-Protocol response header")
-	}
-	if len(values) > 1 {
-		return false, errors.New("multiple Capsule-Protocol response headers")
-	}
-	item, _, _ := strings.Cut(strings.TrimSpace(values[0]), ";")
-	switch strings.TrimSpace(item) {
-	case "?1":
-		return true, nil
-	case "?0":
-		return false, nil
-	default:
-		return false, fmt.Errorf("invalid Capsule-Protocol header value %q", values[0])
-	}
-}
-
-func headerContainsToken(values []string, token string) bool {
+// HeaderContainsToken reports whether any comma-separated value in values matches token case-insensitively.
+func HeaderContainsToken(values []string, token string) bool {
 	for _, v := range values {
 		for part := range strings.SplitSeq(v, ",") {
 			if strings.EqualFold(strings.TrimSpace(part), token) {
@@ -203,119 +173,6 @@ func headerContainsToken(values []string, token string) bool {
 		}
 	}
 	return false
-}
-
-func appendProxyVarint(b []byte, v uint64) []byte {
-	switch {
-	case v <= proxyVarintMax1:
-		return append(b, byte(v))
-	case v <= proxyVarintMax2:
-		return append(b, 0x40|byte(v>>8), byte(v))
-	case v <= proxyVarintMax4:
-		return append(b, 0x80|byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
-	case v <= proxyVarintMax8:
-		return append(b,
-			0xc0|byte(v>>56), byte(v>>48), byte(v>>40), byte(v>>32),
-			byte(v>>24), byte(v>>16), byte(v>>8), byte(v),
-		)
-	default:
-		panic(fmt.Sprintf("varint value %d exceeds RFC 9000 maximum", v))
-	}
-}
-
-func parseProxyVarint(b []byte) (uint64, int, error) {
-	if len(b) == 0 {
-		return 0, 0, io.ErrUnexpectedEOF
-	}
-	length := 1 << (b[0] >> 6)
-	if len(b) < length {
-		return 0, 0, io.ErrUnexpectedEOF
-	}
-	v := uint64(b[0] & 0x3f)
-	for i := 1; i < length; i++ {
-		v = (v << 8) | uint64(b[i])
-	}
-	return v, length, nil
-}
-
-func readProxyVarint(r io.ByteReader) (uint64, error) {
-	first, err := r.ReadByte()
-	if err != nil {
-		return 0, err
-	}
-	length := 1 << (first >> 6)
-	v := uint64(first & 0x3f)
-	for i := 1; i < length; i++ {
-		b, err := r.ReadByte()
-		if err != nil {
-			if err == io.EOF {
-				return 0, io.ErrUnexpectedEOF
-			}
-			return 0, err
-		}
-		v = (v << 8) | uint64(b)
-	}
-	return v, nil
-}
-
-type proxyCapsuleParser struct {
-	br  *bufio.Reader
-	cur io.LimitedReader
-}
-
-func newProxyCapsuleParser(r io.Reader) *proxyCapsuleParser {
-	br, ok := r.(*bufio.Reader)
-	if !ok {
-		br = bufio.NewReaderSize(r, 32*1024)
-	}
-	return &proxyCapsuleParser{br: br}
-}
-
-func (p *proxyCapsuleParser) Next() (uint64, *io.LimitedReader, error) {
-	if p.cur.N > 0 {
-		if _, err := io.Copy(io.Discard, &p.cur); err != nil {
-			return 0, nil, err
-		}
-	}
-	ct, err := readProxyVarint(p.br)
-	if err != nil {
-		return 0, nil, err
-	}
-	length, err := readProxyVarint(p.br)
-	if err != nil {
-		if err == io.EOF {
-			return 0, nil, io.ErrUnexpectedEOF
-		}
-		return 0, nil, err
-	}
-	if length > math.MaxInt64 {
-		return 0, nil, fmt.Errorf("capsule length %d overflows int64", length)
-	}
-	p.cur = io.LimitedReader{R: p.br, N: int64(length)}
-	return ct, &p.cur, nil
-}
-
-func readProxyVarintFromReader(r io.Reader) (uint64, error) {
-	var first [1]byte
-	if _, err := io.ReadFull(r, first[:]); err != nil {
-		return 0, err
-	}
-	n := 1 << (first[0] >> 6)
-	v := uint64(first[0] & 0x3f)
-	if n == 1 {
-		return v, nil
-	}
-	var rest [7]byte
-	if _, err := io.ReadFull(r, rest[:n-1]); err != nil {
-		if err == io.EOF {
-			return 0, io.ErrUnexpectedEOF
-		}
-		return 0, err
-	}
-	for _, b := range rest[:n-1] {
-		v = (v << 8) | uint64(b)
-	}
-	return v, nil
 }
 
 type httpProxyAddr struct {
@@ -330,7 +187,7 @@ func (a httpProxyAddr) String() string  { return a.addr }
 // UDP payloads inside RFC 9297 Section 3.5 DATAGRAM capsules (Type 0x00, Context ID 0).
 type capsuleConnectUDPConn struct {
 	conn     net.Conn
-	parser   *proxyCapsuleParser
+	parser   *quic.CapsuleParser
 	remote   net.Addr
 	writeMu  sync.Mutex
 	writeBuf []byte
@@ -343,12 +200,15 @@ func (c *capsuleConnectUDPConn) Read(p []byte) (int, error) {
 			return 0, err
 		}
 		if ct != capsuleTypeDatagram || cr.N > maxConnectUDPCapsuleSize {
+			if cr.N > maxConnectUDPDiscardSize {
+				return 0, fmt.Errorf("connect-udp capsule too large to discard: %d bytes", cr.N)
+			}
 			if _, err := io.Copy(io.Discard, cr); err != nil {
 				return 0, err
 			}
 			continue
 		}
-		cid, err := readProxyVarintFromReader(cr)
+		cid, err := quic.ReadVarintFromReader(cr)
 		if err != nil {
 			if (err == io.EOF || err == io.ErrUnexpectedEOF) && cr.N == 0 {
 				continue
@@ -393,9 +253,9 @@ func (c *capsuleConnectUDPConn) Write(p []byte) (int, error) {
 
 	// RFC 9297 DATAGRAM capsule (0x00) + RFC 9298 Context ID (0) + UDP payload.
 	payloadLen := 1 + len(p) // Context ID 0 encodes to 1 byte (0x00).
-	buf := appendProxyVarint(c.writeBuf[:0], capsuleTypeDatagram)
-	buf = appendProxyVarint(buf, uint64(payloadLen))
-	buf = appendProxyVarint(buf, connectUDPDatagramCtxID)
+	buf := quic.AppendVarint(c.writeBuf[:0], capsuleTypeDatagram)
+	buf = quic.AppendVarint(buf, uint64(payloadLen))
+	buf = quic.AppendVarint(buf, connectUDPDatagramCtxID)
 	buf = append(buf, p...)
 	c.writeBuf = buf
 
@@ -509,12 +369,12 @@ func dialHTTP1ProxyUDP(outbound *config.Outbound, host string, port int, deadlin
 		_ = conn.Close()
 		return nil, fmt.Errorf("http1 CONNECT-UDP rejected with HTTP %d", resp.StatusCode)
 	}
-	if !headerContainsToken(resp.Header.Values("Connection"), "upgrade") ||
-		!headerContainsToken(resp.Header.Values("Upgrade"), connectUDPProtocol) {
+	if !HeaderContainsToken(resp.Header.Values("Connection"), "upgrade") ||
+		!HeaderContainsToken(resp.Header.Values("Upgrade"), connectUDPProtocol) {
 		_ = conn.Close()
 		return nil, errors.New("http1 CONNECT-UDP response missing Upgrade: connect-udp")
 	}
-	capsuleOK, err := parseCapsuleProtocolHeader(resp.Header.Values(capsuleProtocolHeaderName))
+	capsuleOK, err := quic.ParseCapsuleProtocolHeader(resp.Header.Values(capsuleProtocolHeaderName))
 	if err != nil || !capsuleOK {
 		_ = conn.Close()
 		if err != nil {
@@ -527,7 +387,7 @@ func dialHTTP1ProxyUDP(outbound *config.Outbound, host string, port int, deadlin
 	target := net.JoinHostPort(netutil.CleanHost(host), strconv.Itoa(port))
 	return &capsuleConnectUDPConn{
 		conn:   conn,
-		parser: newProxyCapsuleParser(br),
+		parser: quic.NewCapsuleParser(br),
 		remote: httpProxyAddr{network: "udp", addr: target},
 	}, nil
 }

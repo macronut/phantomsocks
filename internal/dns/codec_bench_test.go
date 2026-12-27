@@ -8,9 +8,9 @@ import (
 
 func TestCachedResponseMatchesAnswers(t *testing.T) {
 	rec := Records{
-		IPv4Hint: &RecordAddresses{Addresses: []net.IP{net.IPv4(192, 0, 2, 1)}},
-		IPv6Hint: &RecordAddresses{Addresses: []net.IP{net.ParseIP("2001:db8::1")}},
-		ALPN:     ALPNHTTP3, ECH: []byte{1, 2, 3},
+		IPv4Hint: &RecordAddresses{TTL: PermanentTTL, Addresses: []net.IP{net.IPv4(192, 0, 2, 1)}},
+		IPv6Hint: &RecordAddresses{TTL: PermanentTTL, Addresses: []net.IP{net.ParseIP("2001:db8::1")}},
+		ALPN:     ALPNHTTP3, ECH: &RecordECH{TTL: PermanentTTL, Data: []byte{1, 2, 3}},
 	}
 	for _, kind := range []int{qtypeA, qtypeAAAA, qtypeHTTPS} {
 		req := PackRequest("example.com", uint16(kind), 42, "", 0)
@@ -34,9 +34,9 @@ func TestQueryByteLengths(t *testing.T) {
 
 func TestVirtualHTTPSLargeECH(t *testing.T) {
 	req := PackRequest("example.com", qtypeHTTPS, 42, "", 0)
-	rec := Records{Index: 1, ALPN: ALPNHTTP2 | ALPNHTTP3, ECH: bytes.Repeat([]byte{42}, 600)}
+	rec := Records{Index: 1, ALPN: ALPNHTTP2 | ALPNHTTP3, ECH: &RecordECH{TTL: PermanentTTL, Data: bytes.Repeat([]byte{42}, 600)}}
 	resp := rec.BuildResponse(req, qtypeHTTPS, 60)
-	if len(resp) != len(req)+43+len(rec.ECH) || !bytes.HasSuffix(resp, rec.ECH) {
+	if len(resp) != len(req)+43+len(rec.ECH.Data) || !bytes.HasSuffix(resp, rec.ECH.Data) {
 		t.Fatalf("unexpected HTTPS response length %d", len(resp))
 	}
 }

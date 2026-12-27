@@ -1157,8 +1157,7 @@ func dialWithInjectionOnce(outbound *config.Outbound, backend packet.Backend, ra
 	return conn, sender, err
 }
 
-func keepUserspace(outbound *config.Outbound, client, conn net.Conn) {
-	tcpHint := outbound.Hints.TCP
+func relayClientChunks(client, conn net.Conn, handleChunk func([]byte) error) {
 	errCh := make(chan error, 2)
 
 	go func() {
@@ -1172,15 +1171,7 @@ func keepUserspace(outbound *config.Outbound, client, conn net.Conn) {
 				errCh <- err
 				return
 			}
-
-			chunk := b[:n]
-			offset, length := tlsutil.GetRequestHost(chunk)
-			if outbound.UsesTunnel() {
-				err = writeTunnelPayload(conn, chunk, offset, length, tcpHint)
-			} else {
-				err = writeUserspacePayload(conn, chunk, offset, length, tcpHint, outbound.TTL)
-			}
-			if err != nil {
+			if err := handleChunk(b[:n]); err != nil {
 				conn.Close()
 				errCh <- err
 				return
@@ -1189,11 +1180,24 @@ func keepUserspace(outbound *config.Outbound, client, conn net.Conn) {
 	}()
 
 	go func() {
-		_, err := io.Copy(client, conn)
+		bufPtr := netutil.GetCopyBuf()
+		defer netutil.PutCopyBuf(bufPtr)
+		_, err := io.CopyBuffer(client, conn, *bufPtr)
 		errCh <- err
 	}()
 
 	<-errCh
+}
+
+func keepUserspace(outbound *config.Outbound, client, conn net.Conn) {
+	tcpHint := outbound.Hints.TCP
+	relayClientChunks(client, conn, func(chunk []byte) error {
+		offset, length := tlsutil.GetRequestHost(chunk)
+		if outbound.UsesTunnel() {
+			return writeTunnelPayload(conn, chunk, offset, length, tcpHint)
+		}
+		return writeUserspacePayload(conn, chunk, offset, length, tcpHint, outbound.TTL)
+	})
 }
 
 func keep(outbound *config.Outbound, client, conn net.Conn, sender packet.PacketSender) {
@@ -1202,53 +1206,22 @@ func keep(outbound *config.Outbound, client, conn net.Conn, sender packet.Packet
 		tcpHint &^= config.TCPHintOOB
 	}
 	zeroFake := make([]byte, safeMSS(outbound.MTU))
-	errCh := make(chan error, 2)
-
-	go func() {
-		bufPtr := netutil.GetCopyBuf()
-		defer netutil.PutCopyBuf(bufPtr)
-		b := *bufPtr
-		for {
-			n, err := client.Read(b)
-			if err != nil {
-				conn.Close()
-				errCh <- err
-				return
-			}
-
-			chunk := b[:n]
-			if offset, length := tlsutil.GetRequestHost(chunk); length > 0 {
-				fakePayload, cut := buildFakePayload(chunk, offset, length, tcpHint, outbound.Hints.TLS)
-				markRandFlow(sender, tcpHint, randFlowSeqLen(len(chunk), offset, cut, tcpHint))
-				if err = writeInjectionPayload(sender, conn, chunk, fakePayload, offset, cut, tcpHint, outbound.TTL, outbound.MTU); err != nil {
-					conn.Close()
-					errCh <- err
-					return
-				}
-				continue
-			}
-
-			if tcpHint&config.TCPHintFake != 0 {
-				fakeLen := min(n, len(zeroFake))
-				if err = sender.SendModifiedPacket(zeroFake[:fakeLen], tcpHint, outbound.TTL, 2); err != nil {
-					conn.Close()
-					errCh <- err
-					return
-				}
-			}
-			if _, err = conn.Write(chunk); err != nil {
-				conn.Close()
-				errCh <- err
-				return
-			}
-			sender.AddTCPSeq(uint32(n))
+	relayClientChunks(client, conn, func(chunk []byte) error {
+		if offset, length := tlsutil.GetRequestHost(chunk); length > 0 {
+			fakePayload, cut := buildFakePayload(chunk, offset, length, tcpHint, outbound.Hints.TLS)
+			markRandFlow(sender, tcpHint, randFlowSeqLen(len(chunk), offset, cut, tcpHint))
+			return writeInjectionPayload(sender, conn, chunk, fakePayload, offset, cut, tcpHint, outbound.TTL, outbound.MTU)
 		}
-	}()
-
-	go func() {
-		_, err := io.Copy(client, conn)
-		errCh <- err
-	}()
-
-	<-errCh
+		if tcpHint&config.TCPHintFake != 0 {
+			fakeLen := min(len(chunk), len(zeroFake))
+			if err := sender.SendModifiedPacket(zeroFake[:fakeLen], tcpHint, outbound.TTL, 2); err != nil {
+				return err
+			}
+		}
+		if _, err := conn.Write(chunk); err != nil {
+			return err
+		}
+		sender.AddTCPSeq(uint32(len(chunk)))
+		return nil
+	})
 }

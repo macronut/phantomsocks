@@ -27,6 +27,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
+
+	"github.com/macronut/phantomsocks/internal/quic"
 )
 
 const (
@@ -379,7 +381,7 @@ func (s *connectIPStack) sendLoop(ctx context.Context, sendFn func([]byte) error
 
 		// RFC 9484 Section 6: Context ID = 0 followed by raw IP packet.
 		// Copy directly from pkt.AsSlices() to avoid intermediate pkt.ToView() allocation/copy.
-		frameBuf = appendVarint(frameBuf[:0], ipDatagramContextID)
+		frameBuf = quic.AppendVarint(frameBuf[:0], ipDatagramContextID)
 		ipStart := len(frameBuf)
 		for _, sl := range pkt.AsSlices() {
 			frameBuf = append(frameBuf, sl...)
@@ -395,7 +397,7 @@ func (s *connectIPStack) sendLoop(ctx context.Context, sendFn func([]byte) error
 		err := sendFn(frameBuf)
 		if err != nil {
 			if tooLarge, isTooLarge := errors.AsType[*datagramTooLargeError](err); isTooLarge {
-				maxIP := int(tooLarge.MaxDatagramPayloadSize) - varintLen(ipDatagramContextID)
+				maxIP := int(tooLarge.MaxDatagramPayloadSize) - quic.VarintLen(ipDatagramContextID)
 				if maxIP > 0 {
 					s.injectPacketTooBig(ver, raw, uint32(maxIP))
 				}
@@ -408,7 +410,7 @@ func (s *connectIPStack) sendLoop(ctx context.Context, sendFn func([]byte) error
 }
 
 func (s *connectIPStack) handleInboundDatagram(dgram []byte) {
-	contextID, n, err := parseVarint(dgram)
+	contextID, n, err := quic.ParseVarint(dgram)
 	if err != nil {
 		slog.Debug("ignoring malformed connect-ip datagram", "err", err)
 		return

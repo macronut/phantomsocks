@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/dns"
 	"github.com/macronut/phantomsocks/internal/resolver"
@@ -48,13 +49,18 @@ func processDNSRequest(request []byte) ([]byte, bool) {
 }
 
 func interceptDNSTCP(client net.Conn) {
+	const idleTimeout = 10 * time.Second
 	var length [2]byte
 	for {
+		_ = client.SetReadDeadline(time.Now().Add(idleTimeout))
 		if _, err := io.ReadFull(client, length[:]); err != nil {
 			return
 		}
 
 		requestLen := int(binary.BigEndian.Uint16(length[:]))
+		if requestLen < 12 || requestLen > socksDNSMaxMessageSize {
+			return
+		}
 		request := make([]byte, requestLen)
 		if _, err := io.ReadFull(client, request); err != nil {
 			return
@@ -65,6 +71,7 @@ func interceptDNSTCP(client net.Conn) {
 			return
 		}
 
+		_ = client.SetWriteDeadline(time.Now().Add(idleTimeout))
 		if err := writeDNSFrame(client, response); err != nil {
 			return
 		}

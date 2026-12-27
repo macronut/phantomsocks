@@ -52,7 +52,7 @@ func TestLookupHost(t *testing.T) {
 	config.DefaultOutbound = ob
 	wantIP := net.IPv4(198, 51, 100, 10).To4()
 	dns.StoreCache("example.com", &dns.Records{
-		IPv4Hint: &dns.RecordAddresses{TTL: 0, Addresses: []net.IP{wantIP}},
+		IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{wantIP}},
 	})
 
 	addrs, err := LookupHost("example.com")
@@ -109,13 +109,13 @@ func TestFlushDNS(t *testing.T) {
 	dynIPv6 := net.ParseIP("2001:db8::2")
 
 	dns.StoreCache("static.example", &dns.Records{
-		IPv4Hint: &dns.RecordAddresses{TTL: 0, Addresses: []net.IP{staticIP}},
+		IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{staticIP}},
 	})
 	dns.StoreCache("dynamic.example", &dns.Records{
 		IPv4Hint: &dns.RecordAddresses{TTL: 3600, Addresses: []net.IP{dynIPv4}},
 	})
 	dns.StoreCache("mixed.example", &dns.Records{
-		IPv4Hint: &dns.RecordAddresses{TTL: 0, Addresses: []net.IP{staticIP}},
+		IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{staticIP}},
 		IPv6Hint: &dns.RecordAddresses{TTL: 3600, Addresses: []net.IP{dynIPv6}},
 	})
 	dns.StoreCache("empty.example", &dns.Records{})

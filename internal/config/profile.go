@@ -233,7 +233,11 @@ func applyProfileAssignment(p *Profile, line, entry, key, val string, currentOut
 				case "cname":
 					records.CNAME = val
 				case "ech":
-					records.ECH, err = base64.StdEncoding.DecodeString(val)
+					var ech []byte
+					ech, err = base64.StdEncoding.DecodeString(val)
+					if err == nil {
+						records.ECH = &dns.RecordECH{TTL: dns.PermanentTTL, Data: ech}
+					}
 				}
 				dns.RecordMutex.Unlock()
 				if err != nil {
@@ -270,13 +274,13 @@ func addProfileRecords(p *Profile, key, val string, currentOutbound *Outbound) {
 				dns.RecordMutex.RLock()
 				if result.IPv4Hint != nil {
 					if records.IPv4Hint == nil {
-						records.IPv4Hint = new(dns.RecordAddresses)
+						records.IPv4Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL}
 					}
 					records.IPv4Hint.Addresses = append(records.IPv4Hint.Addresses, result.IPv4Hint.Addresses...)
 				}
 				if result.IPv6Hint != nil {
 					if records.IPv6Hint == nil {
-						records.IPv6Hint = new(dns.RecordAddresses)
+						records.IPv6Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL}
 					}
 					records.IPv6Hint.Addresses = append(records.IPv6Hint.Addresses, result.IPv6Hint.Addresses...)
 				}
@@ -289,12 +293,12 @@ func addProfileRecords(p *Profile, key, val string, currentOutbound *Outbound) {
 
 		if ip4 := parsedIP.To4(); ip4 != nil {
 			if records.IPv4Hint == nil {
-				records.IPv4Hint = new(dns.RecordAddresses)
+				records.IPv4Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL}
 			}
 			records.IPv4Hint.Addresses = append(records.IPv4Hint.Addresses, ip4)
 		} else {
 			if records.IPv6Hint == nil {
-				records.IPv6Hint = new(dns.RecordAddresses)
+				records.IPv6Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL}
 			}
 			records.IPv6Hint.Addresses = append(records.IPv6Hint.Addresses, parsedIP)
 		}
@@ -403,9 +407,9 @@ func LoadHosts(filename string) error {
 			continue
 		}
 		if ip4 := ip.To4(); ip4 != nil {
-			records.IPv4Hint = &dns.RecordAddresses{TTL: 0x7FFFFFFFFFFFFFFF, Addresses: []net.IP{ip4}}
+			records.IPv4Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{ip4}}
 		} else {
-			records.IPv6Hint = &dns.RecordAddresses{TTL: 0x7FFFFFFFFFFFFFFF, Addresses: []net.IP{ip}}
+			records.IPv6Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{ip}}
 		}
 		dns.StoreCache(name, records)
 	}

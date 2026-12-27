@@ -54,53 +54,6 @@ func versionSalt(version uint32) []byte {
 	}
 }
 
-func readVarint(b []byte) (uint64, int, error) {
-	if len(b) == 0 {
-		return 0, 0, errors.New("short varint")
-	}
-	first := b[0]
-	switch first >> 6 {
-	case 0:
-		return uint64(first & 0x3f), 1, nil
-	case 1:
-		if len(b) < 2 {
-			return 0, 0, errors.New("short varint")
-		}
-		return uint64(first&0x3f)<<8 | uint64(b[1]), 2, nil
-	case 2:
-		if len(b) < 4 {
-			return 0, 0, errors.New("short varint")
-		}
-		return uint64(first&0x3f)<<24 | uint64(b[1])<<16 | uint64(b[2])<<8 | uint64(b[3]), 4, nil
-	default:
-		if len(b) < 8 {
-			return 0, 0, errors.New("short varint")
-		}
-		return binary.BigEndian.Uint64(b) & 0x3fffffffffffffff, 8, nil
-	}
-}
-
-func writeVarint(v uint64) []byte {
-	switch {
-	case v <= 0x3f:
-		return []byte{byte(v)}
-	case v <= 0x3fff:
-		return []byte{byte(0x40 | (v >> 8)), byte(v)}
-	case v <= 0x3fffffff:
-		return []byte{
-			byte(0x80 | (v >> 24)),
-			byte(v >> 16),
-			byte(v >> 8),
-			byte(v),
-		}
-	default:
-		var b [8]byte
-		binary.BigEndian.PutUint64(b[:], v)
-		b[0] = 0xc0 | (b[0] & 0x3f)
-		return b[:]
-	}
-}
-
 func hkdfExpandLabel(secret []byte, label string, length int) ([]byte, error) {
 	fullLabel := "tls13 " + label
 	info := make([]byte, 0, 2+1+len(fullLabel)+1)

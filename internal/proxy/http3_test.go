@@ -260,7 +260,7 @@ func TestHTTP3ProxyConnectAndConnectUDP(t *testing.T) {
 
 			// RFC 9298 CONNECT-UDP
 			if r.Proto == http3ConnectUDPProtocol {
-				if ok, err := parseCapsuleProtocolHeader(r.Header.Values(http3.CapsuleProtocolHeader)); err != nil || !ok {
+				if ok, err := quic.ParseCapsuleProtocolHeader(r.Header.Values(http3.CapsuleProtocolHeader)); err != nil || !ok {
 					http.Error(w, "missing Capsule-Protocol", http.StatusBadRequest)
 					return
 				}

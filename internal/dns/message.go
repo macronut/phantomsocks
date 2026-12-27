@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"log/slog"
+	"math"
 	"net"
 	"time"
 )
@@ -27,10 +28,19 @@ const (
 	svcParamIPv6Hint = 6
 )
 
+// PermanentTTL marks static/non-expiring DNS records and ECH entries.
+const PermanentTTL int64 = math.MaxInt64
+
 // RecordAddresses stores cached IP addresses with an expiration timestamp.
 type RecordAddresses struct {
 	TTL       int64
 	Addresses []net.IP
+}
+
+// RecordECH stores cached ECH config bytes with an expiration timestamp.
+type RecordECH struct {
+	TTL  int64
+	Data []byte
 }
 
 // Records stores cached DNS data and FakeIP/HTTPS metadata for a domain.
@@ -40,7 +50,7 @@ type Records struct {
 	IPv4Hint *RecordAddresses
 	IPv6Hint *RecordAddresses
 	CNAME    string
-	ECH      []byte
+	ECH      *RecordECH
 }
 
 // GetAnswers parses answer RRs from response and merges them into records.
@@ -150,26 +160,27 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 			}
 			v6Addrs = append(v6Addrs, ip)
 		case qtypeHTTPS:
-			offset += 3
-			for offset+4 < responseLen {
-				svcParamKey := binary.BigEndian.Uint16(response[offset : offset+2])
-				offset += 2
-				svcParamLen := int(binary.BigEndian.Uint16(response[offset : offset+2]))
-				offset += 2
-				svcParamEnd := offset + svcParamLen
-				if svcParamEnd > responseLen {
+			rrEnd := min(offset+int(dataLen), responseLen)
+			p := offset + 3
+			for p+4 <= rrEnd {
+				svcParamKey := binary.BigEndian.Uint16(response[p : p+2])
+				p += 2
+				svcParamLen := int(binary.BigEndian.Uint16(response[p : p+2]))
+				p += 2
+				svcParamEnd := p + svcParamLen
+				if svcParamEnd > rrEnd {
 					break
 				}
 				switch svcParamKey {
 				case svcParamALPN:
-					for offset+1 < svcParamEnd {
-						alpnLen := int(response[offset])
-						offset++
-						if offset+alpnLen > svcParamEnd {
+					for p+1 < svcParamEnd {
+						alpnLen := int(response[p])
+						p++
+						if p+alpnLen > svcParamEnd {
 							break
 						}
-						alpn := string(response[offset : offset+alpnLen])
-						offset += alpnLen
+						alpn := string(response[p : p+alpnLen])
+						p += alpnLen
 						switch alpn {
 						case "http/1.1":
 							records.ALPN |= ALPNHTTPS
@@ -181,29 +192,33 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 					}
 				case svcParamIPv4Hint:
 					var ipv4Hint []net.IP
-					for offset+4 <= svcParamEnd {
-						data := response[offset : offset+4]
+					for p+4 <= svcParamEnd {
+						data := response[p : p+4]
 						ipv4Hint = append(ipv4Hint, net.IPv4(data[0], data[1], data[2], data[3]))
-						offset += 4
+						p += 4
 					}
 					if len(ipv4Hint) > 0 {
 						records.IPv4Hint = &RecordAddresses{TTL: int64(ttl) + now, Addresses: ipv4Hint}
 					}
 				case svcParamECH:
-					records.ECH = make([]byte, svcParamLen)
-					copy(records.ECH, response[offset:svcParamEnd])
+					if records.ECH == nil || records.ECH.TTL != PermanentTTL {
+						records.ECH = &RecordECH{
+							TTL:  int64(ttl) + now,
+							Data: bytes.Clone(response[p:svcParamEnd]),
+						}
+					}
 				case svcParamIPv6Hint:
 					var ipv6Hint []net.IP
-					for offset+16 <= svcParamEnd {
-						ip := net.IP(bytes.Clone(response[offset : offset+16]))
+					for p+16 <= svcParamEnd {
+						ip := net.IP(bytes.Clone(response[p : p+16]))
 						ipv6Hint = append(ipv6Hint, ip)
-						offset += 16
+						p += 16
 					}
 					if len(ipv6Hint) > 0 {
 						records.IPv6Hint = &RecordAddresses{TTL: int64(ttl) + now, Addresses: ipv6Hint}
 					}
 				}
-				offset = svcParamEnd
+				p = svcParamEnd
 			}
 		case qtypeCNAME:
 			cname, _ = GetName(response, offset)
@@ -223,17 +238,21 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 // Reserve prefix bytes so BuildResponse can prepend the question without copying answers.
 func (records *Records) packAnswersLocked(qtype int, minTTL uint32, prefix int) (int, []byte) {
 	packA := func(rec *RecordAddresses) (int, []byte) {
+		addresses := rec.Addresses
+		count := len(addresses)
+		if count == 0 {
+			return 0, []byte{}
+		}
 		var ttl uint32
-		if rec.TTL > 0 {
-			ttl = uint32(rec.TTL - time.Now().Unix())
+		if rec.TTL > 0 && rec.TTL < PermanentTTL {
+			if rem := rec.TTL - time.Now().Unix(); rem > 0 {
+				ttl = uint32(rem)
+			}
 		}
 		ttl = max(ttl, minTTL)
 
-		count := 0
 		totalLen := 0
-		addresses := rec.Addresses
 		for _, ip := range addresses {
-			count++
 			if ip.To4() != nil {
 				totalLen += 16
 			} else {
@@ -241,32 +260,26 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32, prefix int) 
 			}
 		}
 
-		if count == 0 {
-			return 0, []byte{}
-		}
 		packet := make([]byte, prefix+totalLen)
 		answers := packet[prefix:]
 		length := 0
-		for i := 0; i < count; i++ {
-			ip := addresses[i]
+		for _, ip := range addresses {
 			if ip4 := ip.To4(); ip4 != nil {
-				copy(answers[length:], []byte{0xC0, 0x0C, 0x00, 1, 0x00, 0x01})
-				length += 6
-				binary.BigEndian.PutUint32(answers[length:], ttl)
-				length += 4
-				copy(answers[length:], []byte{0x00, 0x04})
-				length += 2
-				copy(answers[length:], ip4)
-				length += 4
-			} else {
-				copy(answers[length:], []byte{0xC0, 0x0C, 0x00, 28, 0x00, 0x01})
-				length += 6
-				binary.BigEndian.PutUint32(answers[length:], ttl)
-				length += 4
-				copy(answers[length:], []byte{0x00, 0x10})
-				length += 2
-				copy(answers[length:], ip)
+				answers[length], answers[length+1] = 0xC0, 0x0C
+				answers[length+2], answers[length+3] = 0x00, 1
+				answers[length+4], answers[length+5] = 0x00, 0x01
+				binary.BigEndian.PutUint32(answers[length+6:], ttl)
+				answers[length+10], answers[length+11] = 0x00, 0x04
+				copy(answers[length+12:], ip4)
 				length += 16
+			} else {
+				answers[length], answers[length+1] = 0xC0, 0x0C
+				answers[length+2], answers[length+3] = 0x00, 28
+				answers[length+4], answers[length+5] = 0x00, 0x01
+				binary.BigEndian.PutUint32(answers[length+6:], ttl)
+				answers[length+10], answers[length+11] = 0x00, 0x10
+				copy(answers[length+12:], ip)
+				length += 28
 			}
 		}
 
@@ -305,7 +318,8 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32, prefix int) 
 			}
 		}
 
-		echLen := len(records.ECH)
+		ech := records.activeECH(time.Now().Unix())
+		echLen := len(ech)
 		if echLen > 0 {
 			totalLen += 4 + echLen
 		}
@@ -367,7 +381,7 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32, prefix int) 
 			length += 2
 			binary.BigEndian.PutUint16(answers[length:], uint16(echLen))
 			length += 2
-			copy(answers[length:], records.ECH)
+			copy(answers[length:], ech)
 			length += echLen
 		}
 
@@ -434,6 +448,13 @@ func BuildNxdomain(request []byte, ttl uint32) []byte {
 	return response
 }
 
+func (records *Records) activeECH(now int64) []byte {
+	if records.ECH != nil && len(records.ECH.Data) > 0 && records.ECH.TTL > now {
+		return records.ECH.Data
+	}
+	return nil
+}
+
 // BuildResponse constructs a wire DNS response for request from records.
 func (records *Records) BuildResponse(request []byte, qtype int, minTTL uint32) []byte {
 	RecordMutex.RLock()
@@ -442,6 +463,7 @@ func (records *Records) BuildResponse(request []byte, qtype int, minTTL uint32) 
 	length := len(request)
 
 	if records.Index > 0 {
+		var ech []byte
 		extra := 0
 		switch qtype {
 		case qtypeA:
@@ -449,8 +471,9 @@ func (records *Records) BuildResponse(request []byte, qtype int, minTTL uint32) 
 		case qtypeAAAA:
 			return BuildNodata(request, minTTL)
 		case qtypeHTTPS:
+			ech = records.activeECH(time.Now().Unix())
 			// Fixed fields, maximum ALPN list, IPv4 hint and optional ECH.
-			extra = 15 + 16 + 8 + 4 + len(records.ECH)
+			extra = 15 + 16 + 8 + 4 + len(ech)
 		}
 		response := make([]byte, length+extra)
 		copy(response, request)
@@ -497,13 +520,13 @@ func (records *Records) BuildResponse(request []byte, qtype int, minTTL uint32) 
 			copy(response[length:], []byte{0, 4, 0, 4, fakeIP[0], fakeIP[1], fakeIP[2], fakeIP[3]})
 			length += 8
 
-			echLen := len(records.ECH)
+			echLen := len(ech)
 			if echLen > 0 {
 				copy(response[length:], []byte{0, 5})
 				length += 2
 				binary.BigEndian.PutUint16(response[length:], uint16(echLen))
 				length += 2
-				copy(response[length:], records.ECH)
+				copy(response[length:], ech)
 				length += echLen
 			}
 

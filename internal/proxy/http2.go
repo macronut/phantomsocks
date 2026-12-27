@@ -25,6 +25,7 @@ import (
 	"github.com/macronut/phantomsocks/internal/masque"
 	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/packet"
+	"github.com/macronut/phantomsocks/internal/quic"
 	"github.com/macronut/phantomsocks/internal/resolver"
 )
 
@@ -339,7 +340,7 @@ func (c *http2ProxyClient) DialUDP(ctx context.Context, host string, port int) (
 		_ = st.Close()
 		return nil, fmt.Errorf("http2 CONNECT-UDP %s rejected with HTTP %d", target, resp.StatusCode)
 	}
-	capsuleOK, err := parseCapsuleProtocolHeader(resp.Header.Values(capsuleProtocolHeaderName))
+	capsuleOK, err := quic.ParseCapsuleProtocolHeader(resp.Header.Values(capsuleProtocolHeaderName))
 	if err != nil || !capsuleOK {
 		_ = st.Close()
 		if err != nil {
@@ -350,7 +351,7 @@ func (c *http2ProxyClient) DialUDP(ctx context.Context, host string, port int) (
 
 	return &capsuleConnectUDPConn{
 		conn:   st,
-		parser: newProxyCapsuleParser(st),
+		parser: quic.NewCapsuleParser(st),
 		remote: httpProxyAddr{network: "udp", addr: target},
 	}, nil
 }
@@ -376,11 +377,6 @@ type http2StreamResponse struct {
 	err  error
 }
 
-type http2WriteOp struct {
-	fn   func() error
-	done chan error
-}
-
 type http2ProxyConn struct {
 	rawConn net.Conn
 	tlsConn net.Conn
@@ -389,11 +385,7 @@ type http2ProxyConn struct {
 
 	extendedConnectEnabled bool
 
-	ctrlMu      sync.Mutex
-	ctrlQueue   []http2WriteOp
-	ctrlNotify  chan struct{}
-	dataCh      chan http2WriteOp
-	writeDoneCh chan struct{}
+	writeQ *netutil.FrameWriteQueue
 
 	openMu sync.Mutex
 
@@ -437,9 +429,6 @@ func newHTTP2ProxyConn(
 		tlsConn:          tlsConn,
 		bw:               bw,
 		fr:               fr,
-		ctrlNotify:       make(chan struct{}, 1),
-		dataCh:           make(chan http2WriteOp, 128),
-		writeDoneCh:      make(chan struct{}),
 		connSendWin:      http2DefaultWindowSize,
 		peerInitialWin:   http2DefaultWindowSize,
 		peerMaxFrameSize: http2DefaultMaxFrameSize,
@@ -448,6 +437,14 @@ func newHTTP2ProxyConn(
 		pingAckCh:        make(chan [8]byte, 1),
 		done:             make(chan struct{}),
 	}
+	c.writeQ = netutil.NewFrameWriteQueue(netutil.FrameWriteQueueConfig{
+		Conn:         tlsConn,
+		Writer:       bw,
+		WriteTimeout: http2WriteTimeout,
+		StopCh:       c.done,
+		OnError:      c.closeWithError,
+		ClosedError:  c.closedError,
+	})
 
 	stopWatch := context.AfterFunc(ctx, func() {
 		c.closeWithError(ctx.Err())
@@ -542,7 +539,7 @@ ready:
 		return nil, fmt.Errorf("http2 proxy handshake: %w", ctx.Err())
 	}
 
-	go c.writeLoop()
+	go c.writeQ.Run()
 	go c.readLoop()
 	if keepAlivePeriod > 0 {
 		go c.keepAliveLoop(keepAlivePeriod, pingTimeout)
@@ -550,208 +547,12 @@ ready:
 	return c, nil
 }
 
-var errHTTP2StreamClosed = errors.New("http2 stream closed")
-
-func (c *http2ProxyConn) writeLoop() {
-	defer close(c.writeDoneCh)
-	var pending []chan error
-	const maxBatch = 64
-
-	notify := func(ch chan error, err error) {
-		select {
-		case ch <- err:
-		default:
-		}
-	}
-
-	runOp := func(op http2WriteOp) error {
-		err := op.fn()
-		if errors.Is(err, errHTTP2StreamClosed) {
-			if op.done != nil {
-				notify(op.done, net.ErrClosed)
-			}
-			return nil
-		}
-		if op.done != nil {
-			if err != nil {
-				notify(op.done, err)
-			} else {
-				pending = append(pending, op.done)
-			}
-		}
-		return err
-	}
-
-	flushBatch := func() error {
-		if len(pending) == 0 && c.bw.Buffered() == 0 {
-			_ = c.tlsConn.SetWriteDeadline(time.Time{})
-			return nil
-		}
-		_ = c.tlsConn.SetWriteDeadline(time.Now().Add(http2WriteTimeout))
-		err := c.bw.Flush()
-		_ = c.tlsConn.SetWriteDeadline(time.Time{})
-		for _, ch := range pending {
-			notify(ch, err)
-		}
-		clear(pending)
-		pending = pending[:0]
-		if err != nil {
-			c.closeWithError(err)
-		}
-		return err
-	}
-
-	for {
-		select {
-		case <-c.done:
-			return
-		default:
-		}
-
-		op, ok := c.popCtrl()
-		if !ok {
-			select {
-			case <-c.done:
-				return
-			case <-c.ctrlNotify:
-				if op, ok = c.popCtrl(); !ok {
-					continue
-				}
-			case op = <-c.dataCh:
-			}
-		}
-
-		_ = c.tlsConn.SetWriteDeadline(time.Now().Add(http2WriteTimeout))
-		if err := runOp(op); err != nil {
-			_ = c.tlsConn.SetWriteDeadline(time.Time{})
-			for _, ch := range pending {
-				notify(ch, err)
-			}
-			c.closeWithError(err)
-			return
-		}
-
-		for range maxBatch - 1 {
-			select {
-			case <-c.done:
-				_ = c.tlsConn.SetWriteDeadline(time.Time{})
-				err := c.closedError()
-				for _, ch := range pending {
-					notify(ch, err)
-				}
-				return
-			default:
-			}
-			next, ok := c.popCtrl()
-			if !ok {
-				select {
-				case <-c.done:
-					_ = c.tlsConn.SetWriteDeadline(time.Time{})
-					err := c.closedError()
-					for _, ch := range pending {
-						notify(ch, err)
-					}
-					return
-				case <-c.ctrlNotify:
-					next, ok = c.popCtrl()
-				case next = <-c.dataCh:
-					ok = true
-				default:
-				}
-				if !ok {
-					goto doFlush
-				}
-			}
-			if err := runOp(next); err != nil {
-				_ = c.tlsConn.SetWriteDeadline(time.Time{})
-				for _, ch := range pending {
-					notify(ch, err)
-				}
-				c.closeWithError(err)
-				return
-			}
-		}
-
-	doFlush:
-		if err := flushBatch(); err != nil {
-			return
-		}
-	}
-}
-
-const maxHTTP2CtrlQueue = 4096
-
-func (c *http2ProxyConn) pushCtrl(op http2WriteOp) bool {
-	c.ctrlMu.Lock()
-	if len(c.ctrlQueue) >= maxHTTP2CtrlQueue {
-		c.ctrlMu.Unlock()
-		c.closeWithError(errors.New("http2 control queue overflow"))
-		return false
-	}
-	c.ctrlQueue = append(c.ctrlQueue, op)
-	c.ctrlMu.Unlock()
-	select {
-	case c.ctrlNotify <- struct{}{}:
-	default:
-	}
-	return true
-}
-
-func (c *http2ProxyConn) popCtrl() (http2WriteOp, bool) {
-	c.ctrlMu.Lock()
-	if len(c.ctrlQueue) == 0 {
-		c.ctrlMu.Unlock()
-		return http2WriteOp{}, false
-	}
-	op := c.ctrlQueue[0]
-	var zero http2WriteOp
-	c.ctrlQueue[0] = zero
-	c.ctrlQueue = c.ctrlQueue[1:]
-	if len(c.ctrlQueue) == 0 {
-		c.ctrlQueue = nil
-	}
-	c.ctrlMu.Unlock()
-	return op, true
-}
-
 func (c *http2ProxyConn) enqueueWriteSync(fn func() error, ctrl bool) error {
-	select {
-	case <-c.done:
-		return c.closedError()
-	case <-c.writeDoneCh:
-		return c.closedError()
-	default:
-	}
-	done := make(chan error, 1)
-	op := http2WriteOp{fn: fn, done: done}
-	if ctrl {
-		if !c.pushCtrl(op) {
-			return c.closedError()
-		}
-	} else {
-		select {
-		case c.dataCh <- op:
-		case <-c.done:
-			return c.closedError()
-		case <-c.writeDoneCh:
-			return c.closedError()
-		}
-	}
-	select {
-	case err := <-done:
-		return err
-	case <-c.writeDoneCh:
-		return c.closedError()
-	}
+	return c.writeQ.EnqueueSync(fn, ctrl)
 }
 
 func (c *http2ProxyConn) enqueueCtrlAsync(fn func() error) {
-	select {
-	case <-c.done:
-		return
-	default:
-	}
-	c.pushCtrl(http2WriteOp{fn: fn})
+	c.writeQ.EnqueueCtrlAsync(fn)
 }
 
 func (c *http2ProxyConn) closedError() error {
@@ -1054,12 +855,24 @@ func (c *http2ProxyConn) readLoop() {
 			if st == nil {
 				continue
 			}
+			if len(data) > 0 {
+				if err := st.pushData(data); err != nil {
+					var se http2.StreamError
+					if errors.As(err, &se) {
+						c.mu.Lock()
+						if c.streams[f.StreamID] == st {
+							delete(c.streams, f.StreamID)
+						}
+						c.mu.Unlock()
+						st.closeLocal(err)
+						c.writeRSTStream(f.StreamID, se.Code)
+					}
+					continue
+				}
+			}
 			padLen := frameLen - uint32(len(data))
 			if padLen > 0 {
 				st.consumeStreamWindow(padLen)
-			}
-			if len(data) > 0 {
-				_ = st.pushData(data)
 			}
 			if f.StreamEnded() {
 				st.markPeerEOF()
@@ -1149,10 +962,7 @@ func (c *http2ProxyConn) keepAliveLoop(interval, timeout time.Duration) {
 
 		timer := time.NewTimer(timeout)
 		pingDone := make(chan error, 1)
-		if !c.pushCtrl(http2WriteOp{
-			fn:   func() error { return c.fr.WritePing(false, payload) },
-			done: pingDone,
-		}) {
+		if !c.writeQ.EnqueueCtrl(func() error { return c.fr.WritePing(false, payload) }, pingDone) {
 			timer.Stop()
 			return
 		}
@@ -1225,6 +1035,7 @@ type http2ProxyStream struct {
 	recvCond     *sync.Cond
 	recvChunks   [][]byte
 	recvHead     int
+	recvBuffered int
 	recvClosed   bool
 	recvErr      error
 	readDeadline time.Time
@@ -1272,6 +1083,10 @@ func (s *http2ProxyStream) pushData(data []byte) error {
 	if s.recvClosed {
 		return net.ErrClosed
 	}
+	if s.recvBuffered+len(cp) > int(http2RecvWindowSize) {
+		return http2.StreamError{StreamID: s.id, Code: http2.ErrCodeFlowControl}
+	}
+	s.recvBuffered += len(cp)
 	s.recvChunks = append(s.recvChunks, cp)
 	s.recvCond.Signal()
 	return nil
@@ -1339,6 +1154,7 @@ func (s *http2ProxyStream) Read(p []byte) (int, error) {
 	if len(s.recvChunks) == 0 {
 		s.recvChunks = nil
 	}
+	s.recvBuffered -= n
 	recvClosed := s.recvClosed
 	s.recvMu.Unlock()
 
@@ -1393,7 +1209,7 @@ func (s *http2ProxyStream) Write(p []byte) (int, error) {
 				s.conn.connSendWin += int64(chunk)
 				s.conn.wakeAllStreamsLocked()
 				s.conn.mu.Unlock()
-				return errHTTP2StreamClosed
+				return netutil.ErrWriteStreamClosed
 			}
 			return s.conn.fr.WriteData(s.id, false, payload)
 		}, false)
@@ -1420,9 +1236,10 @@ func (s *http2ProxyStream) closeLocal(err error) {
 			s.recvClosed = true
 			s.recvErr = err
 		}
-		if errors.Is(err, net.ErrClosed) {
+		if err != nil && !errors.Is(err, io.EOF) {
 			s.recvChunks = nil
 			s.recvHead = 0
+			s.recvBuffered = 0
 		}
 		s.recvCond.Broadcast()
 		s.recvMu.Unlock()

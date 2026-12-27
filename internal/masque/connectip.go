@@ -38,24 +38,6 @@ const (
 	defaultKeepAlive        = 25 * time.Second
 )
 
-func parseCapsuleProtocolHeader(values []string) (bool, error) {
-	if len(values) == 0 {
-		return false, errors.New("missing Capsule-Protocol response header")
-	}
-	if len(values) > 1 {
-		return false, errors.New("multiple Capsule-Protocol response headers")
-	}
-	item, _, _ := strings.Cut(strings.TrimSpace(values[0]), ";")
-	switch strings.TrimSpace(item) {
-	case "?1":
-		return true, nil
-	case "?0":
-		return false, nil
-	default:
-		return false, fmt.Errorf("invalid Capsule-Protocol header value %q", values[0])
-	}
-}
-
 func openOuterStreamConn(
 	ctx context.Context,
 	custom StreamConnOpener,
@@ -421,7 +403,7 @@ func (s *connectIPSession) alive() bool {
 func (s *connectIPSession) writeCapsule(ct capsuleType, value []byte) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	s.writeBuf = appendCapsule(s.writeBuf[:0], ct, value)
+	s.writeBuf = quic.AppendCapsule(s.writeBuf[:0], ct, value)
 	_, err := s.capsuleWriter.Write(s.writeBuf)
 	return err
 }
@@ -634,7 +616,7 @@ func (m *ConnectIPEndpoint) validateConnectIPResponse(resp *http.Response) error
 	staticMode := m.hasStaticAddresses()
 	capsuleHeaderVals := resp.Header.Values(capsuleProtocolHeader)
 	if len(capsuleHeaderVals) > 0 || !staticMode {
-		capsuleOK, err := parseCapsuleProtocolHeader(capsuleHeaderVals)
+		capsuleOK, err := quic.ParseCapsuleProtocolHeader(capsuleHeaderVals)
 		if err != nil || !capsuleOK {
 			if err != nil {
 				return fmt.Errorf("connect-ip response: %w", err)
@@ -760,7 +742,7 @@ func (m *ConnectIPEndpoint) runSession(ctx context.Context, sess *connectIPSessi
 }
 
 func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSession) error {
-	parser := newCapsuleParser(sess.capsuleReader)
+	parser := quic.NewCapsuleParser(sess.capsuleReader)
 	dgramBuf := make([]byte, maxDatagramCapsuleSize+1)
 	checkReady := func() {
 		if sess.stack.hasAssignedAddress() && sess.stack.hasPeerRoutes() {
@@ -779,6 +761,9 @@ func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSes
 		switch ct {
 		case capsuleDatagram:
 			if cr.N > maxDatagramCapsuleSize {
+				if cr.N > maxDiscardCapsuleSize {
+					return fmt.Errorf("DATAGRAM capsule too large to discard: %d bytes", cr.N)
+				}
 				if _, err := io.Copy(io.Discard, cr); err != nil {
 					if ctx.Err() != nil {
 						return nil
@@ -798,6 +783,9 @@ func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSes
 			sess.stack.handleInboundDatagram(dgramBuf[:n])
 
 		case capsuleAddressAssign:
+			if cr.N > maxControlCapsuleSize {
+				return fmt.Errorf("ADDRESS_ASSIGN capsule too large: %d bytes", cr.N)
+			}
 			assigned, err := decodeAddressAssign(cr)
 			if err != nil {
 				return err
@@ -825,6 +813,9 @@ func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSes
 			checkReady()
 
 		case capsuleRouteAdvertisement:
+			if cr.N > maxControlCapsuleSize {
+				return fmt.Errorf("ROUTE_ADVERTISEMENT capsule too large: %d bytes", cr.N)
+			}
 			routes, err := decodeRouteAdvertisement(cr)
 			if err != nil {
 				return err
@@ -833,12 +824,18 @@ func (m *ConnectIPEndpoint) readCapsules(ctx context.Context, sess *connectIPSes
 			checkReady()
 
 		case capsuleAddressRequest:
+			if cr.N > maxControlCapsuleSize {
+				return fmt.Errorf("ADDRESS_REQUEST capsule too large: %d bytes", cr.N)
+			}
 			if _, err := decodeAddressRequest(cr); err != nil {
 				return err
 			}
 
 		default:
 			// RFC 9297 Section 3.2: endpoints MUST ignore unknown capsule types.
+			if cr.N > maxDiscardCapsuleSize {
+				return fmt.Errorf("unknown capsule %d too large to discard: %d bytes", ct, cr.N)
+			}
 			if _, err := io.Copy(io.Discard, cr); err != nil {
 				return fmt.Errorf("discard unknown capsule %d: %w", ct, err)
 			}

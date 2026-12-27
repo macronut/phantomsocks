@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -80,7 +81,7 @@ func TestDNSResponseAddresses(t *testing.T) {
 
 func TestDNSFakeIPAndNegativeResponses(t *testing.T) {
 	origPrefix := VirtualAddrPrefix
-	t.Cleanup(func() { VirtualAddrPrefix = origPrefix })
+	t.Cleanup(func() { _ = SetVirtualAddrPrefix(origPrefix.String()) })
 
 	request := PackRequest("example.com", 1, 123, "", 0)
 	response := (&Records{Index: 0x1234}).BuildResponse(request, 1, 60)
@@ -394,7 +395,7 @@ func TestFakeIPTTLExpirationAndReuse(t *testing.T) {
 	Cache = make(map[string]*Records)
 	CacheMutex.Unlock()
 	t.Cleanup(func() {
-		VirtualAddrPrefix = origPrefix
+		_ = SetVirtualAddrPrefix(origPrefix.String())
 		CacheMutex.Lock()
 		Cache = origCache
 		CacheMutex.Unlock()
@@ -537,5 +538,128 @@ func TestLookupTCPLargeFragmentedAndUDPBounds(t *testing.T) {
 	}
 	if _, err := lookupUDP([]byte{1, 2, 3}, "127.0.0.1:53", false, 0, nil); err == nil {
 		t.Fatal("expected error for short UDP DNS request")
+	}
+}
+
+func TestDynamicECHCacheEvictionAndFlush(t *testing.T) {
+	origCache := Cache
+	origThresh := nextEvictThreshold
+	CacheMutex.Lock()
+	Cache = make(map[string]*Records)
+	nextEvictThreshold = maxDNSCacheEntries
+	CacheMutex.Unlock()
+	t.Cleanup(func() {
+		CacheMutex.Lock()
+		Cache = origCache
+		nextEvictThreshold = origThresh
+		CacheMutex.Unlock()
+	})
+
+	// Build a minimal HTTPS (Type 65) DNS response with svcParamECH (key=5).
+	req := PackRequest("ech.example", 65, 1, "", 0)
+	resp := make([]byte, 0, len(req)+32)
+	resp = append(resp, req...)
+	resp[2], resp[3] = 0x81, 0x80
+	binary.BigEndian.PutUint16(resp[6:8], 1) // ANCOUNT=1
+	echPayload := []byte{0x00, 0x04, 't', 'e', 's', 't'}
+	rdata := make([]byte, 0, 3+4+len(echPayload))
+	rdata = append(rdata, 0x00, 0x01, 0x00) // priority=1, target="."
+	rdata = binary.BigEndian.AppendUint16(rdata, svcParamECH)
+	rdata = binary.BigEndian.AppendUint16(rdata, uint16(len(echPayload)))
+	rdata = append(rdata, echPayload...)
+	resp = append(resp, 0xC0, 0x0C, 0x00, 65, 0x00, 0x01)
+	resp = binary.BigEndian.AppendUint32(resp, 60)
+	resp = binary.BigEndian.AppendUint16(resp, uint16(len(rdata)))
+	resp = append(resp, rdata...)
+
+	// Static ECH record (TTL == PermanentTTL) must NOT be overwritten or flushed.
+	staticRec := &Records{ECH: &RecordECH{TTL: PermanentTTL, Data: []byte("static")}}
+	staticRec.GetAnswers(resp, ServerOptions{})
+	if staticRec.ECH == nil || string(staticRec.ECH.Data) != "static" || staticRec.ECH.TTL != PermanentTTL {
+		t.Fatalf("static ECH was overwritten: %+v", staticRec.ECH)
+	}
+	StoreCache("static.example", staticRec)
+
+	// Dynamic ECH entries must be evicted and flushed.
+	for i := range maxDNSCacheEntries + 50 {
+		rec := &Records{}
+		rec.GetAnswers(resp, ServerOptions{})
+		if rec.ECH == nil || len(rec.ECH.Data) == 0 || rec.ECH.TTL == PermanentTTL || rec.ECH.TTL <= time.Now().Unix()-1 {
+			t.Fatalf("expected dynamic ECH TTL to be set, got %+v", rec.ECH)
+		}
+		StoreCache("ech-"+strconv.Itoa(i)+".example", rec)
+	}
+
+	CacheMutex.RLock()
+	cacheLen := len(Cache)
+	CacheMutex.RUnlock()
+	if cacheLen > maxDNSCacheEntries {
+		t.Fatalf("dynamic ECH entries pinned DNS cache: len=%d > %d", cacheLen, maxDNSCacheEntries)
+	}
+
+	FlushAllCache()
+	RecordMutex.RLock()
+	staticKept := staticRec.ECH != nil && staticRec.ECH.TTL == PermanentTTL && string(staticRec.ECH.Data) == "static"
+	RecordMutex.RUnlock()
+	if !staticKept {
+		t.Fatal("FlushAllCache cleared static ECH entry")
+	}
+}
+
+func TestLookupTCPDNS64TruncatedAndImmutable(t *testing.T) {
+	req := PackRequest("example.com", 28, 7, "", 0)
+	origReq := bytes.Clone(req)
+	prefix := make([]byte, 12)
+
+	// Mock server returns truncated response with ANCOUNT=1 and no answer bytes.
+	truncated := bytes.Clone(req)
+	truncated[2], truncated[3] = 0x81, 0x80
+	binary.BigEndian.PutUint16(truncated[6:8], 1)
+
+	_, err := LookupTCPDNS64(req, "127.0.0.1:53", len(req), prefix, func(_ string, payload []byte) (net.Conn, error) {
+		c, s := net.Pipe()
+		go func() {
+			defer s.Close()
+			var hdr [2]byte
+			binary.BigEndian.PutUint16(hdr[:], uint16(len(truncated)))
+			_, _ = s.Write(hdr[:])
+			_, _ = s.Write(truncated)
+		}()
+		return c, nil
+	})
+	if err == nil {
+		t.Fatal("expected error for truncated DNS64 response, got nil")
+	}
+	if !bytes.Equal(req, origReq) {
+		t.Fatalf("LookupTCPDNS64 mutated caller's request buffer: got %x, want %x", req, origReq)
+	}
+}
+
+func TestLookupTFOOneByteFragmentedReply(t *testing.T) {
+	req := PackRequest("example.com", 1, 11, "", 0)
+	wantResp := bytes.Clone(req)
+	wantResp[2], wantResp[3] = 0x81, 0x80
+
+	resp, err := LookupTFO(req, "127.0.0.1:53", func(_ *net.TCPAddr, _ []byte) (net.Conn, error) {
+		c, s := net.Pipe()
+		go func() {
+			defer s.Close()
+			var frame []byte
+			frame = binary.BigEndian.AppendUint16(frame, uint16(len(wantResp)))
+			frame = append(frame, wantResp...)
+			for _, b := range frame {
+				_, _ = s.Write([]byte{b})
+			}
+		}()
+		return c, nil
+	})
+	if err != nil {
+		t.Fatalf("LookupTFO fragmented reply failed: %v", err)
+	}
+	if !bytes.Equal(resp, wantResp) {
+		t.Fatalf("LookupTFO resp = %x, want %x", resp, wantResp)
+	}
+	if _, err := LookupTFO(make([]byte, 0x10000), "127.0.0.1:53", nil); err == nil {
+		t.Fatal("expected error for oversized TFO request")
 	}
 }

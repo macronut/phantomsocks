@@ -238,7 +238,7 @@ func (ts *testConnectIPServer) handleConnectIP(w http.ResponseWriter, r *http.Re
 		http.Error(w, "proxy auth required", http.StatusProxyAuthRequired)
 		return
 	}
-	if ok, err := parseCapsuleProtocolHeader(r.Header.Values(http3.CapsuleProtocolHeader)); err != nil || !ok {
+	if ok, err := quic.ParseCapsuleProtocolHeader(r.Header.Values(http3.CapsuleProtocolHeader)); err != nil || !ok {
 		http.Error(w, "missing Capsule-Protocol", http.StatusBadRequest)
 		return
 	}

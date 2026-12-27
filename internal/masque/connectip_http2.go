@@ -34,16 +34,18 @@ const (
 // h2StreamPipe is a bounded-by-HTTP/2-flow-control chunked byte queue connecting the
 // HTTP/2 frame reader loop to readCapsules without retaining multi-MiB backing buffers.
 type h2StreamPipe struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	chunks [][]byte
-	head   int
-	closed bool
-	err    error
+	mu          sync.Mutex
+	cond        *sync.Cond
+	chunks      [][]byte
+	head        int
+	buffered    int
+	maxBuffered int
+	closed      bool
+	err         error
 }
 
 func newH2StreamPipe() *h2StreamPipe {
-	p := &h2StreamPipe{}
+	p := &h2StreamPipe{maxBuffered: int(h2RecvWindowSize)}
 	p.cond = sync.NewCond(&p.mu)
 	return p
 }
@@ -58,6 +60,10 @@ func (p *h2StreamPipe) push(data []byte) error {
 	if p.closed {
 		return net.ErrClosed
 	}
+	if p.maxBuffered > 0 && p.buffered+len(cp) > p.maxBuffered {
+		return http2.StreamError{StreamID: h2ConnectIPStreamID, Code: http2.ErrCodeFlowControl}
+	}
+	p.buffered += len(cp)
 	p.chunks = append(p.chunks, cp)
 	p.cond.Signal()
 	return nil
@@ -68,6 +74,11 @@ func (p *h2StreamPipe) closeWithError(err error) {
 	if !p.closed {
 		p.closed = true
 		p.err = err
+		if err != nil && !errors.Is(err, io.EOF) {
+			p.chunks = nil
+			p.head = 0
+			p.buffered = 0
+		}
 		p.cond.Broadcast()
 	}
 	p.mu.Unlock()
@@ -100,6 +111,7 @@ func (p *h2StreamPipe) Read(dst []byte) (int, error) {
 	if len(p.chunks) == 0 {
 		p.chunks = nil
 	}
+	p.buffered -= n
 	return n, nil
 }
 

@@ -187,6 +187,30 @@ func Handshake(outbound *config.Outbound, conn net.Conn, sender packet.PacketSen
 	return conn, nil
 }
 
+const maxHTTPProxyRespHeader = 8192
+
+func readHTTPProxyResponseHead(conn net.Conn, maxBytes int) ([]byte, error) {
+	head := make([]byte, 0, 128)
+	var b [1]byte
+	for len(head) < maxBytes {
+		n, err := conn.Read(b[:])
+		if n > 0 {
+			head = append(head, b[0])
+			if len(head) >= 4 && bytes.Equal(head[len(head)-4:], []byte("\r\n\r\n")) {
+				return head, nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return nil, errors.New("proxy response header too large")
+}
+
+func isHTTPProxyOK(head []byte) bool {
+	return bytes.HasPrefix(head, []byte("HTTP/1.1 200 ")) || bytes.HasPrefix(head, []byte("HTTP/1.0 200 "))
+}
+
 func handshakeHTTP(outbound *config.Outbound, conn net.Conn, sender packet.PacketSender, host string, port int, tcpHint uint32) (uint32, error) {
 	request := buildConnectRequest(outbound, host, port)
 	var proxySeq uint32
@@ -229,9 +253,8 @@ func handshakeHTTP(outbound *config.Outbound, conn net.Conn, sender packet.Packe
 		proxySeq += uint32(n)
 	}
 
-	var response [128]byte
-	n, err := conn.Read(response[:])
-	if err != nil || !bytes.HasPrefix(response[:n], []byte("HTTP/1.1 200 ")) {
+	response, err := readHTTPProxyResponseHead(conn, maxHTTPProxyRespHeader)
+	if err != nil || !isHTTPProxyOK(response) {
 		return 0, errors.New("failed to connect to proxy")
 	}
 	return proxySeq, nil
@@ -252,9 +275,8 @@ func handshakeHTTPS(outbound *config.Outbound, conn net.Conn, sender packet.Pack
 		return conn, err
 	}
 
-	var response [128]byte
-	n, err = conn.Read(response[:])
-	if err != nil || !bytes.HasPrefix(response[:n], []byte("HTTP/1.1 200 ")) {
+	response, err := readHTTPProxyResponseHead(conn, maxHTTPProxyRespHeader)
+	if err != nil || !isHTTPProxyOK(response) {
 		return conn, errors.New("failed to connect to proxy")
 	}
 	return conn, nil
@@ -306,7 +328,7 @@ func handshakeSOCKS5(outbound *config.Outbound, conn net.Conn, sender packet.Pac
 
 	written, err := socks5.NegotiateAuth(conn, outbound.Authorization)
 	if err != nil {
-		return nil, 0, errInvalidProxy
+		return conn, 0, errInvalidProxy
 	}
 	proxySeq := uint32(written)
 
@@ -331,6 +353,9 @@ func handshakeSOCKS5(outbound *config.Outbound, conn net.Conn, sender packet.Pac
 	}
 
 	if host != "" {
+		if len(host) > 255 {
+			return conn, 0, errInvalidProxy
+		}
 		copy(b[:], []byte{0x05, 0x01, 0x00, 0x03})
 		hostLen := len(host)
 		b[4] = byte(hostLen)
@@ -343,12 +368,12 @@ func handshakeSOCKS5(outbound *config.Outbound, conn net.Conn, sender packet.Pac
 	}
 	proxySeq += uint32(n)
 
-	n, err = conn.Read(b[:])
+	rep, _, err := socks5.ReadAddrReply(conn)
 	if err != nil {
 		return conn, 0, err
 	}
-	if n < 2 || b[0] != 0x05 || b[1] != 0x00 {
-		return nil, 0, errInvalidProxy
+	if rep != 0x00 {
+		return conn, 0, errInvalidProxy
 	}
 	return conn, proxySeq, nil
 }
@@ -569,47 +594,16 @@ func completeSOCKS5UDPAssociate(
 		tcpConn.Close()
 		return nil, err
 	}
-	if _, err := io.ReadFull(tcpConn, b[:4]); err != nil {
+	rep, boundAddr, err := socks5.ReadAddrReply(tcpConn)
+	if err != nil {
 		tcpConn.Close()
 		return nil, err
 	}
-	if b[0] != 0x05 || b[1] != 0x00 {
+	if rep != 0x00 || boundAddr == nil {
 		tcpConn.Close()
 		return nil, errInvalidProxy
 	}
-
-	var udpAddr net.UDPAddr
-	switch b[3] {
-	case 0x01:
-		if _, err := io.ReadFull(tcpConn, b[4:10]); err != nil {
-			tcpConn.Close()
-			return nil, err
-		}
-		udpAddr.IP = net.IP(b[4:8])
-		udpAddr.Port = int(binary.BigEndian.Uint16(b[8:10]))
-	case 0x03:
-		if _, err := io.ReadFull(tcpConn, b[4:5]); err != nil {
-			tcpConn.Close()
-			return nil, err
-		}
-		hostLen := int(b[4])
-		if _, err := io.ReadFull(tcpConn, b[5:7+hostLen]); err != nil {
-			tcpConn.Close()
-			return nil, err
-		}
-		udpAddr.IP = net.ParseIP(string(b[5 : 5+hostLen]))
-		udpAddr.Port = int(binary.BigEndian.Uint16(b[5+hostLen:]))
-	case 0x04:
-		if _, err := io.ReadFull(tcpConn, b[4:22]); err != nil {
-			tcpConn.Close()
-			return nil, err
-		}
-		udpAddr.IP = net.IP(b[4:20])
-		udpAddr.Port = int(binary.BigEndian.Uint16(b[20:22]))
-	default:
-		tcpConn.Close()
-		return nil, errInvalidProxy
-	}
+	udpAddr := net.UDPAddr{IP: boundAddr.IP, Port: boundAddr.Port}
 
 	relayHost := fallbackRelayHost
 	if udpAddr.IP != nil && !udpAddr.IP.IsUnspecified() {
@@ -618,10 +612,7 @@ func completeSOCKS5UDPAssociate(
 		udpAddr.IP = parsed
 	}
 
-	var (
-		udpConn net.Conn
-		err     error
-	)
+	var udpConn net.Conn
 	if outbound.UsesProxyDevice() {
 		udpConn, err = DialUDPWithDeadline(outbound.DeviceOutbound, relayHost, udpAddr.Port, deadline)
 	} else if outbound.UsesTunnel() {

@@ -17,6 +17,7 @@ import (
 	"github.com/macronut/phantomsocks/internal/dns"
 	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/proxy"
+	"github.com/macronut/phantomsocks/internal/quic"
 )
 
 const connectUDPPrefix = "/.well-known/masque/udp/"
@@ -90,7 +91,7 @@ func serveConnectUDPRequest(client net.Conn, br *bufio.Reader, req *http.Request
 		return
 	}
 
-	capsuleOK, err := proxy.ParseCapsuleProtocolHeader(req.Header.Values("Capsule-Protocol"))
+	capsuleOK, err := quic.ParseCapsuleProtocolHeader(req.Header.Values("Capsule-Protocol"))
 	if err != nil || !capsuleOK {
 		writeHTTPError(client, http.StatusBadRequest, "Bad Request")
 		return

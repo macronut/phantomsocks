@@ -9,6 +9,8 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/macronut/godivert"
 
@@ -65,6 +67,7 @@ func (winDivertBackend) Redirect(dst string, toPort int, forward bool) {
 	}
 	defer winDivertLocal.Close()
 
+	var sendMu sync.Mutex
 	if forward {
 		winDivertLock.Lock()
 		forwardFilter := fmt.Sprintf("(%s) and (ip.SrcAddr>192.168.137.0 and ip.SrcAddr<192.168.137.255)", dstFilter)
@@ -74,16 +77,37 @@ func (winDivertBackend) Redirect(dst string, toPort int, forward bool) {
 			slog.Error("winDivert open forward failed", "filter", forwardFilter, "err", err)
 			return
 		}
+		var (
+			closeForwardOnce sync.Once
+			forwardClosed    atomic.Bool
+		)
+		closeForward := func() {
+			closeForwardOnce.Do(func() {
+				forwardClosed.Store(true)
+				_ = winDivertForward.Close()
+			})
+		}
+		defer closeForward()
 
 		go func() {
-			defer winDivertForward.Close()
+			defer closeForward()
 
+			consecutiveErrs := 0
 			for {
 				pkt, err := winDivertForward.Recv()
 				if err != nil {
-					slog.Error("winDivert error", "err", err)
+					if forwardClosed.Load() {
+						return
+					}
+					consecutiveErrs++
+					slog.Error("winDivert forward recv failed", "err", err, "consecutive", consecutiveErrs)
+					if consecutiveErrs >= winDivertMaxRecvErrors {
+						return
+					}
+					time.Sleep(time.Duration(consecutiveErrs) * 20 * time.Millisecond)
 					continue
 				}
+				consecutiveErrs = 0
 				raw := pkt.Raw
 				if len(raw) < 20 || raw[0]>>4 != 4 {
 					continue
@@ -102,19 +126,28 @@ func (winDivertBackend) Redirect(dst string, toPort int, forward bool) {
 					false, 0, true, uint16(toPort),
 				)
 				pkt.CalcNewChecksum(winDivertLocal)
-				winDivertLocal.Send(pkt)
+				sendMu.Lock()
+				_, _ = winDivertLocal.Send(pkt)
+				sendMu.Unlock()
 			}
 		}()
 	}
 
 	var localIP [4]byte
 	var hasLocalIP bool
+	consecutiveErrs := 0
 	for {
 		pkt, err := winDivertLocal.Recv()
 		if err != nil {
-			slog.Error("winDivert error", "err", err)
+			consecutiveErrs++
+			slog.Error("winDivert redirect recv failed", "err", err, "consecutive", consecutiveErrs)
+			if consecutiveErrs >= winDivertMaxRecvErrors {
+				return
+			}
+			time.Sleep(time.Duration(consecutiveErrs) * 20 * time.Millisecond)
 			continue
 		}
+		consecutiveErrs = 0
 		raw := pkt.Raw
 		if len(raw) < 20 || raw[0]>>4 != 4 {
 			continue
@@ -154,7 +187,9 @@ func (winDivertBackend) Redirect(dst string, toPort int, forward bool) {
 		}
 
 		pkt.CalcNewChecksum(winDivertLocal)
-		winDivertLocal.Send(pkt)
+		sendMu.Lock()
+		_, _ = winDivertLocal.Send(pkt)
+		sendMu.Unlock()
 	}
 }
 
@@ -182,12 +217,19 @@ func (winDivertBackend) RedirectDNS(handle func(qname string, request []byte) ([
 	sem := make(chan struct{}, maxDNSWorkers)
 	var sendMu sync.Mutex
 
+	consecutiveErrs := 0
 	for {
 		pkt, err := winDivertDNS.Recv()
 		if err != nil {
-			slog.Error("winDivert error", "err", err)
+			consecutiveErrs++
+			slog.Error("winDivert DNS recv failed", "err", err, "consecutive", consecutiveErrs)
+			if consecutiveErrs >= winDivertMaxRecvErrors {
+				return
+			}
+			time.Sleep(time.Duration(consecutiveErrs) * 20 * time.Millisecond)
 			continue
 		}
+		consecutiveErrs = 0
 		if len(pkt.Raw) < 28 {
 			continue
 		}
@@ -198,6 +240,9 @@ func (winDivertBackend) RedirectDNS(handle func(qname string, request []byte) ([
 			ipHeadLen = 40
 		} else {
 			ipHeadLen = int(pkt.Raw[0]&0xF) * 4
+			if ipHeadLen < 20 {
+				continue
+			}
 		}
 		const udpHeadLen = 8
 		if ipHeadLen+udpHeadLen >= len(pkt.Raw) {
@@ -223,6 +268,10 @@ func (winDivertBackend) RedirectDNS(handle func(qname string, request []byte) ([
 					var packetSize int
 					if ipv6 {
 						packetSize = 40 + udpSize
+						if packetSize > 0xFFFF {
+							dnsRedirectBufPool.Put(bufPtr)
+							return
+						}
 						if cap(rawBuf) < packetSize {
 							rawBuf = make([]byte, packetSize)
 						}
@@ -235,6 +284,10 @@ func (winDivertBackend) RedirectDNS(handle func(qname string, request []byte) ([
 						copy(rawBuf[ipHeadLen+2:], pkt.Raw[ipHeadLen:ipHeadLen+2])
 					} else {
 						packetSize = 20 + udpSize
+						if packetSize > 0xFFFF {
+							dnsRedirectBufPool.Put(bufPtr)
+							return
+						}
 						if cap(rawBuf) < packetSize {
 							rawBuf = make([]byte, packetSize)
 						}

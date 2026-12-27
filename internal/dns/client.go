@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -113,8 +114,9 @@ func LookupTCPDNS64(request []byte, address string, offset int, prefix []byte, d
 		return nil, errors.New("invalid DNS64 request parameters")
 	}
 
-	binary.BigEndian.PutUint16(request[offset-4:offset-2], 1)
-	response, err := LookupTCP(request, address, dialFn)
+	req := bytes.Clone(request)
+	binary.BigEndian.PutUint16(req[offset-4:offset-2], 1)
+	response, err := LookupTCP(req, address, dialFn)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +134,7 @@ func LookupTCPDNS64(request []byte, address string, offset int, prefix []byte, d
 		for {
 			if offset >= len(response) {
 				slog.Debug("DNS64 truncated response", "offset", offset)
-				return nil, nil
+				return nil, errors.New("DNS64 truncated response")
 			}
 			length := response[offset]
 			offset++
@@ -143,7 +145,7 @@ func LookupTCPDNS64(request []byte, address string, offset int, prefix []byte, d
 				offset += int(length)
 				if offset+2 > len(response) {
 					slog.Debug("DNS64 truncated response", "offset", offset)
-					return nil, nil
+					return nil, errors.New("DNS64 truncated response")
 				}
 			} else {
 				offset++
@@ -152,7 +154,7 @@ func LookupTCPDNS64(request []byte, address string, offset int, prefix []byte, d
 		}
 		if offset+10 > len(response) {
 			slog.Debug("DNS64 truncated response", "offset", offset)
-			return nil, nil
+			return nil, errors.New("DNS64 truncated response")
 		}
 
 		response6 = append(response6, response[offset4:offset]...)
@@ -163,7 +165,7 @@ func LookupTCPDNS64(request []byte, address string, offset int, prefix []byte, d
 		offset += 10
 		if offset+int(dataLen) > len(response) {
 			slog.Debug("DNS64 truncated response", "offset", offset)
-			return nil, nil
+			return nil, errors.New("DNS64 truncated response")
 		}
 		offset += int(dataLen)
 		if aType == 1 && dataLen == 4 {
@@ -317,41 +319,22 @@ func lookupHTTPS(request []byte, u *url.URL, tlsConfig *tls.Config) ([]byte, err
 
 // LookupTFO sends a DNS request over TCP Fast Open using dialFn.
 func LookupTFO(request []byte, address string, dialFn TFODialFunc) ([]byte, error) {
-	data := make([]byte, max(1024, len(request)+2))
-	binary.BigEndian.PutUint16(data[:2], uint16(len(request)))
-	copy(data[2:], request)
+	if len(request) == 0 || len(request) > 0xFFFF {
+		return nil, errors.New("dns tfo request size out of range")
+	}
+	frame := make([]byte, len(request)+2)
+	binary.BigEndian.PutUint16(frame[:2], uint16(len(request)))
+	copy(frame[2:], request)
 
 	addr, err := net.ResolveTCPAddr("tcp", address)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := dialFn(addr, data[:len(request)+2])
+	conn, err := dialFn(addr, frame)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(dnsDialTimeout))
-
-	n, err := conn.Read(data)
-	if err != nil {
-		return nil, err
-	}
-	if n < 2 {
-		return nil, io.ErrUnexpectedEOF
-	}
-	length := int(binary.BigEndian.Uint16(data[:2])) + 2
-	if length > len(data) {
-		resized := make([]byte, length)
-		copy(resized, data[:n])
-		data = resized
-	}
-	recvLen := n
-	for recvLen < length && n > 0 {
-		n, err = conn.Read(data[recvLen:])
-		if err != nil {
-			return nil, err
-		}
-		recvLen += n
-	}
-	return data[2:recvLen], nil
+	return readFramedDNS(conn)
 }

@@ -25,6 +25,8 @@ import (
 
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/masque"
+	"github.com/macronut/phantomsocks/internal/netutil"
+	"github.com/macronut/phantomsocks/internal/quic"
 )
 
 func newHTTP2TestCert(t *testing.T, dnsName string) tls.Certificate {
@@ -281,16 +283,14 @@ func (ts *testHTTP2ProxyServer) serve(tc *tls.Conn) {
 				go func(id uint32, p *h2TestRing) {
 					// Send an unknown capsule + non-zero context DATAGRAM capsule to verify client filtering.
 					var noise []byte
-					noise = appendProxyVarint(noise, 0x99)
-					noise = appendProxyVarint(noise, 4)
-					noise = append(noise, "skip"...)
-					noise = appendProxyVarint(noise, capsuleTypeDatagram)
-					noise = appendProxyVarint(noise, 5)
-					noise = appendProxyVarint(noise, 7)
+					noise = quic.AppendCapsule(noise, 0x99, []byte("skip"))
+					noise = quic.AppendVarint(noise, capsuleTypeDatagram)
+					noise = quic.AppendVarint(noise, 5)
+					noise = quic.AppendVarint(noise, 7)
 					noise = append(noise, "drop"...)
 					_ = writeData(id, noise)
 
-					parser := newProxyCapsuleParser(p)
+					parser := quic.NewCapsuleParser(p)
 					for {
 						ct, cr, err := parser.Next()
 						if err != nil {
@@ -304,15 +304,15 @@ func (ts *testHTTP2ProxyServer) serve(tc *tls.Conn) {
 						if err != nil {
 							return
 						}
-						cid, n, err := parseProxyVarint(dg)
+						cid, n, err := quic.ParseVarint(dg)
 						if err != nil || cid != connectUDPDatagramCtxID {
 							continue
 						}
 						reply := append([]byte("udp:"), dg[n:]...)
 						var out []byte
-						out = appendProxyVarint(out, capsuleTypeDatagram)
-						out = appendProxyVarint(out, uint64(1+len(reply)))
-						out = appendProxyVarint(out, connectUDPDatagramCtxID)
+						out = quic.AppendVarint(out, capsuleTypeDatagram)
+						out = quic.AppendVarint(out, uint64(1+len(reply)))
+						out = quic.AppendVarint(out, connectUDPDatagramCtxID)
 						out = append(out, reply...)
 						if err := writeData(id, out); err != nil {
 							return
@@ -581,14 +581,12 @@ func TestHTTP1ConnectUDPUpgrade(t *testing.T) {
 				// Send response headers plus an unknown capsule in the same write to verify bufio preservation.
 				var out bytes.Buffer
 				out.WriteString(resp)
-				out.Write(appendProxyVarint(nil, 0x99))
-				out.Write(appendProxyVarint(nil, 4))
-				out.WriteString("skip")
+				out.Write(quic.AppendCapsule(nil, 0x99, []byte("skip")))
 				if _, err := conn.Write(out.Bytes()); err != nil {
 					return
 				}
 
-				parser := newProxyCapsuleParser(br)
+				parser := quic.NewCapsuleParser(br)
 				for {
 					ct, cr, err := parser.Next()
 					if err != nil {
@@ -602,15 +600,15 @@ func TestHTTP1ConnectUDPUpgrade(t *testing.T) {
 					if err != nil {
 						return
 					}
-					cid, n, err := parseProxyVarint(dg)
+					cid, n, err := quic.ParseVarint(dg)
 					if err != nil || cid != connectUDPDatagramCtxID {
 						continue
 					}
 					reply := append([]byte("h1udp:"), dg[n:]...)
 					var frame []byte
-					frame = appendProxyVarint(frame, capsuleTypeDatagram)
-					frame = appendProxyVarint(frame, uint64(1+len(reply)))
-					frame = appendProxyVarint(frame, connectUDPDatagramCtxID)
+					frame = quic.AppendVarint(frame, capsuleTypeDatagram)
+					frame = quic.AppendVarint(frame, uint64(1+len(reply)))
+					frame = quic.AppendVarint(frame, connectUDPDatagramCtxID)
 					frame = append(frame, reply...)
 					if _, err := conn.Write(frame); err != nil {
 						return
@@ -726,10 +724,20 @@ func TestCapsuleConnectUDPConnTruncatedVarintEOF(t *testing.T) {
 }
 
 func TestHTTP2ProxyConnFIFOControlQueue(t *testing.T) {
+	cPipe, sPipe := net.Pipe()
+	defer cPipe.Close()
+	defer sPipe.Close()
+	done := make(chan struct{})
+	defer close(done)
+
+	bw := bufio.NewWriterSize(cPipe, 4096)
 	c := &http2ProxyConn{
-		ctrlNotify: make(chan struct{}, 1),
-		dataCh:     make(chan http2WriteOp, 4),
-		done:       make(chan struct{}),
+		done: done,
+		writeQ: netutil.NewFrameWriteQueue(netutil.FrameWriteQueueConfig{
+			Conn:   cPipe,
+			Writer: bw,
+			StopCh: done,
+		}),
 	}
 	const count = 300
 	var order []int
@@ -743,15 +751,12 @@ func TestHTTP2ProxyConnFIFOControlQueue(t *testing.T) {
 			return nil
 		})
 	}
-	for range count {
-		op, ok := c.popCtrl()
-		if !ok {
-			t.Fatal("expected queued control op")
-		}
-		if err := op.fn(); err != nil {
-			t.Fatal(err)
-		}
+	go c.writeQ.Run()
+	if err := c.enqueueWriteSync(func() error { return nil }, true); err != nil {
+		t.Fatal(err)
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	if len(order) != count {
 		t.Fatalf("got %d ops, want %d", len(order), count)
 	}
@@ -763,11 +768,13 @@ func TestHTTP2ProxyConnFIFOControlQueue(t *testing.T) {
 }
 
 func TestHTTP2StreamDeadlinesAfterCloseAndRecvShrink(t *testing.T) {
+	done := make(chan struct{})
 	conn := &http2ProxyConn{
-		streams:    make(map[uint32]*http2ProxyStream),
-		ctrlNotify: make(chan struct{}, 1),
-		dataCh:     make(chan http2WriteOp, 4),
-		done:       make(chan struct{}),
+		streams: make(map[uint32]*http2ProxyStream),
+		done:    done,
+		writeQ: netutil.NewFrameWriteQueue(netutil.FrameWriteQueueConfig{
+			StopCh: done,
+		}),
 	}
 	st := newHTTP2ProxyStream(conn, 1, 65535, &net.TCPAddr{})
 
@@ -798,5 +805,20 @@ func TestHTTP2StreamDeadlinesAfterCloseAndRecvShrink(t *testing.T) {
 	conn.mu.Unlock()
 	if rt != nil || wt != nil {
 		t.Fatalf("expected nil timers after close, got readTimer=%v writeTimer=%v", rt, wt)
+	}
+}
+
+func TestHTTP2ProxyStreamFlowControlBound(t *testing.T) {
+	st := newHTTP2ProxyStream(nil, 1, 65535, nil)
+	chunk := make([]byte, 64<<10)
+	for i := range int(http2RecvWindowSize) / len(chunk) {
+		if err := st.pushData(chunk); err != nil {
+			t.Fatalf("pushData #%d failed unexpectedly: %v", i, err)
+		}
+	}
+	err := st.pushData([]byte("overflow"))
+	var se http2.StreamError
+	if !errors.As(err, &se) || se.Code != http2.ErrCodeFlowControl {
+		t.Fatalf("expected ErrCodeFlowControl, got %v", err)
 	}
 }

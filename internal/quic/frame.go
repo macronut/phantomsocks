@@ -4,8 +4,8 @@ import "errors"
 
 func buildCryptoFrame(offset uint64, data []byte) []byte {
 	frame := []byte{0x06}
-	frame = append(frame, writeVarint(offset)...)
-	frame = append(frame, writeVarint(uint64(len(data)))...)
+	frame = AppendVarint(frame, offset)
+	frame = AppendVarint(frame, uint64(len(data)))
 	return append(frame, data...)
 }
 
@@ -25,7 +25,7 @@ func varintAt(data []byte, off *int) (uint64, error) {
 	if *off >= len(data) {
 		return 0, errors.New("short varint")
 	}
-	value, n, err := readVarint(data[*off:])
+	value, n, err := ParseVarint(data[*off:])
 	if err != nil {
 		return 0, err
 	}
@@ -100,22 +100,22 @@ func appendAckFrame(dst []byte, ack ackFrame) ([]byte, error) {
 		}
 	}
 	dst = append(dst, ack.frameType)
-	dst = append(dst, writeVarint(ack.ranges[0].largest)...)
-	dst = append(dst, writeVarint(ack.delay)...)
-	dst = append(dst, writeVarint(uint64(len(ack.ranges)-1))...)
-	dst = append(dst, writeVarint(ack.ranges[0].largest-ack.ranges[0].smallest)...)
+	dst = AppendVarint(dst, ack.ranges[0].largest)
+	dst = AppendVarint(dst, ack.delay)
+	dst = AppendVarint(dst, uint64(len(ack.ranges)-1))
+	dst = AppendVarint(dst, ack.ranges[0].largest-ack.ranges[0].smallest)
 	for i := 1; i < len(ack.ranges); i++ {
 		previous := ack.ranges[i-1]
 		current := ack.ranges[i]
 		if current.largest+2 > previous.smallest {
 			return nil, errors.New("overlapping ACK ranges")
 		}
-		dst = append(dst, writeVarint(previous.smallest-current.largest-2)...)
-		dst = append(dst, writeVarint(current.largest-current.smallest)...)
+		dst = AppendVarint(dst, previous.smallest-current.largest-2)
+		dst = AppendVarint(dst, current.largest-current.smallest)
 	}
 	if ack.frameType == 0x03 {
 		for _, count := range ack.ecn {
-			dst = append(dst, writeVarint(count)...)
+			dst = AppendVarint(dst, count)
 		}
 	}
 	return dst, nil

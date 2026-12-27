@@ -452,7 +452,7 @@ func (c *http3Client) DialUDP(ctx context.Context, host string, port int) (net.C
 		_ = reqStream.Close()
 		return nil, fmt.Errorf("connect-udp rejected with HTTP %d", resp.StatusCode)
 	}
-	capsuleOK, err := parseCapsuleProtocolHeader(resp.Header.Values(http3.CapsuleProtocolHeader))
+	capsuleOK, err := quic.ParseCapsuleProtocolHeader(resp.Header.Values(http3.CapsuleProtocolHeader))
 	if err != nil || !capsuleOK {
 		reqStream.CancelRead(0)
 		_ = reqStream.Close()

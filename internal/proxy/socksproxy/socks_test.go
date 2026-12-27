@@ -125,3 +125,25 @@ func TestServeSOCKS4MissingNullTerminator(t *testing.T) {
 		t.Fatalf("expected SOCKS4 reject (0, 91), got %x", got)
 	}
 }
+
+func TestInterceptDNSTCPRejectsShortFrame(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		interceptDNSTCP(s)
+	}()
+
+	// Length 5 (< 12-byte DNS header) must be rejected immediately without allocating/waiting.
+	if _, err := c.Write([]byte{0x00, 0x05}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("interceptDNSTCP did not reject short DNS frame immediately")
+	}
+}

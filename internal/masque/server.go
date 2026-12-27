@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	"github.com/macronut/phantomsocks/internal/netutil"
+	"github.com/macronut/phantomsocks/internal/quic"
 )
 
 type server struct {
@@ -138,7 +139,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor == 3 {
 		proto = r.Proto
 	}
-	ok, err := parseCapsuleProtocolHeader(r.Header.Values(capsuleProtocolHeader))
+	ok, err := quic.ParseCapsuleProtocolHeader(r.Header.Values(capsuleProtocolHeader))
 	if !ok || err != nil {
 		http.Error(w, "expected Capsule-Protocol", 400)
 		return

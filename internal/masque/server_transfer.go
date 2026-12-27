@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+
+	"github.com/macronut/phantomsocks/internal/quic"
 )
 
 type inboundCapsule struct {
@@ -18,19 +20,19 @@ type inboundCapsule struct {
 
 func readClientCapsules(ctx context.Context, r io.Reader, events chan<- inboundCapsule) {
 	defer close(events)
-	p := newCapsuleParser(r)
+	p := quic.NewCapsuleParser(r)
 	for {
 		kind, cr, err := p.Next()
 		if err != nil {
 			return
 		}
-		if p.cur.N > maxDatagramCapsuleSize {
+		if cr.N > maxDatagramCapsuleSize {
 			return
 		}
 		if kind != capsuleDatagram && kind != capsuleAddressRequest {
 			continue
 		}
-		data := make([]byte, int(p.cur.N))
+		data := make([]byte, int(cr.N))
 		if _, err = io.ReadFull(cr, data); err != nil {
 			return
 		}
@@ -43,7 +45,7 @@ func readClientCapsules(ctx context.Context, r io.Reader, events chan<- inboundC
 }
 
 func writeServerCapsuleBuf(w io.Writer, writeMu *sync.Mutex, buf []byte, kind capsuleType, data []byte) ([]byte, error) {
-	buf = appendCapsule(buf[:0], kind, data)
+	buf = quic.AppendCapsule(buf[:0], kind, data)
 	writeMu.Lock()
 	_, err := w.Write(buf)
 	if err == nil {
@@ -133,7 +135,7 @@ func (s *server) transfer(parent context.Context, proto string, r io.Reader, w i
 	})
 
 	receive := func(dg []byte) error {
-		id, n, err := parseVarint(dg)
+		id, n, err := quic.ParseVarint(dg)
 		if err != nil || id != ipDatagramContextID {
 			return nil
 		}

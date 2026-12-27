@@ -35,15 +35,15 @@ func TestQUICVarint(t *testing.T) {
 		{1073741824, []byte{0xc0, 0, 0, 0, 0x40, 0, 0, 0}},
 		{(1 << 62) - 1, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
 	} {
-		if got := writeVarint(tt.value); !bytes.Equal(got, tt.wire) {
+		if got := AppendVarint(nil, tt.value); !bytes.Equal(got, tt.wire) {
 			t.Fatalf("encode %d: %x", tt.value, got)
 		}
-		value, n, err := readVarint(tt.wire)
+		value, n, err := ParseVarint(tt.wire)
 		if err != nil || value != tt.value || n != len(tt.wire) {
 			t.Fatalf("decode %x: %d %d %v", tt.wire, value, n, err)
 		}
 		for n := 0; n < len(tt.wire); n++ {
-			if _, _, err := readVarint(tt.wire[:n]); err == nil {
+			if _, _, err := ParseVarint(tt.wire[:n]); err == nil {
 				t.Fatalf("accepted truncated varint %x", tt.wire[:n])
 			}
 		}
