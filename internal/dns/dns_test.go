@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,7 +53,8 @@ func TestDNSResponseAddresses(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			request := PackRequest("example.com", tt.kind, 123, "", 0)
 			records := new(Records)
-			hint := &RecordAddresses{Addresses: []net.IP{tt.ip}}
+			addr, _ := netip.AddrFromSlice(tt.ip)
+			hint := &RecordAddresses{Addresses: []netip.Addr{addr.Unmap()}}
 			if tt.kind == 1 {
 				records.IPv4Hint = hint
 			} else {
@@ -72,7 +74,7 @@ func TestDNSResponseAddresses(t *testing.T) {
 			if tt.kind == 28 {
 				got = parsed.IPv6Hint
 			}
-			if got == nil || len(got.Addresses) != 1 || !got.Addresses[0].Equal(tt.ip) {
+			if got == nil || len(got.Addresses) != 1 || got.Addresses[0] != addr.Unmap() {
 				t.Fatalf("address not parsed: %+v", got)
 			}
 		})
@@ -124,7 +126,7 @@ func TestDNSFakeIPAndNegativeResponses(t *testing.T) {
 
 func TestDNSConcurrentResponseAndUpdate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		records := &Records{IPv4Hint: &RecordAddresses{Addresses: []net.IP{net.IPv4(192, 0, 2, 1)}}}
+		records := &Records{IPv4Hint: &RecordAddresses{Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.1")}}}
 		request := PackRequest("example.com", 1, 123, "", 0)
 		response := records.BuildResponse(request, 1, 60)
 		if binary.BigEndian.Uint16(response[6:8]) != 1 || !bytes.Equal(response[len(response)-4:], []byte{192, 0, 2, 1}) {
@@ -191,7 +193,7 @@ func TestPackRequestMultiQueryAndECS(t *testing.T) {
 
 func TestDNSFilterPDAndBadSubnet(t *testing.T) {
 	request := PackRequest("example.com", 1, 42, "", 0)
-	src := &Records{IPv4Hint: &RecordAddresses{Addresses: []net.IP{net.IPv4(127, 0, 0, 1), net.IPv4(192, 0, 2, 9)}}}
+	src := &Records{IPv4Hint: &RecordAddresses{Addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.9")}}}
 	response := src.BuildResponse(request, 1, 60)
 
 	opts := ParseOptions("badsubnet=127.0.0.0/8")
@@ -204,8 +206,8 @@ func TestDNSFilterPDAndBadSubnet(t *testing.T) {
 	if parsed.IPv4Hint == nil || len(parsed.IPv4Hint.Addresses) != 1 {
 		t.Fatalf("expected 1 filtered address, got %+v", parsed.IPv4Hint)
 	}
-	want := net.IPv4(192, 0, 2, 9)
-	if !parsed.IPv4Hint.Addresses[0].Equal(want) {
+	want := netip.MustParseAddr("192.0.2.9")
+	if parsed.IPv4Hint.Addresses[0] != want {
 		t.Fatalf("got %v, want %v", parsed.IPv4Hint.Addresses[0], want)
 	}
 
@@ -214,11 +216,11 @@ func TestDNSFilterPDAndBadSubnet(t *testing.T) {
 		t.Fatalf("expected HintPD, got %#x", pdOpts.Hints)
 	}
 	req6 := PackRequest("example.com", 28, 43, "", 0)
-	src6 := &Records{IPv6Hint: &RecordAddresses{Addresses: []net.IP{net.ParseIP("::1")}}}
+	src6 := &Records{IPv6Hint: &RecordAddresses{Addresses: []netip.Addr{netip.MustParseAddr("::1")}}}
 	resp6 := src6.BuildResponse(req6, 28, 60)
 	var parsed6 Records
 	parsed6.GetAnswers(resp6, pdOpts)
-	if parsed6.IPv6Hint == nil || len(parsed6.IPv6Hint.Addresses) != 1 || !parsed6.IPv6Hint.Addresses[0].Equal(net.ParseIP("2001:db8::1")) {
+	if parsed6.IPv6Hint == nil || len(parsed6.IPv6Hint.Addresses) != 1 || parsed6.IPv6Hint.Addresses[0] != netip.MustParseAddr("2001:db8::1") {
 		t.Fatalf("unexpected PD-filtered IPv6 answers: %+v", parsed6.IPv6Hint)
 	}
 }

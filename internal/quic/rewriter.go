@@ -287,12 +287,14 @@ func buildFakeInitialDatagrams(datagrams [][]byte, randomize bool, expectedPN ui
 		return nil
 	}
 	var (
-		version  uint32
-		dcid     []byte
-		expected = expectedPN
-		stream   []byte
-		covered  []bool
-		packets  []fakeInitialPacket
+		version      uint32
+		dcid         []byte
+		cachedCipher initialCipher
+		hasCipher    bool
+		expected     = expectedPN
+		stream       []byte
+		covered      []bool
+		packets      []fakeInitialPacket
 	)
 	for i, data := range datagrams {
 		for off := 0; off < len(data); {
@@ -315,10 +317,15 @@ func buildFakeInitialDatagrams(datagrams [][]byte, randomize bool, expectedPN ui
 				if version != 0 && (pkt.version != version || !bytes.Equal(pkt.dcid, dcid)) {
 					return nil
 				}
-				c, ok := initialCipherFor(pkt.version, pkt.dcid, false)
-				if !ok {
-					return nil
+				if !hasCipher {
+					var ok bool
+					cachedCipher, ok = initialCipherFor(pkt.version, pkt.dcid, false)
+					if !ok {
+						return nil
+					}
+					hasCipher = true
 				}
+				c := cachedCipher
 				plain, pn, pnLen, err := decryptInitialParsed(rawPacket, pkt, c, expected)
 				if err != nil {
 					return nil

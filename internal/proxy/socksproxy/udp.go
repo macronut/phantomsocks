@@ -32,13 +32,6 @@ type udpSessionKey struct {
 	port    int
 }
 
-func makeUDPSessionKey(ap netip.AddrPort, host string, port int) udpSessionKey {
-	if ap.Addr().Is4In6() {
-		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
-	}
-	return udpSessionKey{src: ap, host: host, port: port}
-}
-
 func makeRawUDPSessionKey(ap netip.AddrPort, ip net.IP, host string, port int) udpSessionKey {
 	if ap.Addr().Is4In6() {
 		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())

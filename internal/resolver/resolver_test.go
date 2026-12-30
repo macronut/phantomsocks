@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -273,7 +274,7 @@ func TestNSLookupExpiredNODATAUsesFallback(t *testing.T) {
 	stale := &dns.Records{
 		IPv4Hint: &dns.RecordAddresses{
 			TTL:       time.Now().Unix() - 10,
-			Addresses: []net.IP{net.IPv4(198, 51, 100, 99)},
+			Addresses: []netip.Addr{netip.MustParseAddr("198.51.100.99")},
 		},
 	}
 	dns.StoreCache(domain, stale)

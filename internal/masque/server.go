@@ -18,6 +18,7 @@ import (
 
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/quic"
@@ -186,7 +187,14 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer c.Close()
-		inject = func(p []byte) error { _, err := c.Write(p); return err }
+		const masqueConnectUDPIdleTimeout = 2 * time.Minute
+		udpDL := netutil.NewDeadlineThrottler(masqueConnectUDPIdleTimeout)
+		_ = udpDL.ForceRead(c)
+		inject = func(p []byte) error {
+			_ = udpDL.RefreshRead(c)
+			_, err := c.Write(p)
+			return err
+		}
 		go func() {
 			defer cancel()
 			bufPtr := netutil.GetUDPBuf()
@@ -197,8 +205,9 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if err != nil {
 					return
 				}
+				_ = udpDL.RefreshRead(c)
 				select {
-				case out <- append([]byte(nil), buf[:n]...):
+				case out <- bytes.Clone(buf[:n]):
 				case <-ctx.Done():
 					return
 				}

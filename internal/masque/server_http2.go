@@ -41,8 +41,13 @@ func (l *h2Listener) close() {
 
 func (l *h2Listener) serve(ln net.Listener, pair tls.Certificate, h http.Handler) {
 	cfg := &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2"}}
+	isClosed := func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		return l.closed
+	}
 	for {
-		raw, err := ln.Accept()
+		raw, err := netutil.AcceptWithBackoff(ln, isClosed, nil)
 		if err != nil {
 			return
 		}
@@ -84,10 +89,11 @@ func (l *h2Listener) serve(ln net.Listener, pair tls.Certificate, h http.Handler
 			fr.MaxHeaderListSize = 32768
 			c := &h2Session{
 				h2Frames: h2Frames{bw: bw, fr: fr}, conn: conn, handler: h,
-				streams:  make(map[uint32]*h2Exchange),
-				initial:  h2DefaultWindowSize, send: h2DefaultWindowSize, recv: h2InboundConnWindow,
+				streams: make(map[uint32]*h2Exchange),
+				initial: h2DefaultWindowSize, send: h2DefaultWindowSize, recv: h2InboundConnWindow,
 				closedCh: make(chan struct{}),
 			}
+			c.hdrEnc = hpack.NewEncoder(&c.hdrBuf)
 			c.writeQ = netutil.NewFrameWriteQueue(netutil.FrameWriteQueueConfig{
 				Conn:         conn,
 				Writer:       bw,
@@ -121,6 +127,9 @@ type h2Session struct {
 	handlers            int // Includes reset streams until their handlers return.
 	initial, send, recv int64
 
+	hdrMu     sync.Mutex
+	hdrBuf    bytes.Buffer
+	hdrEnc    *hpack.Encoder
 	writeQ    *netutil.FrameWriteQueue
 	closeOnce sync.Once
 	closedCh  chan struct{}
@@ -251,17 +260,21 @@ func (c *h2Session) run() {
 				continue
 			}
 			c.mu.Lock()
-			var win *int64
 			if f.StreamID == 0 {
-				win = &c.send
-			} else if x := c.streams[f.StreamID]; x != nil {
-				win = &x.send
-			}
-			if win != nil {
-				*win += int64(f.Increment)
-				if *win > h2MaxWindow {
+				c.send += int64(f.Increment)
+				if c.send > h2MaxWindow {
 					c.mu.Unlock()
 					return
+				}
+				c.ready.Broadcast()
+			} else if x := c.streams[f.StreamID]; x != nil {
+				x.send += int64(f.Increment)
+				if x.send > h2MaxWindow {
+					streamID := f.StreamID
+					x.detach()
+					c.mu.Unlock()
+					c.emitAsync(func() error { return c.fr.WriteRSTStream(streamID, http2.ErrCodeFlowControl) })
+					continue
 				}
 				c.ready.Broadcast()
 			}
@@ -321,7 +334,7 @@ func (c *h2Session) open(f *http2.MetaHeadersFrame) bool {
 	x := &h2Exchange{
 		c: c, id: id, header: make(http.Header), pipe: newH2StreamPipe(),
 		cancel: cancel,
-		send: c.initial, recv: h2InboundWindow,
+		send:   c.initial, recv: h2InboundWindow,
 	}
 	c.streams[id] = x
 	c.handlers++
@@ -454,16 +467,17 @@ func (x *h2Exchange) writeHeaderLocked(code int) {
 		return
 	}
 	x.responded = true
-	var block bytes.Buffer
-	enc := hpack.NewEncoder(&block)
-	// A fresh block must not depend on another stream's HPACK state.
-	enc.WriteField(hpack.HeaderField{Name: ":status", Value: strconv.Itoa(code), Sensitive: true})
+	x.c.hdrMu.Lock()
+	defer x.c.hdrMu.Unlock()
+	x.c.hdrBuf.Reset()
+	// Sensitive fields avoid depending on dynamic HPACK state while reusing the buffer.
+	x.c.hdrEnc.WriteField(hpack.HeaderField{Name: ":status", Value: strconv.Itoa(code), Sensitive: true})
 	for k, vs := range x.header {
 		for _, v := range vs {
-			enc.WriteField(hpack.HeaderField{Name: strings.ToLower(k), Value: v, Sensitive: true})
+			x.c.hdrEnc.WriteField(hpack.HeaderField{Name: strings.ToLower(k), Value: v, Sensitive: true})
 		}
 	}
-	frag := block.Bytes()
+	frag := x.c.hdrBuf.Bytes()
 	_ = x.c.emitSync(func() error {
 		return x.c.fr.WriteHeaders(http2.HeadersFrameParam{StreamID: x.id, BlockFragment: frag, EndHeaders: true})
 	}, true)

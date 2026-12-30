@@ -180,7 +180,7 @@ func (c *http2ProxyClient) DialTCP(ctx context.Context, host string, port int) (
 		{Name: ":authority", Value: target},
 	}
 	if c.authorization != "" {
-		fields = append(fields, hpack.HeaderField{Name: "proxy-authorization", Value: c.authorization})
+		fields = append(fields, hpack.HeaderField{Name: "proxy-authorization", Value: c.authorization, Sensitive: true})
 	}
 
 	st, resp, err := conn.openStream(ctx, fields, httpProxyAddr{network: "tcp", addr: target})
@@ -217,7 +217,7 @@ func (c *http2ProxyClient) DialUDP(ctx context.Context, host string, port int) (
 		{Name: strings.ToLower(capsuleProtocolHeaderName), Value: "?1"},
 	}
 	if c.authorization != "" {
-		fields = append(fields, hpack.HeaderField{Name: "proxy-authorization", Value: c.authorization})
+		fields = append(fields, hpack.HeaderField{Name: "proxy-authorization", Value: c.authorization, Sensitive: true})
 	}
 
 	target := net.JoinHostPort(netutil.CleanHost(host), strconv.Itoa(port))
@@ -311,18 +311,18 @@ func newHTTP2ProxyConn(
 	fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 
 	c := &http2ProxyConn{
-		rawConn:          rawConn,
-		tlsConn:          tlsConn,
-		bw:               bw,
-		fr:               fr,
+		rawConn:             rawConn,
+		tlsConn:             tlsConn,
+		bw:                  bw,
+		fr:                  fr,
 		connSendWin:         http2DefaultWindowSize,
 		peerInitialWin:      http2DefaultWindowSize,
 		peerMaxFrameSize:    http2DefaultMaxFrameSize,
 		peerHeaderTableSize: 4096,
 		nextStreamID:        1,
-		streams:          make(map[uint32]*http2ProxyStream),
-		pingAckCh:        make(chan [8]byte, 1),
-		done:             make(chan struct{}),
+		streams:             make(map[uint32]*http2ProxyStream),
+		pingAckCh:           make(chan [8]byte, 1),
+		done:                make(chan struct{}),
 	}
 	c.hpackEnc = hpack.NewEncoder(&c.hdrBuf)
 	c.writeQ = netutil.NewFrameWriteQueue(netutil.FrameWriteQueueConfig{
@@ -895,8 +895,8 @@ type http2ProxyStream struct {
 	writeClosed     bool
 	writeClosedFlag atomic.Bool
 	writeErr        error
-	writeDeadline time.Time
-	writeTimer    *time.Timer
+	writeDeadline   time.Time
+	writeTimer      *time.Timer
 
 	// Receive chunk queue and read deadline.
 	recvMu       sync.Mutex

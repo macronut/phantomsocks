@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/netip"
 	"time"
 )
 
@@ -34,7 +35,30 @@ const PermanentTTL int64 = math.MaxInt64
 // RecordAddresses stores cached IP addresses with an expiration timestamp.
 type RecordAddresses struct {
 	TTL       int64
-	Addresses []net.IP
+	Addresses []netip.Addr
+}
+
+// NetIPFromAddr converts a netip.Addr to a freshly allocated net.IP (nil when invalid).
+func NetIPFromAddr(a netip.Addr) net.IP {
+	if !a.IsValid() {
+		return nil
+	}
+	return net.IP(a.Unmap().AsSlice())
+}
+
+// NetIPs converts stored compact addresses into a slice of net.IP values.
+func (r *RecordAddresses) NetIPs() []net.IP {
+	if r == nil {
+		return nil
+	}
+	if len(r.Addresses) == 0 {
+		return []net.IP{}
+	}
+	out := make([]net.IP, len(r.Addresses))
+	for i, a := range r.Addresses {
+		out[i] = NetIPFromAddr(a)
+	}
+	return out
 }
 
 // RecordECH stores cached ECH config bytes with an expiration timestamp.
@@ -58,26 +82,40 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 	RecordMutex.Lock()
 	defer RecordMutex.Unlock()
 
-	nsFilter := func(address net.IP) net.IP {
+	nsFilter := func(addr netip.Addr) netip.Addr {
 		if options.Hints&HintFilter == 0 {
-			return address
+			return addr
 		}
-		if options.Hints&HintBadSubnet != 0 && options.BadSubnet.Contains(address) {
-			slog.Debug("DNS bad address", "address", address)
-			return nil
-		}
-		if options.Hints&HintPD != 0 {
-			if options.HasPDPrefix {
-				if ip4 := address.To4(); ip4 != nil {
-					ip6 := make(net.IP, net.IPv6len)
-					copy(ip6[:12], options.PDPrefix[:])
-					copy(ip6[12:], ip4)
-					return ip6
+		if options.Hints&HintBadSubnet != 0 {
+			if addr.Is4() {
+				a4 := addr.As4()
+				if options.BadSubnet.Contains(a4[:]) {
+					slog.Debug("DNS bad address", "address", addr)
+					return netip.Addr{}
+				}
+			} else {
+				a16 := addr.As16()
+				if options.BadSubnet.Contains(a16[:]) {
+					slog.Debug("DNS bad address", "address", addr)
+					return netip.Addr{}
 				}
 			}
-			address = net.ParseIP(options.PD + address.String())
 		}
-		return address
+		if options.Hints&HintPD != 0 {
+			if options.HasPDPrefix && addr.Is4() {
+				var b [16]byte
+				copy(b[:12], options.PDPrefix[:])
+				a4 := addr.As4()
+				copy(b[12:], a4[:])
+				return netip.AddrFrom16(b)
+			}
+			parsed, err := netip.ParseAddr(options.PD + addr.String())
+			if err != nil {
+				return netip.Addr{}
+			}
+			return parsed.Unmap()
+		}
+		return addr
 	}
 
 	responseLen := len(response)
@@ -102,9 +140,9 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 
 	var (
 		cname   string
-		v4Addrs []net.IP
+		v4Addrs []netip.Addr
 		v4TTL   uint32
-		v6Addrs []net.IP
+		v6Addrs []netip.Addr
 		v6TTL   uint32
 	)
 	now := time.Now().Unix()
@@ -136,29 +174,26 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 			if offset+4 > responseLen {
 				break
 			}
-			data := response[offset : offset+4]
-			ip := net.IPv4(data[0], data[1], data[2], data[3])
-			ip = nsFilter(ip).To4()
-			if ip == nil {
+			addr := nsFilter(netip.AddrFrom4([4]byte(response[offset : offset+4])))
+			if !addr.Is4() {
 				break
 			}
 			if len(v4Addrs) == 0 {
 				v4TTL = ttl
 			}
-			v4Addrs = append(v4Addrs, ip)
+			v4Addrs = append(v4Addrs, addr)
 		case qtypeAAAA:
 			if offset+16 > responseLen {
 				break
 			}
-			ip := net.IP(bytes.Clone(response[offset : offset+16]))
-			ip = nsFilter(ip)
-			if ip == nil {
+			addr := nsFilter(netip.AddrFrom16([16]byte(response[offset : offset+16])))
+			if !addr.IsValid() {
 				break
 			}
 			if len(v6Addrs) == 0 {
 				v6TTL = ttl
 			}
-			v6Addrs = append(v6Addrs, ip)
+			v6Addrs = append(v6Addrs, addr)
 		case qtypeHTTPS:
 			rrEnd := min(offset+int(dataLen), responseLen)
 			p := offset + 3
@@ -191,10 +226,9 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 						}
 					}
 				case svcParamIPv4Hint:
-					var ipv4Hint []net.IP
+					var ipv4Hint []netip.Addr
 					for p+4 <= svcParamEnd {
-						data := response[p : p+4]
-						ipv4Hint = append(ipv4Hint, net.IPv4(data[0], data[1], data[2], data[3]))
+						ipv4Hint = append(ipv4Hint, netip.AddrFrom4([4]byte(response[p:p+4])))
 						p += 4
 					}
 					if len(ipv4Hint) > 0 {
@@ -208,10 +242,9 @@ func (records *Records) GetAnswers(response []byte, options ServerOptions) {
 						}
 					}
 				case svcParamIPv6Hint:
-					var ipv6Hint []net.IP
+					var ipv6Hint []netip.Addr
 					for p+16 <= svcParamEnd {
-						ip := net.IP(bytes.Clone(response[p : p+16]))
-						ipv6Hint = append(ipv6Hint, ip)
+						ipv6Hint = append(ipv6Hint, netip.AddrFrom16([16]byte(response[p:p+16])))
 						p += 16
 					}
 					if len(ipv6Hint) > 0 {
@@ -252,8 +285,8 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32, prefix int) 
 		ttl = max(ttl, minTTL)
 
 		totalLen := 0
-		for _, ip := range addresses {
-			if ip.To4() != nil {
+		for _, addr := range addresses {
+			if addr.Unmap().Is4() {
 				totalLen += 16
 			} else {
 				totalLen += 28
@@ -263,22 +296,25 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32, prefix int) 
 		packet := make([]byte, prefix+totalLen)
 		answers := packet[prefix:]
 		length := 0
-		for _, ip := range addresses {
-			if ip4 := ip.To4(); ip4 != nil {
+		for _, addr := range addresses {
+			addr = addr.Unmap()
+			if addr.Is4() {
+				a4 := addr.As4()
 				answers[length], answers[length+1] = 0xC0, 0x0C
 				answers[length+2], answers[length+3] = 0x00, 1
 				answers[length+4], answers[length+5] = 0x00, 0x01
 				binary.BigEndian.PutUint32(answers[length+6:], ttl)
 				answers[length+10], answers[length+11] = 0x00, 0x04
-				copy(answers[length+12:], ip4)
+				copy(answers[length+12:], a4[:])
 				length += 16
 			} else {
+				a16 := addr.As16()
 				answers[length], answers[length+1] = 0xC0, 0x0C
 				answers[length+2], answers[length+3] = 0x00, 28
 				answers[length+4], answers[length+5] = 0x00, 0x01
 				binary.BigEndian.PutUint32(answers[length+6:], ttl)
 				answers[length+10], answers[length+11] = 0x00, 0x10
-				copy(answers[length+12:], ip)
+				copy(answers[length+12:], a16[:])
 				length += 28
 			}
 		}
@@ -365,13 +401,14 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32, prefix int) 
 			length += 2
 			binary.BigEndian.PutUint16(answers[length:], uint16(v4Count*4))
 			length += 2
-			for _, ip := range records.IPv4Hint.Addresses {
-				ip4 := ip.To4()
-				if ip4 == nil {
-					slog.Warn("DNS IPv4Hint address is not IPv4", "ip", ip)
+			for _, addr := range records.IPv4Hint.Addresses {
+				addr = addr.Unmap()
+				if !addr.Is4() {
+					slog.Warn("DNS IPv4Hint address is not IPv4", "ip", addr)
 					return 0, nil
 				}
-				copy(answers[length:], ip4)
+				a4 := addr.As4()
+				copy(answers[length:], a4[:])
 				length += 4
 			}
 		}
@@ -390,8 +427,9 @@ func (records *Records) packAnswersLocked(qtype int, minTTL uint32, prefix int) 
 			length += 2
 			binary.BigEndian.PutUint16(answers[length:], uint16(v6Count*16))
 			length += 2
-			for _, ip := range records.IPv6Hint.Addresses {
-				copy(answers[length:], ip.To16())
+			for _, addr := range records.IPv6Hint.Addresses {
+				a16 := addr.As16()
+				copy(answers[length:], a16[:])
 				length += 16
 			}
 		}

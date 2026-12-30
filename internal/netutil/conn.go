@@ -9,7 +9,33 @@ import (
 	"net"
 	"os"
 	"syscall"
+	"time"
 )
+
+// AcceptWithBackoff accepts a connection from ln, retrying transient errors with
+// 5ms..1s exponential backoff until Accept succeeds, ln is closed (net.ErrClosed),
+// or stop returns true.
+func AcceptWithBackoff(ln net.Listener, stop func() bool, onErr func(error, time.Duration)) (net.Conn, error) {
+	var backoff time.Duration
+	for {
+		conn, err := ln.Accept()
+		if err == nil {
+			return conn, nil
+		}
+		if errors.Is(err, net.ErrClosed) || (stop != nil && stop()) {
+			return nil, err
+		}
+		if backoff == 0 {
+			backoff = 5 * time.Millisecond
+		} else {
+			backoff = min(backoff*2, time.Second)
+		}
+		if onErr != nil {
+			onErr(err, backoff)
+		}
+		time.Sleep(backoff)
+	}
+}
 
 // Copy transfers data from src to dst, preserving ReaderFrom/WriterTo zero-copy
 // paths (such as splice(2) on *net.TCPConn) and otherwise reusing copyBufPool.

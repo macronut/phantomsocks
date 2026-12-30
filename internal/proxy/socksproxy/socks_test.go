@@ -50,8 +50,13 @@ func BenchmarkReadUoT(b *testing.B) {
 func TestUDPMappedSessionKey(t *testing.T) {
 	v4 := netip.MustParseAddrPort("192.0.2.1:1234")
 	mapped := netip.MustParseAddrPort("[::ffff:192.0.2.1]:1234")
-	if makeUDPSessionKey(v4, "example.com", 443) != makeUDPSessionKey(mapped, "example.com", 443) {
-		t.Fatal("mapped address created a distinct session")
+	if makeRawUDPSessionKey(v4, nil, "example.com", 443) != makeRawUDPSessionKey(mapped, nil, "example.com", 443) {
+		t.Fatal("mapped source address created a distinct session")
+	}
+	dst4 := net.IPv4(198, 51, 100, 1).To4()
+	dstMapped := net.ParseIP("::ffff:198.51.100.1")
+	if makeRawUDPSessionKey(v4, dst4, "", 443) != makeRawUDPSessionKey(mapped, dstMapped, "", 443) {
+		t.Fatal("mapped destination address created a distinct session")
 	}
 }
 

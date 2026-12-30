@@ -1274,3 +1274,387 @@ func TestH2ServerRejectsZeroWindowUpdate(t *testing.T) {
 		}
 	}
 }
+
+func newTestMasqueCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+type pipeAcceptListener struct {
+	mu    sync.Mutex
+	calls int
+	conn  net.Conn
+}
+
+func (l *pipeAcceptListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls++
+	switch l.calls {
+	case 1, 2:
+		return nil, errors.New("temporary EMFILE")
+	case 3:
+		return l.conn, nil
+	default:
+		return nil, net.ErrClosed
+	}
+}
+func (l *pipeAcceptListener) Close() error   { return nil }
+func (l *pipeAcceptListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+type testBufPipe struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	buf    bytes.Buffer
+	closed bool
+}
+
+func newTestBufPipe() *testBufPipe {
+	p := &testBufPipe{}
+	p.cond = sync.NewCond(&p.mu)
+	return p
+}
+
+func (p *testBufPipe) Write(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return 0, io.ErrClosedPipe
+	}
+	n, err := p.buf.Write(b)
+	p.cond.Broadcast()
+	return n, err
+}
+
+func (p *testBufPipe) Read(b []byte) (int, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.buf.Len() == 0 && !p.closed {
+		p.cond.Wait()
+	}
+	if p.buf.Len() == 0 {
+		return 0, io.EOF
+	}
+	return p.buf.Read(b)
+}
+
+func (p *testBufPipe) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.cond.Broadcast()
+	p.mu.Unlock()
+	return nil
+}
+
+type testPipeConn struct {
+	r, w *testBufPipe
+}
+
+func newTestConnPair() (net.Conn, net.Conn) {
+	a, b := newTestBufPipe(), newTestBufPipe()
+	return &testPipeConn{r: a, w: b}, &testPipeConn{r: b, w: a}
+}
+
+func (c *testPipeConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
+func (c *testPipeConn) Write(p []byte) (int, error) { return c.w.Write(p) }
+func (c *testPipeConn) Close() error {
+	_ = c.r.Close()
+	_ = c.w.Close()
+	return nil
+}
+func (c *testPipeConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *testPipeConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *testPipeConn) SetDeadline(time.Time) error      { return nil }
+func (c *testPipeConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *testPipeConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestH2ListenerRetriesTransientAcceptErrors(t *testing.T) {
+	cert := newTestMasqueCert(t)
+	clientRaw, serverRaw := newTestConnPair()
+	defer clientRaw.Close()
+
+	ln := &pipeAcceptListener{conn: serverRaw}
+	var l h2Listener
+	defer l.close()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.serve(ln, cert, http.NotFoundHandler())
+	}()
+
+	_ = clientRaw.SetDeadline(time.Now().Add(2 * time.Second))
+	tc := tls.Client(clientRaw, &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"h2"},
+	})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("TLS handshake after transient accept errors failed: %v", err)
+	}
+	if _, err := tc.Write([]byte(http2.ClientPreface)); err != nil {
+		t.Fatal(err)
+	}
+	fr := http2.NewFramer(tc, tc)
+	if err := fr.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	// Receiving server SETTINGS proves h2Listener survived transient errors and served conn 3.
+	f, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatalf("expected server SETTINGS frame, got %v", err)
+	}
+	if _, ok := f.(*http2.SettingsFrame); !ok {
+		t.Fatalf("expected SettingsFrame, got %T", f)
+	}
+	_ = tc.Close()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("h2Listener.serve did not exit on net.ErrClosed")
+	}
+	ln.mu.Lock()
+	calls := ln.calls
+	ln.mu.Unlock()
+	if calls != 4 {
+		t.Fatalf("Accept calls = %d, want 4 (2 transient + 1 conn + 1 closed)", calls)
+	}
+}
+
+func TestH2ServerStreamWindowOverflowResetsOnlyStream(t *testing.T) {
+	cert := newTestMasqueCert(t)
+	clientRaw, serverRaw := newTestConnPair()
+	defer clientRaw.Close()
+
+	ln := &pipeAcceptListener{conn: serverRaw}
+	var l h2Listener
+	defer l.close()
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		buf := make([]byte, 64)
+		for {
+			n, err := r.Body.Read(buf)
+			if n > 0 {
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	})
+	go l.serve(ln, cert, handler)
+
+	_ = clientRaw.SetDeadline(time.Now().Add(3 * time.Second))
+	tc := tls.Client(clientRaw, &tls.Config{
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"h2"},
+	})
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	defer tc.Close()
+
+	if _, err := tc.Write([]byte(http2.ClientPreface)); err != nil {
+		t.Fatal(err)
+	}
+	fr := http2.NewFramer(tc, tc)
+	if err := fr.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 1 << 20}); err != nil {
+		t.Fatal(err)
+	}
+
+	writeConnect := func(streamID uint32) {
+		t.Helper()
+		var buf bytes.Buffer
+		enc := hpack.NewEncoder(&buf)
+		for _, hf := range []hpack.HeaderField{
+			{Name: ":method", Value: http.MethodConnect},
+			{Name: ":protocol", Value: "connect-udp"},
+			{Name: ":scheme", Value: "https"},
+			{Name: ":authority", Value: "localhost"},
+			{Name: ":path", Value: "/.well-known/masque/udp/192.0.2.1/53/"},
+		} {
+			_ = enc.WriteField(hf)
+		}
+		if err := fr.WriteHeaders(http2.HeadersFrameParam{
+			StreamID:      streamID,
+			BlockFragment: buf.Bytes(),
+			EndHeaders:    true,
+			EndStream:     false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Drain initial server frames in a reader goroutine so net.Pipe never deadlocks.
+	rstCh := make(chan http2.RSTStreamFrame, 4)
+	dataCh := make(chan []byte, 4)
+	headersSeen := make(chan uint32, 4)
+	errCh := make(chan error, 1)
+	go func() {
+		for {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			switch f := f.(type) {
+			case *http2.HeadersFrame:
+				headersSeen <- f.StreamID
+			case *http2.RSTStreamFrame:
+				rstCh <- *f
+			case *http2.DataFrame:
+				dataCh <- bytes.Clone(f.Data())
+			}
+		}
+	}()
+
+	writeConnect(1)
+	writeConnect(3)
+
+	seen := map[uint32]bool{}
+	for len(seen) < 2 {
+		select {
+		case id := <-headersSeen:
+			seen[id] = true
+		case err := <-errCh:
+			t.Fatalf("connection closed before both streams opened: %v", err)
+		}
+	}
+
+	// Overflow stream 1 send window (> 2^31-1) -> must RST only stream 1.
+	if err := fr.WriteWindowUpdate(1, h2MaxWindow); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rst := <-rstCh:
+		if rst.StreamID != 1 || rst.ErrCode != http2.ErrCodeFlowControl {
+			t.Fatalf("got RST stream=%d code=%v, want stream=1 code=FLOW_CONTROL_ERROR", rst.StreamID, rst.ErrCode)
+		}
+	case err := <-errCh:
+		t.Fatalf("connection closed instead of resetting stream 1: %v", err)
+	}
+
+	// Stream 3 must remain alive and echo data on the same connection.
+	const wantEcho = "still-alive"
+	if err := fr.WriteData(3, false, []byte(wantEcho)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-dataCh:
+		if string(got) != wantEcho {
+			t.Fatalf("stream 3 echoed %q, want %q", got, wantEcho)
+		}
+	case err := <-errCh:
+		t.Fatalf("stream 3 failed after stream 1 overflow: %v", err)
+	}
+}
+
+func TestConnectIPHTTP2HonorsPeerHeaderTableSizeZeroAndSensitiveAuth(t *testing.T) {
+	const wantAuth = "Basic dXNlcjpwYXNz"
+	clientConn, serverConn := newTestConnPair()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	_ = clientConn.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = serverConn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	serverErr := make(chan error, 1)
+	go func() {
+		preface := make([]byte, len(http2.ClientPreface))
+		if _, err := io.ReadFull(serverConn, preface); err != nil {
+			serverErr <- err
+			return
+		}
+		fr := http2.NewFramer(serverConn, serverConn)
+		// Decoder initialized with max dynamic table size 0 rejects dynamic table insertions.
+		fr.ReadMetaHeaders = hpack.NewDecoder(0, nil)
+		if err := fr.WriteSettings(
+			http2.Setting{ID: http2.SettingEnableConnectProtocol, Val: 1},
+			http2.Setting{ID: http2.SettingHeaderTableSize, Val: 0},
+		); err != nil {
+			serverErr <- err
+			return
+		}
+		var sawAuth, authSensitive bool
+		for !sawAuth {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			switch f := f.(type) {
+			case *http2.SettingsFrame:
+				if !f.IsAck() {
+					if err := fr.WriteSettingsAck(); err != nil {
+						serverErr <- err
+						return
+					}
+				}
+			case *http2.MetaHeadersFrame:
+				for _, hf := range f.Fields {
+					if hf.Name == "proxy-authorization" {
+						sawAuth = true
+						authSensitive = hf.Sensitive
+						if hf.Value != wantAuth {
+							serverErr <- errors.New("proxy-authorization value mismatch")
+							return
+						}
+					}
+				}
+				var hdr bytes.Buffer
+				enc := hpack.NewEncoder(&hdr)
+				_ = enc.WriteField(hpack.HeaderField{Name: ":status", Value: "200", Sensitive: true})
+				_ = enc.WriteField(hpack.HeaderField{Name: "capsule-protocol", Value: "?1", Sensitive: true})
+				if err := fr.WriteHeaders(http2.HeadersFrameParam{
+					StreamID:      f.StreamID,
+					BlockFragment: hdr.Bytes(),
+					EndHeaders:    true,
+					EndStream:     false,
+				}); err != nil {
+					serverErr <- err
+					return
+				}
+			}
+		}
+		if !authSensitive {
+			serverErr <- errors.New("proxy-authorization was not marked HPACK Sensitive")
+			return
+		}
+		serverErr <- nil
+	}()
+
+	targetURL, _, _, err := parseConnectIPURI("https://proxy.example.com/.well-known/masque/ip/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, resp, err := openH2ConnectIPStream(context.Background(), clientConn, clientConn, targetURL, wantAuth, 0, 0)
+	if err != nil {
+		t.Fatalf("openH2ConnectIPStream failed: %v", err)
+	}
+	defer st.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server check failed: %v", err)
+	}
+}

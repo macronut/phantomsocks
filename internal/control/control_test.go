@@ -3,6 +3,7 @@ package control
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -52,7 +53,7 @@ func TestLookupHost(t *testing.T) {
 	config.DefaultOutbound = ob
 	wantIP := net.IPv4(198, 51, 100, 10).To4()
 	dns.StoreCache("example.com", &dns.Records{
-		IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{wantIP}},
+		IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []netip.Addr{netip.MustParseAddr("198.51.100.10")}},
 	})
 
 	addrs, err := LookupHost("example.com")
@@ -104,19 +105,19 @@ func TestLoadProfile(t *testing.T) {
 func TestFlushDNS(t *testing.T) {
 	resetState(t)
 
-	staticIP := net.IPv4(198, 51, 100, 1).To4()
-	dynIPv4 := net.IPv4(198, 51, 100, 2).To4()
-	dynIPv6 := net.ParseIP("2001:db8::2")
+	staticIP := netip.MustParseAddr("198.51.100.1")
+	dynIPv4 := netip.MustParseAddr("198.51.100.2")
+	dynIPv6 := netip.MustParseAddr("2001:db8::2")
 
 	dns.StoreCache("static.example", &dns.Records{
-		IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{staticIP}},
+		IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []netip.Addr{staticIP}},
 	})
 	dns.StoreCache("dynamic.example", &dns.Records{
-		IPv4Hint: &dns.RecordAddresses{TTL: 3600, Addresses: []net.IP{dynIPv4}},
+		IPv4Hint: &dns.RecordAddresses{TTL: 3600, Addresses: []netip.Addr{dynIPv4}},
 	})
 	dns.StoreCache("mixed.example", &dns.Records{
-		IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{staticIP}},
-		IPv6Hint: &dns.RecordAddresses{TTL: 3600, Addresses: []net.IP{dynIPv6}},
+		IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []netip.Addr{staticIP}},
+		IPv6Hint: &dns.RecordAddresses{TTL: 3600, Addresses: []netip.Addr{dynIPv6}},
 	})
 	dns.StoreCache("empty.example", &dns.Records{})
 
@@ -154,7 +155,7 @@ func TestFlushDNS(t *testing.T) {
 
 	// Re-populate and verify empty target also flushes all.
 	dns.StoreCache("again.example", &dns.Records{
-		IPv6Hint: &dns.RecordAddresses{TTL: 120, Addresses: []net.IP{dynIPv6}},
+		IPv6Hint: &dns.RecordAddresses{TTL: 120, Addresses: []netip.Addr{dynIPv6}},
 	})
 	if n := FlushDNS(""); n != 1 {
 		t.Fatalf("FlushDNS(\"\") = %d, want 1", n)

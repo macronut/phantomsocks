@@ -2,14 +2,14 @@ package dns
 
 import (
 	"bytes"
-	"net"
+	"net/netip"
 	"testing"
 )
 
 func TestCachedResponseMatchesAnswers(t *testing.T) {
 	rec := Records{
-		IPv4Hint: &RecordAddresses{TTL: PermanentTTL, Addresses: []net.IP{net.IPv4(192, 0, 2, 1)}},
-		IPv6Hint: &RecordAddresses{TTL: PermanentTTL, Addresses: []net.IP{net.ParseIP("2001:db8::1")}},
+		IPv4Hint: &RecordAddresses{TTL: PermanentTTL, Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.1")}},
+		IPv6Hint: &RecordAddresses{TTL: PermanentTTL, Addresses: []netip.Addr{netip.MustParseAddr("2001:db8::1")}},
 		ALPN:     ALPNHTTP3, ECH: &RecordECH{TTL: PermanentTTL, Data: []byte{1, 2, 3}},
 	}
 	for _, kind := range []int{qtypeA, qtypeAAAA, qtypeHTTPS} {
@@ -45,7 +45,7 @@ func BenchmarkDNS(b *testing.B) {
 	const name = "www.example.com"
 	req := PackRequest(name, 1, 42, "", 0)
 	rec := Records{Index: 1}
-	cached := Records{IPv4Hint: &RecordAddresses{Addresses: []net.IP{net.IPv4(192, 0, 2, 1), net.IPv4(192, 0, 2, 2)}}}
+	cached := Records{IPv4Hint: &RecordAddresses{Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}}}
 	b.Run("CachedA", func(b *testing.B) {
 		for b.Loop() {
 			cached.BuildResponse(req, 1, 60)

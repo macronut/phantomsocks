@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -335,10 +334,8 @@ func exchangeFramedDNS(conn net.Conn, request []byte) ([]byte, error) {
 		return nil, err
 	}
 
-	frame := make([]byte, len(request)+2)
-	binary.BigEndian.PutUint16(frame[:2], uint16(len(request)))
-	copy(frame[2:], request)
-	if _, err := conn.Write(frame); err != nil {
+	var scratch [514]byte
+	if err := WriteFramedDNS(conn, request, scratch[:]); err != nil {
 		return nil, err
 	}
 

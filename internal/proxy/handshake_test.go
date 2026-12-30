@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -48,7 +49,7 @@ func TestSOCKS5EmptyDNSAnswer(t *testing.T) {
 			dns.Cache[host] = records
 		}
 	})
-	dns.StoreCache(host, &dns.Records{IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{}}})
+	dns.StoreCache(host, &dns.Records{IPv4Hint: &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []netip.Addr{}}})
 	dnsUpstream, err := dns.NewUpstream("test", "", "udp://127.0.0.1:53")
 	if err != nil {
 		t.Fatal(err)

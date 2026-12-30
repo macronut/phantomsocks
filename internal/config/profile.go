@@ -282,8 +282,8 @@ func addProfileRecords(p *Profile, key, val string, currentOutbound *Outbound) {
 	}
 
 	for rawAddr := range strings.SplitSeq(val, ",") {
-		parsedIP := net.ParseIP(rawAddr)
-		if parsedIP == nil {
+		parsedAddr, err := netip.ParseAddr(rawAddr)
+		if err != nil {
 			if result := dns.LoadCache(rawAddr); result != nil {
 				dns.RecordMutex.RLock()
 				if result.IPv4Hint != nil {
@@ -305,16 +305,17 @@ func addProfileRecords(p *Profile, key, val string, currentOutbound *Outbound) {
 			continue
 		}
 
-		if ip4 := parsedIP.To4(); ip4 != nil {
+		parsedAddr = parsedAddr.Unmap()
+		if parsedAddr.Is4() {
 			if records.IPv4Hint == nil {
 				records.IPv4Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL}
 			}
-			records.IPv4Hint.Addresses = append(records.IPv4Hint.Addresses, ip4)
+			records.IPv4Hint.Addresses = append(records.IPv4Hint.Addresses, parsedAddr)
 		} else {
 			if records.IPv6Hint == nil {
 				records.IPv6Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL}
 			}
-			records.IPv6Hint.Addresses = append(records.IPv6Hint.Addresses, parsedIP)
+			records.IPv6Hint.Addresses = append(records.IPv6Hint.Addresses, parsedAddr)
 		}
 	}
 
@@ -428,15 +429,16 @@ func LoadHosts(filename string) error {
 		}
 
 		ipStr := string(ipB)
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
+		addr, err := netip.ParseAddr(ipStr)
+		if err != nil {
 			slog.Warn("invalid hosts IP", "ip", ipStr, "host", name)
 			continue
 		}
-		if ip4 := ip.To4(); ip4 != nil {
-			records.IPv4Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{ip4}}
+		addr = addr.Unmap()
+		if addr.Is4() {
+			records.IPv4Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []netip.Addr{addr}}
 		} else {
-			records.IPv6Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []net.IP{ip}}
+			records.IPv6Hint = &dns.RecordAddresses{TTL: dns.PermanentTTL, Addresses: []netip.Addr{addr}}
 		}
 		dns.StoreCache(name, records)
 	}

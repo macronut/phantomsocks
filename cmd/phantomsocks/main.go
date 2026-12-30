@@ -3,7 +3,6 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -19,6 +18,7 @@ import (
 	"github.com/macronut/phantomsocks/internal/config"
 	"github.com/macronut/phantomsocks/internal/dns"
 	"github.com/macronut/phantomsocks/internal/masque"
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/proxy/dnsproxy"
 	"github.com/macronut/phantomsocks/internal/proxy/httpproxy"
 	"github.com/macronut/phantomsocks/internal/proxy/portmap"
@@ -103,8 +103,10 @@ func listenAndServe(addr, certFile, keyFile string, serve func(net.Conn)) {
 	}
 
 	for {
-		client, ok := acceptWithBackoff(l, addr, "accept failed")
-		if !ok {
+		client, err := netutil.AcceptWithBackoff(l, nil, func(err error, _ time.Duration) {
+			slog.Error("accept failed", "addr", addr, "err", err)
+		})
+		if err != nil {
 			return
 		}
 		if err := sysproxy.SetKeepAlive(client); err != nil {
@@ -117,26 +119,6 @@ func listenAndServe(addr, certFile, keyFile string, serve func(net.Conn)) {
 			continue
 		}
 		go serve(client)
-	}
-}
-
-func acceptWithBackoff(l net.Listener, addr, msg string) (net.Conn, bool) {
-	var backoff time.Duration
-	for {
-		client, err := l.Accept()
-		if err == nil {
-			return client, true
-		}
-		if errors.Is(err, net.ErrClosed) {
-			return nil, false
-		}
-		slog.Error(msg, "addr", addr, "err", err)
-		if backoff == 0 {
-			backoff = 5 * time.Millisecond
-		} else {
-			backoff = min(backoff*2, time.Second)
-		}
-		time.Sleep(backoff)
 	}
 }
 
@@ -161,8 +143,10 @@ func pacServer(listenAddr, profile, proxyAddr string) {
 	response := fmt.Appendf(nil, "HTTP/1.1 200 OK\r\nContent-Length:%d\r\n\r\n%s", len(pac), pac)
 	slog.Info("listening", "protocol", "pac", "addr", listenAddr)
 	for {
-		client, ok := acceptWithBackoff(l, listenAddr, "PAC accept failed")
-		if !ok {
+		client, err := netutil.AcceptWithBackoff(l, nil, func(err error, _ time.Duration) {
+			slog.Error("PAC accept failed", "addr", listenAddr, "err", err)
+		})
+		if err != nil {
 			return
 		}
 

@@ -1,7 +1,6 @@
 package resolver
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -12,7 +11,6 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,7 +125,7 @@ func resolveDNSIP(ctx context.Context, host string, preferIPv6 bool) (net.IP, st
 		var chosen net.IP
 		pick := func(hint *dns.RecordAddresses) net.IP {
 			if hint != nil && len(hint.Addresses) > 0 && hint.TTL > now {
-				return bytes.Clone(hint.Addresses[0])
+				return dns.NetIPFromAddr(hint.Addresses[0])
 			}
 			return nil
 		}
@@ -1093,13 +1091,13 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 	case 1:
 		if records.IPv4Hint != nil && records.IPv4Hint.TTL > now {
 			cachedIdx = records.Index
-			cachedAddrs = slices.Clone(records.IPv4Hint.Addresses)
+			cachedAddrs = records.IPv4Hint.NetIPs()
 			hit = true
 		}
 	case 28:
 		if records.IPv6Hint != nil && records.IPv6Hint.TTL > now {
 			cachedIdx = records.Index
-			cachedAddrs = slices.Clone(records.IPv6Hint.Addresses)
+			cachedAddrs = records.IPv6Hint.NetIPs()
 			hit = true
 		}
 	default:
@@ -1190,7 +1188,7 @@ func NSLookup(outbound *config.Outbound, name string, qtype uint16) (uint32, []n
 	if len(addresses) == 0 {
 		return records.Index, []net.IP{}
 	}
-	return records.Index, slices.Clone(addresses)
+	return records.Index, addresses
 }
 
 func finalizeLookupHintLocked(records *dns.Records, qtype int, name string, options dns.ServerOptions, negExpiry int64) ([]net.IP, bool) {
@@ -1206,13 +1204,17 @@ func finalizeLookupHintLocked(records *dns.Records, qtype int, name string, opti
 	hintPtr := addressHintPtr(records, qtype)
 	if *hintPtr == nil && options.Hints&fallbackHint != 0 {
 		slog.Debug("dns fallback", "name", name, "qtype", qtype, "fallback", options.Fallback)
-		*hintPtr = &dns.RecordAddresses{TTL: negExpiry, Addresses: []net.IP{options.Fallback}}
+		var addrs []netip.Addr
+		if fb, ok := netip.AddrFromSlice(options.Fallback); ok {
+			addrs = []netip.Addr{fb.Unmap()}
+		}
+		*hintPtr = &dns.RecordAddresses{TTL: negExpiry, Addresses: addrs}
 	}
 	if *hintPtr == nil {
 		slog.Debug("dns no answer", "name", name, "qtype", qtype)
-		*hintPtr = &dns.RecordAddresses{TTL: negExpiry, Addresses: []net.IP{}}
+		*hintPtr = &dns.RecordAddresses{TTL: negExpiry, Addresses: []netip.Addr{}}
 	}
-	return (*hintPtr).Addresses, true
+	return (*hintPtr).NetIPs(), true
 }
 
 func addressHintPtr(records *dns.Records, qtype int) **dns.RecordAddresses {

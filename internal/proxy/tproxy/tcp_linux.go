@@ -1,13 +1,13 @@
 package tproxy
 
 import (
-	"errors"
 	"log/slog"
 	"net"
 	"time"
 
 	gotproxy "github.com/macronut/go-tproxy"
 
+	"github.com/macronut/phantomsocks/internal/netutil"
 	"github.com/macronut/phantomsocks/internal/proxy"
 )
 
@@ -23,23 +23,13 @@ func ServeTCP(address string) {
 		slog.Error("TProxy(TCP) listen failed", "address", address, "err", err)
 		panic(err)
 	}
-	var backoff time.Duration
 	for {
-		conn, err := l.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			if backoff == 0 {
-				backoff = 5 * time.Millisecond
-			} else if backoff < time.Second {
-				backoff *= 2
-			}
+		conn, err := netutil.AcceptWithBackoff(l, nil, func(err error, _ time.Duration) {
 			slog.Error("TProxy(TCP) accept failed", "err", err)
-			time.Sleep(backoff)
-			continue
+		})
+		if err != nil {
+			return
 		}
-		backoff = 0
 		go func() {
 			addr := conn.LocalAddr().(*net.TCPAddr)
 			raddr := conn.RemoteAddr().(*net.TCPAddr)

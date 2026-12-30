@@ -131,6 +131,7 @@ type testHTTP2ProxyServer struct {
 	mu          sync.Mutex
 	gotTCPHosts []string
 	gotUDPPaths []string
+	gotAuthSens atomic.Bool
 	connCount   atomic.Int32
 	activeConns []net.Conn
 }
@@ -234,6 +235,9 @@ func (ts *testHTTP2ProxyServer) serve(tc *tls.Conn) {
 			hdrs := make(map[string]string)
 			for _, hf := range f.Fields {
 				hdrs[hf.Name] = hf.Value
+				if hf.Name == "proxy-authorization" && hf.Sensitive {
+					ts.gotAuthSens.Store(true)
+				}
 			}
 			if hdrs[":method"] != http.MethodConnect {
 				_ = writeHeaders(f.StreamID, true, hpack.HeaderField{Name: ":status", Value: "405"})
@@ -982,5 +986,8 @@ func TestHTTP2ProxyHonorsPeerHeaderTableSizeZero(t *testing.T) {
 	}
 	if got := srv.connCount.Load(); got != 1 {
 		t.Fatalf("expected 1 multiplexed HTTP/2 connection, got %d", got)
+	}
+	if !srv.gotAuthSens.Load() {
+		t.Fatal("expected proxy-authorization to be encoded with HPACK Sensitive: true")
 	}
 }

@@ -218,6 +218,8 @@ func openH2ConnectIPStream(
 
 	// 2. Wait for server's initial SETTINGS and verify RFC 8441 SETTINGS_ENABLE_CONNECT_PROTOCOL.
 	extConnectEnabled := false
+	var peerHeaderTableSize uint32
+	peerHeaderTableSet := false
 	for {
 		f, err := fr.ReadFrame()
 		if err != nil {
@@ -233,6 +235,9 @@ func openH2ConnectIPStream(
 					return err
 				}
 				switch setting.ID {
+				case http2.SettingHeaderTableSize:
+					peerHeaderTableSize = setting.Val
+					peerHeaderTableSet = true
 				case http2.SettingEnableConnectProtocol:
 					extConnectEnabled = setting.Val == 1
 				case http2.SettingMaxFrameSize:
@@ -276,7 +281,7 @@ gotSettings:
 	}
 
 	// 3. Send RFC 8441 Extended CONNECT HEADERS on stream 1.
-	if err := s.writeConnectIPHeaders(targetURL, authorization); err != nil {
+	if err := s.writeConnectIPHeaders(targetURL, authorization, peerHeaderTableSet, peerHeaderTableSize); err != nil {
 		return fail(fmt.Errorf("send connect-ip HTTP/2 HEADERS: %w", err))
 	}
 
@@ -338,9 +343,12 @@ gotSettings:
 	return s, resp, nil
 }
 
-func (s *h2ConnectIPStream) writeConnectIPHeaders(targetURL *url.URL, authorization string) error {
+func (s *h2ConnectIPStream) writeConnectIPHeaders(targetURL *url.URL, authorization string, hasTableLimit bool, tableLimit uint32) error {
 	var hdrBuf bytes.Buffer
 	enc := hpack.NewEncoder(&hdrBuf)
+	if hasTableLimit {
+		enc.SetMaxDynamicTableSizeLimit(tableLimit)
+	}
 	writeField := func(name, value string) {
 		_ = enc.WriteField(hpack.HeaderField{Name: name, Value: value})
 	}
@@ -351,7 +359,7 @@ func (s *h2ConnectIPStream) writeConnectIPHeaders(targetURL *url.URL, authorizat
 	writeField(":path", targetURL.RequestURI())
 	writeField(strings.ToLower(capsuleProtocolHeader), "?1")
 	if authorization != "" {
-		writeField("proxy-authorization", authorization)
+		_ = enc.WriteField(hpack.HeaderField{Name: "proxy-authorization", Value: authorization, Sensitive: true})
 	}
 
 	block := hdrBuf.Bytes()
