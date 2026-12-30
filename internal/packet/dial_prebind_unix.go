@@ -71,7 +71,7 @@ func dialTCPPreBind(ctx context.Context, laddr, raddr *net.TCPAddr, cfg DialConf
 			if err := c.Control(func(rawFD uintptr) {
 				fd := int(rawFD)
 				applyUnixTCPSockopts(fd, ipv6, int(cfg.MaxTTL), int(cfg.MTU), cfg.TCPHint&TCPHintKeepAlive != 0)
-				if ipv6 && defaultBackend.Name() == "bpf" {
+				if ipv6 && shouldDisableAutoFlowLabelPreBind(laddr) {
 					disableIPv6AutoFlowLabel(fd)
 				}
 				if err := unix.Bind(fd, bindSA); err != nil {

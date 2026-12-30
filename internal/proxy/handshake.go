@@ -229,7 +229,7 @@ func handshakeHTTP(outbound *config.Outbound, conn net.Conn, sender packet.Packe
 		proxySeq += uint32(n)
 
 		fakePayload := make([]byte, len(request))
-		if err = sender.SendModifiedPacket(fakePayload, tcpHint, outbound.TTL, 2); err != nil {
+		if err = sender.SendModifiedPacket(fakePayload, tcpHint&^config.TCPHintRandFlow, outbound.TTL, 2); err != nil {
 			return 0, err
 		}
 
@@ -263,7 +263,7 @@ func handshakeHTTP(outbound *config.Outbound, conn net.Conn, sender packet.Packe
 func handshakeHTTPS(outbound *config.Outbound, conn net.Conn, sender packet.PacketSender, host string, port int, tcpHint uint32) (net.Conn, error) {
 	if sender != nil && tcpHint&config.TCPHintFake != 0 {
 		var b [264]byte
-		if err := sender.SendModifiedPacket(b[:], tcpHint, outbound.TTL, 2); err != nil {
+		if err := sender.SendModifiedPacket(b[:], tcpHint&^config.TCPHintRandFlow, outbound.TTL, 2); err != nil {
 			return conn, err
 		}
 	}
@@ -285,7 +285,7 @@ func handshakeHTTPS(outbound *config.Outbound, conn net.Conn, sender packet.Pack
 func handshakeSOCKS4(outbound *config.Outbound, conn net.Conn, sender packet.PacketSender, host string, port int, tcpHint uint32) (uint32, error) {
 	if sender != nil && tcpHint&config.TCPHintFake != 0 {
 		var b [264]byte
-		if err := sender.SendModifiedPacket(b[:], tcpHint, outbound.TTL, 2); err != nil {
+		if err := sender.SendModifiedPacket(b[:], tcpHint&^config.TCPHintRandFlow, outbound.TTL, 2); err != nil {
 			return 0, err
 		}
 	}
@@ -321,7 +321,7 @@ func handshakeSOCKS4(outbound *config.Outbound, conn net.Conn, sender packet.Pac
 func handshakeSOCKS5(outbound *config.Outbound, conn net.Conn, sender packet.PacketSender, host string, port int, tcpHint uint32) (net.Conn, uint32, error) {
 	var b [264]byte
 	if sender != nil && tcpHint&config.TCPHintFake != 0 {
-		if err := sender.SendModifiedPacket(b[:], tcpHint, outbound.TTL, 2); err != nil {
+		if err := sender.SendModifiedPacket(b[:], tcpHint&^config.TCPHintRandFlow, outbound.TTL, 2); err != nil {
 			return conn, 0, err
 		}
 	}
@@ -578,7 +578,7 @@ func completeSOCKS5UDPAssociate(
 
 	var b [264]byte
 	if sender != nil && tcpHint&config.TCPHintFake != 0 {
-		if err := sender.SendModifiedPacket(b[:], tcpHint, outbound.TTL, 2); err != nil {
+		if err := sender.SendModifiedPacket(b[:], tcpHint&^config.TCPHintRandFlow, outbound.TTL, 2); err != nil {
 			tcpConn.Close()
 			return nil, err
 		}

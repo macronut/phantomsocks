@@ -363,83 +363,160 @@ func TestSendMagicPacketIPv6ExtHeaderMSS(t *testing.T) {
 	}
 }
 
-func TestWriteUserspacePayloadRandFlowToggle(t *testing.T) {
-	origSend := sendWithOption
-	origFlow := setIPv6AutoFlowLabel
-	defer func() {
-		sendWithOption = origSend
-		setIPv6AutoFlowLabel = origFlow
-	}()
+type remoteAddrConn struct {
+	recordingConn
+	remote net.Addr
+}
 
-	var toggles []bool
-	setIPv6AutoFlowLabel = func(_ net.Conn, enable bool) error {
-		toggles = append(toggles, enable)
-		return nil
-	}
-	sendWithOption = func(conn net.Conn, payload, _ []byte, _, _ int) error {
-		_, err := conn.Write(payload)
-		return err
-	}
+func (c *remoteAddrConn) RemoteAddr() net.Addr { return c.remote }
 
+func TestWriteInjectionPayloadRandFlow(t *testing.T) {
 	header := []byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
 	offset := bytes.Index(header, []byte("example.com"))
 	length := len("example.com")
-
-	// 1. Standalone rand-flow: splits at SNI midpoint and alternates true/false across both segments.
-	c1, s1 := net.Pipe()
-	defer c1.Close()
-	defer s1.Close()
-	var chunks [][]byte
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		buf := make([]byte, 256)
-		for range 2 {
-			n, err := s1.Read(buf)
-			if err != nil {
-				return
-			}
-			chunks = append(chunks, bytes.Clone(buf[:n]))
-		}
-	}()
-
-	if err := writeUserspacePayload(c1, header, offset, length, config.TCPHintRandFlow, 64); err != nil {
-		t.Fatalf("writeUserspacePayload(rand-flow): %v", err)
-	}
-	<-readDone
 	cut := offset + length/2
-	if len(chunks) != 2 || !bytes.Equal(chunks[0], header[:cut]) || !bytes.Equal(chunks[1], header[cut:]) {
-		t.Fatalf("standalone rand-flow chunks = %q, want [%q, %q]", chunks, header[:cut], header[cut:])
-	}
-	wantSingle := []bool{true, false}
-	if len(toggles) != len(wantSingle) || toggles[0] != wantSingle[0] || toggles[1] != wantSingle[1] {
-		t.Fatalf("standalone rand-flow toggles = %v, want %v", toggles, wantSingle)
-	}
+	fake := bytes.Repeat([]byte("F"), len(header))
+	v6Addr := &net.TCPAddr{IP: net.ParseIP("2001:db8::2"), Port: 443}
+	v4Addr := &net.TCPAddr{IP: net.IPv4(198, 51, 100, 2), Port: 443}
 
-	// 2. tcp-frag + rand-flow: alternates true/false across 4 segments and restores false on exit.
-	toggles = nil
-	c2, s2 := net.Pipe()
-	defer c2.Close()
-	defer s2.Close()
-	go func() {
-		buf := make([]byte, 256)
-		for {
-			if _, err := s2.Read(buf); err != nil {
-				return
+	// 1. Standalone rand-flow on IPv6: inject real [0:cut], [cut:], then socket write fake [0:cut], [cut:].
+	t.Run("standalone-v6", func(t *testing.T) {
+		var writes [][]byte
+		stream := &remoteAddrConn{
+			recordingConn: recordingConn{onWrite: func(p []byte) { writes = append(writes, bytes.Clone(p)) }},
+			remote:        v6Addr,
+		}
+		backend := &recordingBackend{stubBackend: stubBackend{injection: true}}
+		info := &packet.ConnectionInfo{}
+		info.SetSeq(1000)
+		tracksSeq := info.Seq() == 1000
+
+		if err := writeInjectionPayload(packet.NewBackendSender(backend, info), stream, header, fake, offset, cut, config.TCPHintRandFlow|config.TCPHintRace, 64, 0); err != nil {
+			t.Fatalf("writeInjectionPayload: %v", err)
+		}
+		if len(backend.magicCalls) != 2 || !bytes.Equal(backend.magicCalls[0].payload, header[:cut]) || !bytes.Equal(backend.magicCalls[1].payload, header[cut:]) {
+			t.Fatalf("unexpected injected real segments: %+v", backend.magicCalls)
+		}
+		if tracksSeq && (backend.magicCalls[0].seq != 1000 || backend.magicCalls[1].seq != 1000+uint32(cut)) {
+			t.Fatalf("unexpected injected seqs: [%d, %d]", backend.magicCalls[0].seq, backend.magicCalls[1].seq)
+		}
+		if len(writes) != 2 || !bytes.Equal(writes[0], fake[:cut]) || !bytes.Equal(writes[1], fake[cut:]) {
+			t.Fatalf("unexpected socket fake writes: %q", writes)
+		}
+		if tracksSeq && info.Seq() != 1000+uint32(len(header)) {
+			t.Fatalf("final seq = %d, want %d", info.Seq(), 1000+uint32(len(header)))
+		}
+	})
+
+	// 2. rand-flow + tcp-frag on IPv6: 4 matching segments on both injected real and socket fake.
+	t.Run("frag-v6", func(t *testing.T) {
+		var writes [][]byte
+		stream := &remoteAddrConn{
+			recordingConn: recordingConn{onWrite: func(p []byte) { writes = append(writes, bytes.Clone(p)) }},
+			remote:        v6Addr,
+		}
+		backend := &recordingBackend{stubBackend: stubBackend{injection: true}}
+		info := &packet.ConnectionInfo{}
+		info.SetSeq(2000)
+
+		if err := writeInjectionPayload(packet.NewBackendSender(backend, info), stream, header, fake, offset, cut, config.TCPHintRandFlow|config.TCPHintFrag|config.TCPHintRace, 64, 0); err != nil {
+			t.Fatalf("writeInjectionPayload: %v", err)
+		}
+		wantReal := [][]byte{header[:1], header[1:4], header[4:cut], header[cut:]}
+		wantFake := [][]byte{fake[:1], fake[1:4], fake[4:cut], fake[cut:]}
+		if len(backend.magicCalls) != len(wantReal) || len(writes) != len(wantFake) {
+			t.Fatalf("len(magic)=%d len(writes)=%d, want %d", len(backend.magicCalls), len(writes), len(wantReal))
+		}
+		for i := range wantReal {
+			if !bytes.Equal(backend.magicCalls[i].payload, wantReal[i]) {
+				t.Fatalf("magic[%d] = %q, want %q", i, backend.magicCalls[i].payload, wantReal[i])
+			}
+			if !bytes.Equal(writes[i], wantFake[i]) {
+				t.Fatalf("write[%d] = %q, want %q", i, writes[i], wantFake[i])
 			}
 		}
-	}()
+	})
 
-	if err := writeUserspacePayload(c2, header, offset, length, config.TCPHintFrag|config.TCPHintRandFlow, 64); err != nil {
-		t.Fatalf("writeUserspacePayload(frag+rand-flow): %v", err)
-	}
-	wantFrag := []bool{true, false, true, false}
-	if len(toggles) != len(wantFrag) {
-		t.Fatalf("frag+rand-flow toggles = %v, want %v", toggles, wantFrag)
-	}
-	for i := range wantFrag {
-		if toggles[i] != wantFrag[i] {
-			t.Fatalf("frag+rand-flow toggles[%d] = %v, want %v (all=%v)", i, toggles[i], wantFrag[i], toggles)
+	// 3. rand-flow + reverse on IPv6: tail span injected FIRST at initSeq+cut, then prefix span at initSeq.
+	t.Run("reverse-v6", func(t *testing.T) {
+		var writes [][]byte
+		stream := &remoteAddrConn{
+			recordingConn: recordingConn{onWrite: func(p []byte) { writes = append(writes, bytes.Clone(p)) }},
+			remote:        v6Addr,
 		}
-	}
+		backend := &recordingBackend{stubBackend: stubBackend{injection: true}}
+		info := &packet.ConnectionInfo{}
+		info.SetSeq(3000)
+		tracksSeq := info.Seq() == 3000
+
+		if err := writeInjectionPayload(packet.NewBackendSender(backend, info), stream, header, fake, offset, cut, config.TCPHintRandFlow|config.TCPHintReverse|config.TCPHintRace, 64, 0); err != nil {
+			t.Fatalf("writeInjectionPayload: %v", err)
+		}
+		if len(backend.magicCalls) != 2 || !bytes.Equal(backend.magicCalls[0].payload, header[cut:]) || !bytes.Equal(backend.magicCalls[1].payload, header[:cut]) {
+			t.Fatalf("unexpected reverse injected segments: %+v", backend.magicCalls)
+		}
+		if tracksSeq && (backend.magicCalls[0].seq != 3000+uint32(cut) || backend.magicCalls[1].seq != 3000) {
+			t.Fatalf("unexpected reverse injected seqs: [%d, %d]", backend.magicCalls[0].seq, backend.magicCalls[1].seq)
+		}
+		if len(writes) != 2 || !bytes.Equal(writes[0], fake[:cut]) || !bytes.Equal(writes[1], fake[cut:]) {
+			t.Fatalf("unexpected reverse socket fake writes: %q", writes)
+		}
+	})
+
+	// 4. rand-flow + ttl on IPv6: fake packets keep SYN flow (no TCPHintRandFlow), real segments carry TCPHintRandFlow (no TCPHintTTL).
+	t.Run("ttl-combo-v6", func(t *testing.T) {
+		var writes [][]byte
+		stream := &remoteAddrConn{
+			recordingConn: recordingConn{onWrite: func(p []byte) { writes = append(writes, bytes.Clone(p)) }},
+			remote:        v6Addr,
+		}
+		backend := &recordingBackend{stubBackend: stubBackend{injection: true}}
+		info := &packet.ConnectionInfo{}
+		info.SetSeq(4000)
+
+		if err := writeInjectionPayload(packet.NewBackendSender(backend, info), stream, header, fake, offset, cut, config.TCPHintRandFlow|config.TCPHintTTL|config.TCPHintRace, 3, 0); err != nil {
+			t.Fatalf("writeInjectionPayload: %v", err)
+		}
+		// Order: pre-fake (TTL), real[:cut] (RandFlow), real[cut:] (RandFlow), mid-fake (TTL).
+		if len(backend.magicCalls) != 4 {
+			t.Fatalf("len(magicCalls) = %d, want 4", len(backend.magicCalls))
+		}
+		if backend.magicCalls[0].hint&config.TCPHintTTL == 0 || backend.magicCalls[0].hint&config.TCPHintRandFlow != 0 {
+			t.Fatalf("pre-fake hint = %#x, want TTL without RandFlow", backend.magicCalls[0].hint)
+		}
+		if backend.magicCalls[1].hint&config.TCPHintRandFlow == 0 || backend.magicCalls[1].hint&config.TCPHintTTL != 0 {
+			t.Fatalf("real[0] hint = %#x, want RandFlow without TTL", backend.magicCalls[1].hint)
+		}
+		if backend.magicCalls[2].hint&config.TCPHintRandFlow == 0 || backend.magicCalls[2].hint&config.TCPHintTTL != 0 {
+			t.Fatalf("real[1] hint = %#x, want RandFlow without TTL", backend.magicCalls[2].hint)
+		}
+		if backend.magicCalls[3].hint&config.TCPHintTTL == 0 || backend.magicCalls[3].hint&config.TCPHintRandFlow != 0 {
+			t.Fatalf("mid-fake hint = %#x, want TTL without RandFlow", backend.magicCalls[3].hint)
+		}
+		if len(writes) != 2 || !bytes.Equal(writes[0], fake[:cut]) || !bytes.Equal(writes[1], fake[cut:]) {
+			t.Fatalf("unexpected socket fake writes: %q", writes)
+		}
+	})
+
+	// 5. rand-flow on IPv4: skips rand-flow cleanly, writes real bytes on socket.
+	t.Run("ipv4-fallback", func(t *testing.T) {
+		var writes [][]byte
+		stream := &remoteAddrConn{
+			recordingConn: recordingConn{onWrite: func(p []byte) { writes = append(writes, bytes.Clone(p)) }},
+			remote:        v4Addr,
+		}
+		backend := &recordingBackend{stubBackend: stubBackend{injection: true}}
+		info := &packet.ConnectionInfo{}
+		info.SetSeq(5000)
+
+		if err := writeInjectionPayload(packet.NewBackendSender(backend, info), stream, header, fake, offset, cut, config.TCPHintRandFlow|config.TCPHintRace, 64, 0); err != nil {
+			t.Fatalf("writeInjectionPayload: %v", err)
+		}
+		if len(backend.magicCalls) != 0 {
+			t.Fatalf("expected no injected calls on IPv4 rand-flow, got %d", len(backend.magicCalls))
+		}
+		if len(writes) != 2 || !bytes.Equal(writes[0], header[:cut]) || !bytes.Equal(writes[1], header[cut:]) {
+			t.Fatalf("expected real bytes on IPv4 socket, got %q", writes)
+		}
+	})
 }

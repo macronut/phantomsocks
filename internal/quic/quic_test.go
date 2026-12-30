@@ -163,7 +163,7 @@ func buildTestTLSClientHello(sni string, paddingLen int) []byte {
 
 func buildTestQUICInitial(t *testing.T, version uint32, dcid []byte, pn, cryptoOffset uint64, cryptoData []byte) []byte {
 	t.Helper()
-	key, iv, hp, ok := clientInitialSecrets(version, dcid)
+	ic, ok := initialCipherFor(version, dcid, false)
 	if !ok {
 		t.Fatalf("unsupported version %x", version)
 	}
@@ -173,7 +173,7 @@ func buildTestQUICInitial(t *testing.T, version uint32, dcid []byte, pn, cryptoO
 		dcid:    dcid,
 		scid:    []byte{9, 8, 7, 6},
 	}
-	datagram, err := encryptPaddedInitial(pkt, pn, packetNumberLen(pn), frame, key, iv, hp, 0)
+	datagram, err := encryptPaddedInitial(pkt, pn, packetNumberLen(pn), frame, ic, 0)
 	if err != nil {
 		t.Fatalf("encryptPaddedInitial: %v", err)
 	}
@@ -623,13 +623,13 @@ func TestQUICInitialPrefixACK(t *testing.T) {
 	})
 
 	t.Run("skips_pure_ack_initial_and_existing_ack", func(t *testing.T) {
-		key, iv, hp, ok := clientInitialSecrets(Version1, dcid)
+		ic, ok := initialCipherFor(Version1, dcid, false)
 		if !ok {
 			t.Fatal("unsupported version")
 		}
 		pkt := &initialParse{version: Version1, dcid: dcid, scid: []byte{1, 2, 3, 4}}
 		pureAckPlain := []byte{0x02, 0x05, 0x00, 0x00, 0x00}
-		pureAckPkt, err := encryptPaddedInitial(pkt, 1, 1, pureAckPlain, key, iv, hp, 0)
+		pureAckPkt, err := encryptPaddedInitial(pkt, 1, 1, pureAckPlain, ic, 0)
 		if err != nil {
 			t.Fatalf("encryptPaddedInitial: %v", err)
 		}
@@ -643,7 +643,7 @@ func TestQUICInitialPrefixACK(t *testing.T) {
 
 		// Packet that already has an ACK + CRYPTO frame should not get a second ACK.
 		withAckPlain := append([]byte{0x02, 0x03, 0x00, 0x00, 0x00}, buildCryptoFrame(0, hello)...)
-		withAckPkt, err := encryptPaddedInitial(pkt, 2, 1, withAckPlain, key, iv, hp, 0)
+		withAckPkt, err := encryptPaddedInitial(pkt, 2, 1, withAckPlain, ic, 0)
 		if err != nil {
 			t.Fatalf("encryptPaddedInitial: %v", err)
 		}

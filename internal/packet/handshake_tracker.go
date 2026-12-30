@@ -528,7 +528,7 @@ func (p parsedTCPSYN) buildClientConnInfo(clientWin uint16, clientFlowLabel uint
 		},
 	}
 
-	if tsVal, tsEcr, ok := parseTCPTimestamp(p.tcpOpts); ok {
+	if tsVal, tsEcr, ok, _ := parseTCPOptions(p.tcpOpts); ok {
 		info.TCP.Options = []layers.TCPOption{
 			makeStaleTimestampOption(tsEcr, tsVal),
 		}
@@ -549,7 +549,7 @@ func invertEthernetHeader(frame []byte) *layers.Ethernet {
 	}
 }
 
-func parseTCPTimestamp(opts []byte) (tsVal, tsEcr uint32, ok bool) {
+func parseTCPOptions(opts []byte) (tsVal, tsEcr uint32, hasTS bool, tfoCookie []byte) {
 	for i := 0; i < len(opts); {
 		kind := opts[i]
 		if kind == 0 { // EOL
@@ -566,35 +566,17 @@ func parseTCPTimestamp(opts []byte) (tsVal, tsEcr uint32, ok bool) {
 		if optLen < 2 || i+optLen > len(opts) {
 			break
 		}
-		if kind == uint8(layers.TCPOptionKindTimestamps) && optLen == 10 {
-			return binary.BigEndian.Uint32(opts[i+2 : i+6]), binary.BigEndian.Uint32(opts[i+6 : i+10]), true
+		if kind == uint8(layers.TCPOptionKindTimestamps) && optLen == 10 && !hasTS {
+			tsVal = binary.BigEndian.Uint32(opts[i+2 : i+6])
+			tsEcr = binary.BigEndian.Uint32(opts[i+6 : i+10])
+			hasTS = true
+		} else if kind == 34 && optLen > 2 && len(tfoCookie) == 0 {
+			tfoCookie = bytes.Clone(opts[i+2 : i+optLen])
+		}
+		if hasTS && len(tfoCookie) > 0 {
+			break
 		}
 		i += optLen
 	}
-	return 0, 0, false
-}
-
-func parseTCPTFOCookie(opts []byte) ([]byte, bool) {
-	for i := 0; i < len(opts); {
-		kind := opts[i]
-		if kind == 0 {
-			break
-		}
-		if kind == 1 {
-			i++
-			continue
-		}
-		if i+1 >= len(opts) {
-			break
-		}
-		optLen := int(opts[i+1])
-		if optLen < 2 || i+optLen > len(opts) {
-			break
-		}
-		if kind == 34 && optLen > 2 {
-			return bytes.Clone(opts[i+2 : i+optLen]), true
-		}
-		i += optLen
-	}
-	return nil, false
+	return tsVal, tsEcr, hasTS, tfoCookie
 }

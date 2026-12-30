@@ -2,6 +2,7 @@ package config
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"encoding/base64"
 	"encoding/binary"
@@ -150,29 +151,34 @@ func LoadProfile(filename string) error {
 	currentOutbound := GetDefaultOutbound()
 
 	for scanner.Scan() {
-		line := scanner.Text()
-		if len(line) == 0 || line[0] == '#' {
+		raw := scanner.Bytes()
+		if len(raw) == 0 || raw[0] == '#' {
 			continue
 		}
 
-		l, _, _ := strings.Cut(line, "#")
-		key, val, hasEq := strings.Cut(l, "=")
-		domain := key
-		if hasEq && strings.HasSuffix(key, "]") {
-			domain, _, _ = strings.Cut(key, "[")
+		lB, _, _ := bytes.Cut(raw, []byte{'#'})
+		keyB, valB, hasEq := bytes.Cut(lB, []byte{'='})
+		domainB := keyB
+		if hasEq && bytes.HasSuffix(keyB, []byte{']'}) {
+			domainB, _, _ = bytes.Cut(keyB, []byte{'['})
 		}
-		if !strings.HasPrefix(key, "[") && oversizedRule(domain, filename) {
+		if !bytes.HasPrefix(keyB, []byte{'['}) && oversizedRuleBytes(domainB, filename) {
 			continue
 		}
 		if hasEq {
+			line := string(raw)
+			l := string(lB)
+			key := string(keyB)
+			val := string(valB)
 			if err := applyProfileAssignment(staged, line, l, key, val, currentOutbound); err != nil {
 				return err
 			}
 			continue
 		}
-		if key == "" {
+		if len(keyB) == 0 {
 			continue
 		}
+		key := string(keyB)
 		if section, ok := strings.CutPrefix(key, "["); ok {
 			if outbound := GetOutboundByName(strings.TrimSuffix(section, "]")); outbound != nil {
 				currentOutbound = outbound
@@ -205,12 +211,15 @@ func LoadProfile(filename string) error {
 	return nil
 }
 
-func oversizedRule(name, filename string) bool {
-	limit := domainRuleLimit(name)
+func oversizedRuleBytes(name []byte, filename string) bool {
+	limit := 255
+	if len(name) > 0 && name[0] == '.' {
+		limit = 64 // Includes the leading dot.
+	}
 	if len(name) <= limit {
 		return false
 	}
-	slog.Warn("skipping oversized domain rule", "file", filename, "bytes", len(name), "limit", limit, "prefix", name[:limit])
+	slog.Warn("skipping oversized domain rule", "file", filename, "bytes", len(name), "limit", limit, "prefix", string(name[:limit]))
 	return true
 }
 
@@ -390,16 +399,17 @@ func LoadHosts(filename string) error {
 	scanner := bufio.NewScanner(hosts)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxProfileLineBytes)
 	for scanner.Scan() {
-		line := scanner.Text()
-		if len(line) == 0 || line[0] == '#' {
+		raw := scanner.Bytes()
+		if len(raw) == 0 || raw[0] == '#' {
 			continue
 		}
 
-		ipStr, name, ok := strings.Cut(line, "\t")
-		if !ok || (strings.HasPrefix(name, ".") && oversizedRule(name, filename)) {
+		ipB, nameB, ok := bytes.Cut(raw, []byte{'\t'})
+		if !ok || (len(nameB) > 0 && nameB[0] == '.' && oversizedRuleBytes(nameB, filename)) {
 			continue
 		}
 
+		name := string(nameB)
 		if dns.LoadCache(name) != nil {
 			continue
 		}
@@ -417,6 +427,7 @@ func LoadHosts(filename string) error {
 			records.ALPN = outbound.Hints.HTTP & HTTPHintALPN
 		}
 
+		ipStr := string(ipB)
 		ip := net.ParseIP(ipStr)
 		if ip == nil {
 			slog.Warn("invalid hosts IP", "ip", ipStr, "host", name)

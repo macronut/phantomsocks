@@ -139,7 +139,7 @@ func NewStack(ep stack.LinkEndpoint, cfg StackConfig) (*Stack, error) {
 		},
 	})
 
-	if err := configureStackOptions(s); err != nil {
+	if err := configureStackOptions(s, cfg.TCPBufMax); err != nil {
 		ep.Close()
 		s.Close()
 		s.Wait()
@@ -185,7 +185,7 @@ func NewStack(ep stack.LinkEndpoint, cfg StackConfig) (*Stack, error) {
 	return ts, nil
 }
 
-func configureStackOptions(s *stack.Stack) error {
+func configureStackOptions(s *stack.Stack, maxBuf int) error {
 	sack := tcpip.TCPSACKEnabled(true)
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack); err != nil {
 		return fmt.Errorf("enable TCP SACK: %v", err)
@@ -196,19 +196,25 @@ func configureStackOptions(s *stack.Stack) error {
 		return fmt.Errorf("enable TCP receive buffer moderation: %v", err)
 	}
 
+	if maxBuf <= 0 {
+		maxBuf = tcpBufMax
+	}
+	defBuf := min(tcpBufDefault, maxBuf)
+	minBuf := min(tcpBufMin, defBuf)
+
 	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{
-		Min:     tcpBufMin,
-		Default: tcpBufDefault,
-		Max:     tcpBufMax,
+		Min:     minBuf,
+		Default: defBuf,
+		Max:     maxBuf,
 	}
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvRange); err != nil {
 		return fmt.Errorf("set TCP receive buffer range: %v", err)
 	}
 
 	sndRange := tcpip.TCPSendBufferSizeRangeOption{
-		Min:     tcpBufMin,
-		Default: tcpBufDefault,
-		Max:     tcpBufMax,
+		Min:     minBuf,
+		Default: defBuf,
+		Max:     maxBuf,
 	}
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndRange); err != nil {
 		return fmt.Errorf("set TCP send buffer range: %v", err)
@@ -401,10 +407,7 @@ func (ts *Stack) releaseUDPSession(localConn io.Closer) {
 	ts.mu.Unlock()
 }
 
-func (ts *Stack) runUDPSession(localConn *gonet.UDPConn, srcAddr, dstAddr *net.UDPAddr) {
-	defer ts.releaseUDPSession(localConn)
-	defer localConn.Close()
-
+func (ts *Stack) readInitialUDPSession(localConn *gonet.UDPConn, srcAddr, dstAddr *net.UDPAddr) (host string, outbound *config.Outbound, initialDatagrams [][]byte, ok bool) {
 	bufPtr := netutil.GetUDPBuf()
 	defer netutil.PutUDPBuf(bufPtr)
 	buf := (*bufPtr)[:quic.UDPPacketSize]
@@ -412,28 +415,37 @@ func (ts *Stack) runUDPSession(localConn *gonet.UDPConn, srcAddr, dstAddr *net.U
 	_ = localConn.SetReadDeadline(time.Now().Add(ts.cfg.UDPSetupTimeout))
 	n, err := localConn.Read(buf)
 	if err != nil || n == 0 {
-		return
+		return "", nil, nil, false
 	}
 	firstPacket := bytes.Clone(buf[:n])
 
-	host, outbound := ts.cfg.UDPTargetResolver(dstAddr)
+	host, outbound = ts.cfg.UDPTargetResolver(dstAddr)
 	if outbound == nil {
 		slog.Debug("TUN(UDP) no outbound", "src", srcAddr, "dst", dstAddr)
-		return
+		return "", nil, nil, false
 	}
 	if !udpAllowed(outbound, firstPacket) {
 		slog.Debug("TUN(UDP) not allowed", "src", srcAddr, "host", host)
-		return
+		return "", nil, nil, false
 	}
 
-	var initialDatagrams [][]byte
 	if outbound.Hints.QUIC&config.QUICHintFrag != 0 && quic.IsInitialDatagram(firstPacket) {
 		initialDatagrams, host, outbound = ts.collectQUICInitial(localConn, dstAddr, firstPacket, buf)
 		if len(initialDatagrams) == 0 || outbound == nil {
-			return
+			return "", nil, nil, false
 		}
-	} else {
-		initialDatagrams = [][]byte{firstPacket}
+		return host, outbound, initialDatagrams, true
+	}
+	return host, outbound, [][]byte{firstPacket}, true
+}
+
+func (ts *Stack) runUDPSession(localConn *gonet.UDPConn, srcAddr, dstAddr *net.UDPAddr) {
+	defer ts.releaseUDPSession(localConn)
+	defer localConn.Close()
+
+	host, outbound, initialDatagrams, ok := ts.readInitialUDPSession(localConn, srcAddr, dstAddr)
+	if !ok {
+		return
 	}
 
 	timer := time.NewTimer(ts.cfg.UDPSetupTimeout)
@@ -501,6 +513,9 @@ func (ts *Stack) runUDPSession(localConn *gonet.UDPConn, srcAddr, dstAddr *net.U
 		}
 	}()
 
+	bufPtr := netutil.GetUDPBuf()
+	defer netutil.PutUDPBuf(bufPtr)
+	buf := (*bufPtr)[:quic.UDPPacketSize]
 	for {
 		rn, rerr := localConn.Read(buf)
 		if rerr != nil {

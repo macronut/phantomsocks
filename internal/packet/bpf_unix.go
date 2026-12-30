@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"slices"
 	"sync"
 	"time"
@@ -16,6 +17,20 @@ import (
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
 )
+
+var bpfNonWritableDevs sync.Map // map[string]struct{}
+
+func shouldDisableAutoFlowLabelPreBind(laddr *net.TCPAddr) bool {
+	if laddr == nil || laddr.IP == nil {
+		return false
+	}
+	dev := interfaceNameForIP(laddr.IP)
+	if dev == "" {
+		return false
+	}
+	_, nonWritable := bpfNonWritableDevs.Load(dev)
+	return nonWritable
+}
 
 const (
 	bpfDesiredBufLen  = 65536
@@ -172,6 +187,11 @@ func monitorBPFDevice(device string) {
 	if err != nil {
 		slog.Error("open BPF device failed", "device", device, "err", err)
 		return
+	}
+	if !canWrite {
+		bpfNonWritableDevs.Store(device, struct{}{})
+	} else {
+		bpfNonWritableDevs.Delete(device)
 	}
 	var (
 		writeMu    sync.Mutex

@@ -24,6 +24,8 @@ func htons(v uint16) uint16 {
 	return binary.NativeEndian.Uint16(b[:])
 }
 
+func shouldDisableAutoFlowLabelPreBind(*net.TCPAddr) bool { return false }
+
 func openAFPacketDevice(device string) (int, error) {
 	if device == "" {
 		return -1, fmt.Errorf("invalid interface name %q", device)

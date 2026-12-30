@@ -30,5 +30,9 @@ func (pcapBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []byte,
 
 	tcpLayer := buildModifiedTCP(connInfo, hint, len(connInfo.TCP.Options) > 0)
 	payload, options := applyTCPHints(tcpLayer, payload, hint)
-	return sendRawIPTCP(connInfo.IP, tcpLayer, payload, hint, ttl, options, count)
+	var randFlow uint32
+	if hint&TCPHintRandFlow != 0 {
+		randFlow = connInfo.nextRandFlowLabel()
+	}
+	return sendRawIPTCPWithFlow(connInfo.IP, tcpLayer, payload, hint, ttl, randFlow, options, count)
 }

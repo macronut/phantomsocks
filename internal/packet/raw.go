@@ -23,12 +23,16 @@ func (rawBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []byte, 
 	}
 	tcpLayer := buildModifiedTCP(connInfo, hint, len(connInfo.TCP.Options) > 0)
 	payload, options := applyTCPHints(tcpLayer, payload, hint)
+	var randFlow uint32
+	if hint&TCPHintRandFlow != 0 {
+		randFlow = connInfo.nextRandFlowLabel()
+	}
 	if connInfo.sendLink != nil {
 		var link *layers.Ethernet
 		if l, ok := connInfo.Link.(*layers.Ethernet); ok {
 			link = l
 		}
-		outgoing := serializePacketLayers(link, connInfo.IP, tcpLayer, payload, hint, ttl, options)
+		outgoing := serializePacketLayersWithFlow(link, connInfo.IP, tcpLayer, payload, hint, ttl, randFlow, options)
 		var linkErr error
 		for range count {
 			if linkErr = connInfo.sendLink(outgoing); linkErr != nil {
@@ -39,7 +43,7 @@ func (rawBackend) ModifyAndSendPacket(connInfo *ConnectionInfo, payload []byte, 
 			return nil
 		}
 	}
-	return sendRawIPTCP(connInfo.IP, tcpLayer, payload, hint, ttl, options, count)
+	return sendRawIPTCPWithFlow(connInfo.IP, tcpLayer, payload, hint, ttl, randFlow, options, count)
 }
 
 func (rawBackend) SendUDPPacket(laddr, raddr *net.UDPAddr, payload []byte, ttl uint8) error {

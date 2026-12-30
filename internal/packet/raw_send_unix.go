@@ -150,8 +150,24 @@ func sendRawIPTCP(
 	options gopacket.SerializeOptions,
 	count int,
 ) error {
+	return sendRawIPTCPWithFlow(ipLayer, tcpLayer, payload, hint, ttl, 0, options, count)
+}
+
+func sendRawIPTCPWithFlow(
+	ipLayer gopacket.NetworkLayer,
+	tcpLayer *layers.TCP,
+	payload []byte,
+	hint uint32,
+	ttl uint8,
+	flowLabel uint32,
+	options gopacket.SerializeOptions,
+	count int,
+) error {
 	if shouldSkipIPv6OnlyFake(ipLayer, hint) {
 		return nil
+	}
+	if ip6, ok := ipLayer.(*layers.IPv6); ok && supportsRawIPv6HeaderSend() && (hint&TCPHintRandFlow != 0 || ip6.FlowLabel != 0) {
+		return sendRawIPv6HeaderTCP(ipLayer, tcpLayer, payload, hint, ttl, flowLabel, options, count)
 	}
 	buffer := getSerializeBuffer()
 	defer putSerializeBuffer(buffer)
@@ -162,7 +178,12 @@ func sendRawIPTCP(
 	rawTCP := buffer.Bytes()
 	patchBadOptTCP(ipLayer, rawTCP, hint, options.ComputeChecksums)
 	if ip6, ok := ipLayer.(*layers.IPv6); ok {
-		if extNextHdr, extHdr := BuildIPv6FakeExtHeader(hint); len(extHdr) > 0 {
+		var extBuf [ipv6DestOptLen + ipv6AHLen]byte
+		if extNextHdr, extHdr := AppendIPv6FakeExtHeader(extBuf[:0], hint); len(extHdr) > 0 {
+			if pre, err := buffer.PrependBytes(len(extHdr)); err == nil {
+				copy(pre, extHdr)
+				return sendRawIPv6Packet(int(extNextHdr), ip6.SrcIP, ip6.DstIP, "", hint&TCPHintTTL != 0, ttl, buffer.Bytes(), count)
+			}
 			rawPayload := make([]byte, len(extHdr)+len(rawTCP))
 			copy(rawPayload, extHdr)
 			copy(rawPayload[len(extHdr):], rawTCP)

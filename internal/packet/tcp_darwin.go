@@ -440,16 +440,6 @@ func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepal
 	return dialUnixWithOption(laddr, raddr, ttl, mss, keepalive, timeout, nil)
 }
 
-// DialUserspace opens a TCP connection on macOS for userspace outbounds.
-func DialUserspace(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepalive, _ bool, timeout time.Duration) (net.Conn, error) {
-	return DialWithOption(laddr, raddr, ttl, mss, tcpFastOpen, keepalive, timeout)
-}
-
-// SetIPv6AutoFlowLabel is a no-op on macOS.
-func SetIPv6AutoFlowLabel(conn net.Conn, enable bool) error {
-	return nil
-}
-
 // GetOriginalDST returns the local TCP address of conn on macOS.
 func GetOriginalDST(conn *net.TCPConn) (*net.TCPAddr, error) {
 	localAddr := conn.LocalAddr()

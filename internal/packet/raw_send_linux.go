@@ -1,13 +1,16 @@
-//go:build linux && rawsocket
+//go:build linux && (rawsocket || pcap || bpf)
 
 package packet
 
 import (
 	"fmt"
 	"net"
+	"runtime"
 	"sync"
 	"syscall"
 
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
 	"golang.org/x/sys/unix"
 )
 
@@ -43,6 +46,7 @@ func getRawIPv6HdrInclFD(proto int) (int, error) {
 		Len:    uint16(len(dropAll)),
 		Filter: &dropAll[0],
 	})
+	runtime.KeepAlive(dropAll)
 	rawIPv6HdrInclFDs[proto] = fd
 	return fd, nil
 }
@@ -71,4 +75,33 @@ func sendRawIPv6HeaderPacket(proto int, raddr net.IP, zone string, rawPacket []b
 		}
 		return err
 	}
+}
+
+func supportsRawIPv6HeaderSend() bool { return true }
+
+func sendRawIPv6HeaderTCP(
+	ipLayer gopacket.NetworkLayer,
+	tcpLayer *layers.TCP,
+	payload []byte,
+	hint uint32,
+	ttl uint8,
+	flowLabel uint32,
+	options gopacket.SerializeOptions,
+	count int,
+) error {
+	ip6, ok := ipLayer.(*layers.IPv6)
+	if !ok {
+		return nil
+	}
+	raw := serializePacketLayersWithFlow(nil, ipLayer, tcpLayer, payload, hint, ttl, flowLabel, options)
+	if len(raw) < 40 {
+		return fmt.Errorf("short serialized IPv6 packet (%d bytes)", len(raw))
+	}
+	proto := int(raw[6])
+	for range count {
+		if err := sendRawIPv6HeaderPacket(proto, ip6.DstIP, "", raw); err != nil {
+			return err
+		}
+	}
+	return nil
 }

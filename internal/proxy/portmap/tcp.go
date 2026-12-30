@@ -1,6 +1,7 @@
 package portmap
 
 import (
+	"errors"
 	"log/slog"
 	"math/rand/v2"
 	"net"
@@ -97,12 +98,27 @@ func ServeTCP(listen, address, script string) error {
 	}
 	defer listener.Close()
 
+	return serveTCPListener(listener, addresses, script)
+}
+
+func serveTCPListener(listener net.Listener, addresses []string, script string) error {
+	var backoff time.Duration
 	for {
 		client, err := listener.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
 			slog.Error("TCP portmap accept failed", "err", err)
-			return err
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff = min(backoff*2, time.Second)
+			}
+			time.Sleep(backoff)
+			continue
 		}
+		backoff = 0
 
 		target := addresses[rand.IntN(len(addresses))]
 		slog.Info("TCP portmap", "client", client.RemoteAddr().String(), "target", target)

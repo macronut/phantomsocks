@@ -13,13 +13,14 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
+
+	"github.com/macronut/phantomsocks/internal/netutil"
 )
 
 const (
@@ -291,7 +292,7 @@ gotSettings:
 			if f.StreamID != h2ConnectIPStreamID {
 				continue
 			}
-			r, err := metaHeadersToResponse(f)
+			r, err := netutil.ParseHTTP2MetaResponse(f)
 			if err != nil {
 				return fail(err)
 			}
@@ -362,54 +363,10 @@ func (s *h2ConnectIPStream) writeConnectIPHeaders(targetURL *url.URL, authorizat
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	first := true
-	for len(block) > 0 {
-		chunk := min(len(block), maxFrame)
-		endHeaders := chunk == len(block)
-		var err error
-		if first {
-			err = s.fr.WriteHeaders(http2.HeadersFrameParam{
-				StreamID:      h2ConnectIPStreamID,
-				BlockFragment: block[:chunk],
-				EndHeaders:    endHeaders,
-				EndStream:     false,
-			})
-			first = false
-		} else {
-			err = s.fr.WriteContinuation(h2ConnectIPStreamID, endHeaders, block[:chunk])
-		}
-		if err != nil {
-			return err
-		}
-		block = block[chunk:]
+	if err := netutil.WriteHTTP2HeaderBlock(s.fr, h2ConnectIPStreamID, block, maxFrame, false); err != nil {
+		return err
 	}
 	return s.bw.Flush()
-}
-
-func metaHeadersToResponse(f *http2.MetaHeadersFrame) (*http.Response, error) {
-	statusStr := ""
-	hdr := make(http.Header)
-	for _, hf := range f.Fields {
-		if hf.Name == ":status" {
-			statusStr = hf.Value
-			continue
-		}
-		if strings.HasPrefix(hf.Name, ":") {
-			continue
-		}
-		hdr.Add(hf.Name, hf.Value)
-	}
-	code, err := strconv.Atoi(statusStr)
-	if err != nil || code < 100 || code > 599 {
-		return nil, fmt.Errorf("invalid HTTP/2 response :status %q", statusStr)
-	}
-	return &http.Response{
-		StatusCode: code,
-		Proto:      "HTTP/2.0",
-		ProtoMajor: 2,
-		ProtoMinor: 0,
-		Header:     hdr,
-	}, nil
 }
 
 func (s *h2ConnectIPStream) writeSettingsAck() error {

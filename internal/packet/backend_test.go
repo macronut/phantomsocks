@@ -87,7 +87,13 @@ func TestCurrentBackend(t *testing.T) {
 	if _, ok := TunnelHints()["rand-flow"]; !ok {
 		t.Fatal("expected TunnelHints to include rand-flow")
 	}
-	wantRandFlow := b.Name() == "windivert" || (runtime.GOOS == "linux" && (b.Name() == "rawsocket" || b.Name() == "user"))
+	if _, ok := ConnectIPHints()["rand-flow"]; !ok {
+		t.Fatal("expected ConnectIPHints to include rand-flow")
+	}
+	if _, ok := ProxyDeviceHints()["rand-flow"]; ok {
+		t.Fatal("expected ProxyDeviceHints not to include rand-flow")
+	}
+	wantRandFlow := b.Name() == "pcap" || b.Name() == "bpf" || b.Name() == "windivert" || (runtime.GOOS == "linux" && b.Name() == "rawsocket")
 	if _, ok := hints["rand-flow"]; ok != wantRandFlow {
 		t.Fatalf("%s/%s backend rand-flow support = %v, want %v", runtime.GOOS, b.Name(), ok, wantRandFlow)
 	}
@@ -170,7 +176,7 @@ func TestHintsMergeAndZero(t *testing.T) {
 	}
 }
 
-func TestRandFlowTrackerAndHelpers(t *testing.T) {
+func TestRandFlowHelpers(t *testing.T) {
 	for range 32 {
 		fl := RandomFlowLabel()
 		if fl == 0 || fl > 0xfffff {
@@ -184,27 +190,24 @@ func TestRandFlowTrackerAndHelpers(t *testing.T) {
 		t.Fatalf("SetIPv6FlowLabel = %x, want 6ab54321", hdr)
 	}
 
-	var tracker RandFlowTracker
-	tracker.Add(0xfffffffc, 8) // wraps around to 4
-	if !tracker.Contains(0xfffffffc) || !tracker.Contains(0) || !tracker.Contains(3) {
-		t.Fatal("expected wrapped sequence numbers to match")
-	}
-	if tracker.Contains(0xfffffffb) || tracker.Contains(4) {
-		t.Fatal("expected out-of-range sequence numbers not to match")
-	}
-	tracker.PruneBefore(4)
-	if !tracker.IsEmpty() {
-		t.Fatal("expected tracker to be empty after pruning past range end")
-	}
-
 	var prev uint32
 	for range 10000 {
-		fl := tracker.NextFlowLabel()
+		fl := RandomFlowLabelExcluding(prev)
 		if fl == 0 || fl > 0xfffff {
-			t.Fatalf("NextFlowLabel() = %#x, want in [1, 0xfffff]", fl)
+			t.Fatalf("RandomFlowLabelExcluding() = %#x, want in [1, 0xfffff]", fl)
 		}
 		if fl == prev {
-			t.Fatalf("adjacent NextFlowLabel() repeated %#x", fl)
+			t.Fatalf("adjacent RandomFlowLabelExcluding() repeated %#x", fl)
+		}
+		prev = fl
+	}
+
+	const synFlow uint32 = 0x54321
+	prev = 0
+	for range 10000 {
+		fl := RandomFlowLabelExcluding2(synFlow, prev)
+		if fl == 0 || fl > 0xfffff || fl == synFlow || fl == prev {
+			t.Fatalf("RandomFlowLabelExcluding2(%#x, %#x) = %#x", synFlow, prev, fl)
 		}
 		prev = fl
 	}

@@ -252,13 +252,15 @@ func (outbound *Outbound) TunnelBase() *Outbound {
 	if outbound.IsHTTP2Proxy() || outbound.IsHTTP3Proxy() || outbound.DeviceOutbound == nil {
 		return nil
 	}
-	seen := make(map[*Outbound]struct{}, 4)
-	seen[outbound] = struct{}{}
+	slow, fast := outbound, outbound
 	for cur := outbound.DeviceOutbound; cur != nil; cur = cur.DeviceOutbound {
-		if _, dup := seen[cur]; dup {
-			return nil
+		if fast != nil && fast.DeviceOutbound != nil {
+			fast = fast.DeviceOutbound.DeviceOutbound
+			slow = slow.DeviceOutbound
+			if fast == slow {
+				return nil
+			}
 		}
-		seen[cur] = struct{}{}
 		switch cur.Protocol {
 		case Protocol6in4, Protocol6to4, ProtocolConnectIP, ProtocolWireGuard:
 			return cur
@@ -1094,9 +1096,7 @@ func ConfigureOutbounds(outbounds []OutboundConfig) []string {
 		maps.Copy(dnsMap, inlineDNS)
 	}
 	outboundsMap = newOutbounds
-	if newDefault != nil {
-		DefaultOutbound = newDefault
-	}
+	DefaultOutbound = newDefault
 	runtimeMu.Unlock()
 
 	resetDefaultProfile()

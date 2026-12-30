@@ -581,7 +581,7 @@ func (t *Stack) DialTCPFastOpen(ctx context.Context, addr netip.AddrPort, cfg pa
 		}
 	}
 
-	captureHandshake := cfg.TCPHint&(packet.TCPHintInject|packet.TCPHintRandFlow) != 0
+	captureHandshake := cfg.TCPHint&packet.TCPHintInject != 0
 	for attempt := range 2 {
 		maxSynPayload := t.maxTFOSynPayload(entry.peerMSS)
 		if maxSynPayload <= 0 {
@@ -694,7 +694,6 @@ func (t *Stack) dialTFOAttempt(
 			stack:    t,
 			endpoint: ep,
 			synx2:    false, // Handled by processOutboundTFO on the rewritten TFO SYN.
-			randFlow: cfg.TCPHint&packet.TCPHintRandFlow != 0,
 		}
 		ep.SetOwner(capture)
 	}

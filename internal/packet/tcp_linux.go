@@ -22,51 +22,13 @@ const (
 
 // DialWithOption opens a TCP connection on Linux with optional MSS, TFO, TTL, and keep-alive socket options.
 func DialWithOption(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepalive bool, timeout time.Duration) (net.Conn, error) {
-	return DialUserspace(laddr, raddr, ttl, mss, tcpFastOpen, keepalive, false, timeout)
-}
-
-// DialUserspace opens a TCP connection on Linux for userspace outbounds.
-// When randFlow is true on an IPv6 target, IPV6_AUTOFLOWLABEL is disabled before
-// connect() so SYN is sent with FlowLabel 0 and payload writes can dynamically
-// toggle between 0 and the kernel auto-generated FlowLabel.
-func DialUserspace(laddr, raddr *net.TCPAddr, ttl, mss int, tcpFastOpen, keepalive, randFlow bool, timeout time.Duration) (net.Conn, error) {
-	disableFlow := randFlow && raddr != nil && raddr.IP != nil && raddr.IP.To4() == nil
 	return dialUnixWithOption(laddr, raddr, ttl, mss, keepalive, timeout, func(fd int) {
 		if tcpFastOpen {
 			// #define TCP_FASTOPEN_CONNECT 30
 			_ = unix.SetsockoptInt(fd, unix.IPPROTO_TCP, 30, 1)
 		}
-		if disableFlow {
-			disableIPv6AutoFlowLabel(fd)
-		}
 		_ = unix.SetNonblock(fd, true)
 	})
-}
-
-// SetIPv6AutoFlowLabel toggles Linux IPV6_AUTOFLOWLABEL (0 or 1) on an IPv6 TCP connection.
-func SetIPv6AutoFlowLabel(conn net.Conn, enable bool) error {
-	tcpConn, ok := unwrapTCPConn(conn)
-	if !ok {
-		return nil
-	}
-	if raddr, ok := tcpConn.RemoteAddr().(*net.TCPAddr); !ok || raddr.IP == nil || raddr.IP.To4() != nil {
-		return nil
-	}
-	rawConn, err := tcpConn.SyscallConn()
-	if err != nil {
-		return err
-	}
-	val := 0
-	if enable {
-		val = 1
-	}
-	var sockErr error
-	if err := rawConn.Control(func(rawFD uintptr) {
-		sockErr = unix.SetsockoptInt(int(rawFD), unix.IPPROTO_IPV6, unix.IPV6_AUTOFLOWLABEL, val)
-	}); err != nil {
-		return err
-	}
-	return sockErr
 }
 
 // GetOriginalDST queries SO_ORIGINAL_DST / IP6T_SO_ORIGINAL_DST for a transparently redirected Linux socket.

@@ -26,7 +26,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
-	"gvisor.dev/gvisor/pkg/waiter"
 
 	"github.com/macronut/phantomsocks/internal/quic"
 )
@@ -273,35 +272,15 @@ func (s *connectIPStack) DialTCP(ctx context.Context, addr netip.AddrPort) (net.
 		return nil, fmt.Errorf("connect-ip peer does not advertise route for tcp %s", dst)
 	}
 
-	var queue waiter.Queue
-	ep, tcperr := s.stack.NewEndpoint(tcp.ProtocolNumber, netProto, &queue)
-	if tcperr != nil {
-		return nil, fmt.Errorf("create connect-ip TCP endpoint: %s", tcperr)
-	}
-
-	entry, ready := waiter.NewChannelEntry(waiter.WritableEvents)
-	queue.EventRegister(&entry)
-	defer queue.EventUnregister(&entry)
-
-	tcperr = ep.Connect(tcpip.FullAddress{
+	conn, err := gonet.DialContextTCP(ctx, s.stack, tcpip.FullAddress{
 		NIC:  connectIPNICID,
-		Addr: tcpip.AddrFromSlice(dst.AsSlice()),
+		Addr: dst,
 		Port: addr.Port(),
-	})
-	if _, connecting := tcperr.(*tcpip.ErrConnectStarted); connecting {
-		select {
-		case <-ctx.Done():
-			ep.Close()
-			return nil, ctx.Err()
-		case <-ready:
-		}
-		tcperr = ep.LastError()
+	}, netProto)
+	if err != nil {
+		return nil, fmt.Errorf("connect connect-ip TCP to %s: %w", addr, err)
 	}
-	if tcperr != nil {
-		ep.Close()
-		return nil, fmt.Errorf("connect connect-ip TCP to %s: %s", addr, tcperr)
-	}
-	return gonet.NewTCPConn(&queue, ep), nil
+	return conn, nil
 }
 
 func (s *connectIPStack) DialUDP(addr netip.AddrPort) (net.Conn, error) {
@@ -315,8 +294,8 @@ func (s *connectIPStack) DialUDP(addr netip.AddrPort) (net.Conn, error) {
 	}
 	return gonet.DialUDP(
 		s.stack,
-		&tcpip.FullAddress{NIC: connectIPNICID, Addr: tcpip.AddrFromSlice(local.AsSlice())},
-		&tcpip.FullAddress{NIC: connectIPNICID, Addr: tcpip.AddrFromSlice(dst.AsSlice()), Port: addr.Port()},
+		&tcpip.FullAddress{NIC: connectIPNICID, Addr: local},
+		&tcpip.FullAddress{NIC: connectIPNICID, Addr: dst, Port: addr.Port()},
 		netProto,
 	)
 }
@@ -455,6 +434,7 @@ func (s *connectIPStack) receiveLoop(ctx context.Context, recvFn func(context.Co
 }
 
 func (s *connectIPStack) injectPacketTooBig(ver byte, orig []byte, mtu uint32) {
+	var stackBuf [header.IPv6MinimumMTU]byte
 	switch ver {
 	case 4:
 		if len(orig) < header.IPv4MinimumSize || mtu < 68 {
@@ -465,7 +445,8 @@ func (s *connectIPStack) injectPacketTooBig(ver byte, orig []byte, mtu uint32) {
 		icmpLen := header.ICMPv4MinimumSize + quoteLen
 		totalLen := header.IPv4MinimumSize + icmpLen
 
-		buf := make([]byte, totalLen)
+		buf := stackBuf[:totalLen]
+		clear(buf)
 		buf[0] = 0x45
 		binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
 		buf[8] = 64
@@ -494,7 +475,8 @@ func (s *connectIPStack) injectPacketTooBig(ver byte, orig []byte, mtu uint32) {
 		icmpLen := header.ICMPv6PacketTooBigMinimumSize + quoteLen
 		totalLen := header.IPv6MinimumSize + icmpLen
 
-		buf := make([]byte, totalLen)
+		buf := stackBuf[:totalLen]
+		clear(buf)
 		buf[0] = 0x60
 		binary.BigEndian.PutUint16(buf[4:6], uint16(icmpLen))
 		buf[6] = uint8(header.ICMPv6ProtocolNumber)

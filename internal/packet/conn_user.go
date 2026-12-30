@@ -4,26 +4,19 @@ package packet
 
 import (
 	"net"
-	"runtime"
 	"time"
 )
 
-var userHintMap = func() map[string]Hints {
-	names := []string{
-		"none",
-		"https", "h2", "h3",
-		"ipv4", "ipv6", "fakeip",
-		"move", "strip", "fronting", "tls1.3",
-		"tfo", "oob", "ttl", "tcp-ttl",
-		"udp", "quic", "no-tcp", "delay",
-		"tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive",
-		"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
-	}
-	if runtime.GOOS == "linux" {
-		names = append(names, "rand-flow")
-	}
-	return selectHints(names...)
-}()
+var userHintMap = selectHints(
+	"none",
+	"https", "h2", "h3",
+	"ipv4", "ipv6", "fakeip",
+	"move", "strip", "fronting", "tls1.3",
+	"tfo", "oob", "ttl", "tcp-ttl",
+	"udp", "quic", "no-tcp", "delay",
+	"tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "keep-alive",
+	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
+)
 
 // ConnectionInfo is an empty placeholder in standard (non-injection) builds.
 type ConnectionInfo struct{}
@@ -40,8 +33,6 @@ func (info *ConnectionInfo) SetSeq(seq uint32) {}
 // AddTCPSeq is a no-op in standard builds.
 func (info *ConnectionInfo) AddTCPSeq(delta uint32) {}
 
-func (info *ConnectionInfo) addRandFlowRange(startSeq, length uint32) {}
-
 type userBackend struct {
 	baseBackend
 }
@@ -54,10 +45,10 @@ func (userBackend) SupportsInjection() bool { return false }
 
 func (userBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, payload []byte) (net.Conn, *ConnectionInfo, error) {
 	timeout := time.Millisecond * time.Duration(cfg.Timeout)
-	conn, err := DialUserspace(
+	conn, err := DialWithOption(
 		laddr, raddr,
 		int(cfg.MaxTTL), int(cfg.MTU),
-		cfg.TCPHint&TCPHintTFO != 0, cfg.TCPHint&TCPHintKeepAlive != 0, cfg.TCPHint&TCPHintRandFlow != 0,
+		cfg.TCPHint&TCPHintTFO != 0, cfg.TCPHint&TCPHintKeepAlive != 0,
 		timeout,
 	)
 	return conn, nil, err

@@ -41,8 +41,7 @@ const (
 )
 
 var (
-	http2ClientsMu     sync.RWMutex
-	http2Clients       = make(map[*config.Outbound]*http2ProxyClient)
+	http2Pool          = newProxyClientPool(newHTTP2ProxyClient)
 	http2OpenOuterConn = resolver.OpenOuterTCPConn
 )
 
@@ -51,81 +50,15 @@ func init() {
 }
 
 func closeAllHTTP2Clients() {
-	http2ClientsMu.Lock()
-	clients := http2Clients
-	http2Clients = make(map[*config.Outbound]*http2ProxyClient)
-	http2ClientsMu.Unlock()
-
-	for _, cl := range clients {
-		_ = cl.Close()
-	}
-}
-
-func getOrCreateHTTP2Client(outbound *config.Outbound) (*http2ProxyClient, error) {
-	http2ClientsMu.RLock()
-	cl, ok := http2Clients[outbound]
-	http2ClientsMu.RUnlock()
-	if ok {
-		return cl, nil
-	}
-
-	http2ClientsMu.Lock()
-	defer http2ClientsMu.Unlock()
-
-	if cl, ok := http2Clients[outbound]; ok {
-		return cl, nil
-	}
-	cl, err := newHTTP2ProxyClient(outbound)
-	if err != nil {
-		return nil, err
-	}
-	http2Clients[outbound] = cl
-	return cl, nil
+	http2Pool.CloseAll()
 }
 
 func dialHTTP2ProxyTCP(outbound *config.Outbound, host string, port int, header []byte) (net.Conn, packet.PacketSender, error) {
-	cl, err := getOrCreateHTTP2Client(outbound)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	ctx := context.Background()
-	var cancel context.CancelFunc
-	if outbound.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, time.Millisecond*time.Duration(outbound.Timeout))
-		defer cancel()
-	}
-
-	conn, err := cl.DialTCP(ctx, host, port)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(header) > 0 {
-		if _, err := conn.Write(header); err != nil {
-			_ = conn.Close()
-			return nil, nil, err
-		}
-	}
-	return conn, nil, nil
+	return http2Pool.DialTCP(outbound, host, port, header)
 }
 
 func dialHTTP2ProxyUDP(outbound *config.Outbound, host string, port int, deadline time.Time) (net.Conn, error) {
-	cl, err := getOrCreateHTTP2Client(outbound)
-	if err != nil {
-		return nil, err
-	}
-
-	ctx := context.Background()
-	var cancel context.CancelFunc
-	if !deadline.IsZero() {
-		ctx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
-	} else if outbound.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, time.Millisecond*time.Duration(outbound.Timeout))
-		defer cancel()
-	}
-
-	return cl.DialUDP(ctx, host, port)
+	return http2Pool.DialUDP(outbound, host, port, deadline)
 }
 
 type http2ProxyClient struct {
@@ -143,9 +76,7 @@ type http2ProxyClient struct {
 	cancel   context.CancelFunc
 	stopOnce sync.Once
 
-	dialMu  sync.Mutex
-	mu      sync.RWMutex
-	current *http2ProxyConn
+	session sessionHolder[http2ProxyConn]
 }
 
 func newHTTP2ProxyClient(outbound *config.Outbound) (*http2ProxyClient, error) {
@@ -193,60 +124,18 @@ func (c *http2ProxyClient) handshakeTimeout() time.Duration {
 }
 
 func (c *http2ProxyClient) activeConn() *http2ProxyConn {
-	c.mu.RLock()
-	conn := c.current
-	c.mu.RUnlock()
-	if conn != nil && conn.usable() {
-		return conn
-	}
-	return nil
+	return c.session.active((*http2ProxyConn).usable)
 }
 
 func (c *http2ProxyClient) ensureConn(ctx context.Context) (*http2ProxyConn, error) {
-	if err := c.ctx.Err(); err != nil {
-		return nil, net.ErrClosed
-	}
-	if conn := c.activeConn(); conn != nil {
-		return conn, nil
-	}
-
-	c.dialMu.Lock()
-	defer c.dialMu.Unlock()
-
-	if err := c.ctx.Err(); err != nil {
-		return nil, net.ErrClosed
-	}
-	if conn := c.activeConn(); conn != nil {
-		return conn, nil
-	}
-
-	c.mu.Lock()
-	prev := c.current
-	c.current = nil
-	c.mu.Unlock()
-	if prev != nil {
-		prev.closeWithError(net.ErrClosed)
-	}
-
-	dialCtx, cancel := context.WithTimeout(ctx, c.handshakeTimeout())
-	defer cancel()
-	stopWatch := context.AfterFunc(c.ctx, cancel)
-	defer stopWatch()
-
-	conn, err := c.dialConn(dialCtx)
-	if err != nil {
-		return nil, err
-	}
-
-	c.mu.Lock()
-	if c.ctx.Err() != nil {
-		c.mu.Unlock()
-		conn.closeWithError(net.ErrClosed)
-		return nil, net.ErrClosed
-	}
-	c.current = conn
-	c.mu.Unlock()
-	return conn, nil
+	return c.session.ensure(
+		ctx,
+		c.ctx,
+		c.handshakeTimeout(),
+		(*http2ProxyConn).usable,
+		func(conn *http2ProxyConn) { conn.closeWithError(net.ErrClosed) },
+		c.dialConn,
+	)
 }
 
 func (c *http2ProxyClient) dialConn(ctx context.Context) (*http2ProxyConn, error) {
@@ -359,15 +248,7 @@ func (c *http2ProxyClient) DialUDP(ctx context.Context, host string, port int) (
 func (c *http2ProxyClient) Close() error {
 	c.stopOnce.Do(func() {
 		c.cancel()
-		c.dialMu.Lock()
-		c.mu.Lock()
-		prev := c.current
-		c.current = nil
-		c.mu.Unlock()
-		c.dialMu.Unlock()
-		if prev != nil {
-			prev.closeWithError(net.ErrClosed)
-		}
+		c.session.clear(func(conn *http2ProxyConn) { conn.closeWithError(net.ErrClosed) })
 	})
 	return nil
 }
@@ -387,17 +268,22 @@ type http2ProxyConn struct {
 
 	writeQ *netutil.FrameWriteQueue
 
-	openMu sync.Mutex
+	openMu   sync.Mutex
+	hdrBuf   bytes.Buffer
+	hpackEnc *hpack.Encoder
 
-	mu               sync.Mutex
-	connSendWin      int64
-	peerInitialWin   int64
-	peerMaxFrameSize uint32
-	nextStreamID     uint32
-	streams          map[uint32]*http2ProxyStream
-	goAway           bool
-	closed           bool
-	closeErr         error
+	mu                     sync.Mutex
+	connSendWin            int64
+	peerInitialWin         int64
+	peerMaxFrameSize       uint32
+	peerHeaderTableSize    uint32
+	peerHeaderTableMin     uint32
+	peerHeaderTableUpdated bool
+	nextStreamID           uint32
+	streams                map[uint32]*http2ProxyStream
+	goAway                 bool
+	closed                 bool
+	closeErr               error
 
 	winMu            sync.Mutex
 	connRecvConsumed uint32
@@ -429,14 +315,16 @@ func newHTTP2ProxyConn(
 		tlsConn:          tlsConn,
 		bw:               bw,
 		fr:               fr,
-		connSendWin:      http2DefaultWindowSize,
-		peerInitialWin:   http2DefaultWindowSize,
-		peerMaxFrameSize: http2DefaultMaxFrameSize,
-		nextStreamID:     1,
+		connSendWin:         http2DefaultWindowSize,
+		peerInitialWin:      http2DefaultWindowSize,
+		peerMaxFrameSize:    http2DefaultMaxFrameSize,
+		peerHeaderTableSize: 4096,
+		nextStreamID:        1,
 		streams:          make(map[uint32]*http2ProxyStream),
 		pingAckCh:        make(chan [8]byte, 1),
 		done:             make(chan struct{}),
 	}
+	c.hpackEnc = hpack.NewEncoder(&c.hdrBuf)
 	c.writeQ = netutil.NewFrameWriteQueue(netutil.FrameWriteQueueConfig{
 		Conn:         tlsConn,
 		Writer:       bw,
@@ -490,6 +378,12 @@ func newHTTP2ProxyConn(
 			var settingsErr error
 			_ = f.ForeachSetting(func(setting http2.Setting) error {
 				switch setting.ID {
+				case http2.SettingHeaderTableSize:
+					if !c.peerHeaderTableUpdated || setting.Val < c.peerHeaderTableMin {
+						c.peerHeaderTableMin = setting.Val
+					}
+					c.peerHeaderTableSize = setting.Val
+					c.peerHeaderTableUpdated = true
 				case http2.SettingEnableConnectProtocol:
 					c.extendedConnectEnabled = setting.Val == 1
 				case http2.SettingMaxFrameSize:
@@ -600,9 +494,13 @@ func (c *http2ProxyConn) openStream(ctx context.Context, fields []hpack.HeaderFi
 	st := newHTTP2ProxyStream(c, id, c.peerInitialWin, remote)
 	c.streams[id] = st
 	maxFrame := int(c.peerMaxFrameSize)
+	tableSize := c.peerHeaderTableSize
+	tableMin := c.peerHeaderTableMin
+	tableUpdated := c.peerHeaderTableUpdated
+	c.peerHeaderTableUpdated = false
 	c.mu.Unlock()
 
-	err := c.writeHeaders(id, fields, maxFrame)
+	err := c.writeHeaders(id, fields, maxFrame, tableSize, tableMin, tableUpdated)
 	c.openMu.Unlock()
 	if err != nil {
 		st.abort(err)
@@ -631,41 +529,27 @@ func (c *http2ProxyConn) openStream(ctx context.Context, fields []hpack.HeaderFi
 	}
 }
 
-func (c *http2ProxyConn) writeHeaders(streamID uint32, fields []hpack.HeaderField, maxFrame int) error {
-	var hdrBuf bytes.Buffer
-	enc := hpack.NewEncoder(&hdrBuf)
-	for _, hf := range fields {
-		_ = enc.WriteField(hf)
+func (c *http2ProxyConn) writeHeaders(streamID uint32, fields []hpack.HeaderField, maxFrame int, tableSize, tableMin uint32, tableUpdated bool) error {
+	c.hdrBuf.Reset()
+	if c.hpackEnc == nil {
+		c.hpackEnc = hpack.NewEncoder(&c.hdrBuf)
 	}
-	block := hdrBuf.Bytes()
+	if tableUpdated {
+		if tableMin < tableSize {
+			c.hpackEnc.SetMaxDynamicTableSizeLimit(tableMin)
+		}
+		c.hpackEnc.SetMaxDynamicTableSizeLimit(tableSize)
+	}
+	for _, hf := range fields {
+		_ = c.hpackEnc.WriteField(hf)
+	}
+	block := c.hdrBuf.Bytes()
 	if maxFrame <= 0 {
 		maxFrame = int(http2DefaultMaxFrameSize)
 	}
 
 	return c.enqueueWriteSync(func() error {
-		rem := block
-		first := true
-		for len(rem) > 0 {
-			chunk := min(len(rem), maxFrame)
-			endHeaders := chunk == len(rem)
-			var err error
-			if first {
-				err = c.fr.WriteHeaders(http2.HeadersFrameParam{
-					StreamID:      streamID,
-					BlockFragment: rem[:chunk],
-					EndHeaders:    endHeaders,
-					EndStream:     false,
-				})
-				first = false
-			} else {
-				err = c.fr.WriteContinuation(streamID, endHeaders, rem[:chunk])
-			}
-			if err != nil {
-				return err
-			}
-			rem = rem[chunk:]
-		}
-		return nil
+		return netutil.WriteHTTP2HeaderBlock(c.fr, streamID, block, maxFrame, false)
 	}, true)
 }
 
@@ -710,6 +594,12 @@ func (c *http2ProxyConn) handleSettings(f *http2.SettingsFrame) error {
 	c.mu.Lock()
 	_ = f.ForeachSetting(func(setting http2.Setting) error {
 		switch setting.ID {
+		case http2.SettingHeaderTableSize:
+			if !c.peerHeaderTableUpdated || setting.Val < c.peerHeaderTableMin {
+				c.peerHeaderTableMin = setting.Val
+			}
+			c.peerHeaderTableSize = setting.Val
+			c.peerHeaderTableUpdated = true
 		case http2.SettingMaxFrameSize:
 			if setting.Val >= http2DefaultMaxFrameSize && setting.Val <= 16777215 {
 				c.peerMaxFrameSize = setting.Val
@@ -750,6 +640,9 @@ func (c *http2ProxyConn) handleWindowUpdate(f *http2.WindowUpdateFrame) error {
 		}
 		c.mu.Lock()
 		st := c.streams[f.StreamID]
+		if st != nil {
+			delete(c.streams, f.StreamID)
+		}
 		c.mu.Unlock()
 		if st != nil {
 			err := fmt.Errorf("http2 stream %d invalid WINDOW_UPDATE increment 0", f.StreamID)
@@ -772,6 +665,7 @@ func (c *http2ProxyConn) handleWindowUpdate(f *http2.WindowUpdateFrame) error {
 	}
 	if st, ok := c.streams[f.StreamID]; ok {
 		if st.sendWin+int64(f.Increment) > http2MaxWindow {
+			delete(c.streams, f.StreamID)
 			c.mu.Unlock()
 			err := fmt.Errorf("http2 stream %d send window overflow", f.StreamID)
 			st.deliverResp(nil, err)
@@ -784,32 +678,6 @@ func (c *http2ProxyConn) handleWindowUpdate(f *http2.WindowUpdateFrame) error {
 	}
 	c.mu.Unlock()
 	return nil
-}
-
-func parseHTTP2MetaResponse(f *http2.MetaHeadersFrame) (*http.Response, error) {
-	statusStr := ""
-	hdr := make(http.Header)
-	for _, hf := range f.Fields {
-		if hf.Name == ":status" {
-			statusStr = hf.Value
-			continue
-		}
-		if strings.HasPrefix(hf.Name, ":") {
-			continue
-		}
-		hdr.Add(hf.Name, hf.Value)
-	}
-	code, err := strconv.Atoi(statusStr)
-	if err != nil || code < 100 || code > 599 {
-		return nil, fmt.Errorf("invalid HTTP/2 response :status %q", statusStr)
-	}
-	return &http.Response{
-		StatusCode: code,
-		Proto:      "HTTP/2.0",
-		ProtoMajor: 2,
-		ProtoMinor: 0,
-		Header:     hdr,
-	}, nil
 }
 
 func (c *http2ProxyConn) readLoop() {
@@ -830,7 +698,7 @@ func (c *http2ProxyConn) readLoop() {
 			if st == nil {
 				continue
 			}
-			resp, err := parseHTTP2MetaResponse(f)
+			resp, err := netutil.ParseHTTP2MetaResponse(f)
 			if err != nil {
 				st.deliverResp(nil, err)
 				st.abort(err)

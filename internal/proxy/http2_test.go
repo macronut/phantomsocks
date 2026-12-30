@@ -126,6 +126,7 @@ type testHTTP2ProxyServer struct {
 	enableExtendedConn   bool
 	capsuleHeader        string
 	connectUDPStatusCode int
+	headerTableSize      *uint32
 
 	mu          sync.Mutex
 	gotTCPHosts []string
@@ -155,7 +156,11 @@ func (ts *testHTTP2ProxyServer) serve(tc *tls.Conn) {
 	ts.connCount.Add(1)
 
 	fr := http2.NewFramer(tc, tc)
-	fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
+	tableSize := uint32(4096)
+	if ts.headerTableSize != nil {
+		tableSize = *ts.headerTableSize
+	}
+	fr.ReadMetaHeaders = hpack.NewDecoder(tableSize, nil)
 
 	var writeMu sync.Mutex
 	writeHeaders := func(streamID uint32, endStream bool, fields ...hpack.HeaderField) error {
@@ -184,6 +189,9 @@ func (ts *testHTTP2ProxyServer) serve(tc *tls.Conn) {
 	}
 	if ts.enableExtendedConn {
 		settings = append(settings, http2.Setting{ID: http2.SettingEnableConnectProtocol, Val: 1})
+	}
+	if ts.headerTableSize != nil {
+		settings = append(settings, http2.Setting{ID: http2.SettingHeaderTableSize, Val: *ts.headerTableSize})
 	}
 	writeMu.Lock()
 	err := fr.WriteSettings(settings...)
@@ -458,9 +466,9 @@ func TestHTTP2ProxyConnectAndConnectUDP(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		http2ClientsMu.Lock()
-		cl := http2Clients[ob]
-		http2ClientsMu.Unlock()
+		http2Pool.mu.Lock()
+		cl := http2Pool.clients[ob]
+		http2Pool.mu.Unlock()
 		if cl != nil && cl.activeConn() == nil {
 			break
 		}
@@ -820,5 +828,159 @@ func TestHTTP2ProxyStreamFlowControlBound(t *testing.T) {
 	var se http2.StreamError
 	if !errors.As(err, &se) || se.Code != http2.ErrCodeFlowControl {
 		t.Fatalf("expected ErrCodeFlowControl, got %v", err)
+	}
+}
+
+func TestHTTP2HandleWindowUpdateRemovesInvalidStream(t *testing.T) {
+	testCases := []struct {
+		name      string
+		initWin   int64
+		increment uint32
+		wantCode  http2.ErrCode
+	}{
+		{name: "zero_increment", initWin: 65535, increment: 0, wantCode: http2.ErrCodeProtocol},
+		{name: "window_overflow", initWin: http2MaxWindow, increment: 1, wantCode: http2.ErrCodeFlowControl},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cPipe, sPipe := net.Pipe()
+			defer cPipe.Close()
+			defer sPipe.Close()
+			done := make(chan struct{})
+			defer close(done)
+
+			var rstMu sync.Mutex
+			var rstFrames []http2.ErrCode
+
+			bw := bufio.NewWriterSize(cPipe, 4096)
+			fr := http2.NewFramer(bw, cPipe)
+			conn := &http2ProxyConn{
+				streams: make(map[uint32]*http2ProxyStream),
+				fr:      fr,
+				done:    done,
+				writeQ: netutil.NewFrameWriteQueue(netutil.FrameWriteQueueConfig{
+					Conn:   cPipe,
+					Writer: bw,
+					StopCh: done,
+				}),
+			}
+			st := newHTTP2ProxyStream(conn, 1, tc.initWin, &net.TCPAddr{})
+			conn.streams[1] = st
+
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				sfr := http2.NewFramer(io.Discard, sPipe)
+				for {
+					f, err := sfr.ReadFrame()
+					if err != nil {
+						return
+					}
+					if rf, ok := f.(*http2.RSTStreamFrame); ok && rf.StreamID == 1 {
+						rstMu.Lock()
+						rstFrames = append(rstFrames, rf.ErrCode)
+						rstMu.Unlock()
+					}
+				}
+			}()
+			go conn.writeQ.Run()
+
+			wuf := &http2.WindowUpdateFrame{
+				FrameHeader: http2.FrameHeader{
+					Type:     http2.FrameWindowUpdate,
+					Length:   4,
+					StreamID: 1,
+				},
+				Increment: tc.increment,
+			}
+
+			if err := conn.handleWindowUpdate(wuf); err != nil {
+				t.Fatalf("first handleWindowUpdate failed: %v", err)
+			}
+			conn.mu.Lock()
+			_, stillPresent := conn.streams[1]
+			conn.mu.Unlock()
+			if stillPresent {
+				t.Fatal("expected stream 1 to be deleted from c.streams after invalid WINDOW_UPDATE")
+			}
+
+			if err := conn.handleWindowUpdate(wuf); err != nil {
+				t.Fatalf("second handleWindowUpdate failed: %v", err)
+			}
+			// Drain write queue so any queued RST_STREAM is flushed.
+			if err := conn.enqueueWriteSync(func() error { return nil }, true); err != nil {
+				t.Fatal(err)
+			}
+			_ = cPipe.Close()
+			<-readDone
+
+			rstMu.Lock()
+			defer rstMu.Unlock()
+			if len(rstFrames) != 1 {
+				t.Fatalf("got %d RST_STREAM frames, want 1: %v", len(rstFrames), rstFrames)
+			}
+			if rstFrames[0] != tc.wantCode {
+				t.Fatalf("RST_STREAM code = %v, want %v", rstFrames[0], tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestHTTP2ProxyHonorsPeerHeaderTableSizeZero(t *testing.T) {
+	const wantAuth = "Basic dXNlcjpwYXNz"
+	zero := uint32(0)
+	cert := newHTTP2TestCert(t, "proxy.example.com")
+	srv := &testHTTP2ProxyServer{
+		tlsCfg: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			NextProtos:   []string{http2.NextProtoTLS},
+		},
+		wantAuth:        wantAuth,
+		headerTableSize: &zero,
+	}
+	t.Cleanup(func() {
+		closeAllHTTP2Clients()
+		srv.mu.Lock()
+		for _, c := range srv.activeConns {
+			_ = c.Close()
+		}
+		srv.mu.Unlock()
+	})
+
+	prevOpener := http2OpenOuterConn
+	http2OpenOuterConn = srv.openConn
+	t.Cleanup(func() { http2OpenOuterConn = prevOpener })
+
+	ob := &config.Outbound{
+		Protocol:      config.ProtocolHTTP,
+		Address:       "proxy.example.com:443",
+		Authorization: wantAuth,
+		Hints: config.Hints{
+			HTTP: config.HTTPHintHTTP2,
+			TLS:  config.TLSHintInsecure,
+		},
+		Timeout: 5000,
+	}
+
+	for i, msg := range []string{"first-stream", "second-stream"} {
+		conn, _, err := DialTCP(ob, "echo.example.com", 443, []byte(msg), 0, 0)
+		if err != nil {
+			t.Fatalf("stream %d DialTCP failed: %v", i+1, err)
+		}
+		want := "tcp:" + msg
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, len(want))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			_ = conn.Close()
+			t.Fatalf("stream %d ReadFull failed: %v", i+1, err)
+		}
+		_ = conn.Close()
+		if string(buf) != want {
+			t.Fatalf("stream %d got %q, want %q", i+1, buf, want)
+		}
+	}
+	if got := srv.connCount.Load(); got != 1 {
+		t.Fatalf("expected 1 multiplexed HTTP/2 connection, got %d", got)
 	}
 }

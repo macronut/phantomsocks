@@ -46,8 +46,8 @@ const (
 
 	TCPHintIPv6Fake = TCPHintIPv6AH | TCPHintIPv6DestOpt | TCPHintIPv6PadN
 	TCPHintFake     = TCPHintTTL | TCPHintWMD5 | TCPHintBadOpt | TCPHintNACK | TCPHintWACK | TCPHintWCSUM | TCPHintWSEQ | TCPHintWTIME | TCPHintIPv6Fake
-	TCPHintInject   = TCPHintFake | TCPHintOFO
-	TCPHintModify   = TCPHintInject | TCPHintTFO | TCPHintOOB | TCPHintFrag | TCPHintReverse | TCPHintRandFlow
+	TCPHintInject   = TCPHintFake | TCPHintOFO | TCPHintRandFlow
+	TCPHintModify   = TCPHintInject | TCPHintTFO | TCPHintOOB | TCPHintFrag | TCPHintReverse
 )
 
 // UDP transport hint bitmasks.
@@ -248,7 +248,7 @@ var connectIPHintMap = selectHints(
 	"move", "strip", "fronting", "tls1.3",
 	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "ipv6-ah", "ipv6-destopt", "ipv6-padn", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
 	"tfo", "udp", "quic", "no-tcp", "delay", "race",
-	"reverse", "ofo", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "tls-bad-fake", "keep-alive", "synx2", "udp-init-zero",
+	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "tls-bad-fake", "keep-alive", "synx2", "udp-init-zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 
@@ -301,18 +301,18 @@ func IPv6FakeExtHeaderLen(tcpHint uint32) int {
 	return n
 }
 
-// BuildIPv6FakeExtHeader constructs RFC 8200 §4.1-ordered IPv6 extension headers
-// (Destination Options -> AH -> TCP) that are silently dropped by default Linux
-// hosts while remaining cleartext TCP chains for middleboxes.
-func BuildIPv6FakeExtHeader(tcpHint uint32) (firstNextHeader uint8, ext []byte) {
+// AppendIPv6FakeExtHeader appends RFC 8200 §4.1-ordered IPv6 extension headers
+// (Destination Options -> AH -> TCP) to dst. The appended length is at most
+// ipv6DestOptLen+ipv6AHLen (32 bytes).
+func AppendIPv6FakeExtHeader(dst []byte, tcpHint uint32) (firstNextHeader uint8, ext []byte) {
 	if tcpHint&TCPHintIPv6Fake == 0 {
 		return ipProtoTCP, nil
 	}
 
+	start := len(dst)
 	hasDestOpt := tcpHint&(TCPHintIPv6DestOpt|TCPHintIPv6PadN) != 0
 	hasAH := tcpHint&TCPHintIPv6AH != 0
 
-	ext = make([]byte, 0, IPv6FakeExtHeaderLen(tcpHint))
 	if hasDestOpt {
 		destNext := ipProtoTCP
 		if hasAH {
@@ -321,13 +321,13 @@ func BuildIPv6FakeExtHeader(tcpHint uint32) (firstNextHeader uint8, ext []byte) 
 		switch {
 		case tcpHint&TCPHintIPv6DestOpt != 0 && tcpHint&TCPHintIPv6PadN != 0:
 			// Unknown 01 TLV (0x41, len=0) + non-zero PadN (0x01, len=2, data=[0x01, 0x00]).
-			ext = append(ext, destNext, 0x00, 0x41, 0x00, 0x01, 0x02, 0x01, 0x00)
+			dst = append(dst, destNext, 0x00, 0x41, 0x00, 0x01, 0x02, 0x01, 0x00)
 		case tcpHint&TCPHintIPv6DestOpt != 0:
 			// Unknown 01 TLV (0x41, len=4): silently discarded per RFC 8200 §4.2.
-			ext = append(ext, destNext, 0x00, 0x41, 0x04, 0x00, 0x00, 0x00, 0x00)
+			dst = append(dst, destNext, 0x00, 0x41, 0x04, 0x00, 0x00, 0x00, 0x00)
 		default:
 			// Non-zero PadN (0x01, len=4): silently discarded by Linux ip6_parse_tlv().
-			ext = append(ext, destNext, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x00)
+			dst = append(dst, destNext, 0x00, 0x01, 0x04, 0x01, 0x00, 0x00, 0x00)
 		}
 	}
 
@@ -341,11 +341,21 @@ func BuildIPv6FakeExtHeader(tcpHint uint32) (firstNextHeader uint8, ext []byte) 
 		binary.BigEndian.PutUint32(ah[8:12], 1)
 		binary.BigEndian.PutUint64(ah[12:20], mathrand.Uint64())
 		binary.BigEndian.PutUint32(ah[20:24], mathrand.Uint32())
-		ext = append(ext, ah[:]...)
+		dst = append(dst, ah[:]...)
 	}
 
 	if hasDestOpt {
-		return ipProtoDestOpt, ext
+		return ipProtoDestOpt, dst[start:]
 	}
-	return ipProtoAH, ext
+	return ipProtoAH, dst[start:]
+}
+
+// BuildIPv6FakeExtHeader constructs RFC 8200 §4.1-ordered IPv6 extension headers
+// (Destination Options -> AH -> TCP) that are silently dropped by default Linux
+// hosts while remaining cleartext TCP chains for middleboxes.
+func BuildIPv6FakeExtHeader(tcpHint uint32) (firstNextHeader uint8, ext []byte) {
+	if tcpHint&TCPHintIPv6Fake == 0 {
+		return ipProtoTCP, nil
+	}
+	return AppendIPv6FakeExtHeader(make([]byte, 0, IPv6FakeExtHeaderLen(tcpHint)), tcpHint)
 }

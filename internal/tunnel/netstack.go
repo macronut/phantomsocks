@@ -196,12 +196,11 @@ func (t *Stack) dialTCP(ctx context.Context, addr netip.AddrPort, cfg packet.Dia
 	}
 
 	var capture *tcpHandshakeCapture
-	if captureHandshake || cfg.TCPHint&(packet.TCPHintSYNX2|packet.TCPHintRandFlow) != 0 {
+	if captureHandshake || cfg.TCPHint&packet.TCPHintSYNX2 != 0 {
 		capture = &tcpHandshakeCapture{
 			stack:    t,
 			endpoint: ep,
 			synx2:    cfg.TCPHint&packet.TCPHintSYNX2 != 0,
-			randFlow: cfg.TCPHint&packet.TCPHintRandFlow != 0,
 		}
 		ep.SetOwner(capture)
 	}
@@ -212,7 +211,7 @@ func (t *Stack) dialTCP(ctx context.Context, addr netip.AddrPort, cfg packet.Dia
 
 	err = ep.Connect(tcpip.FullAddress{
 		NIC:  nicID,
-		Addr: tcpip.AddrFromSlice(ip.AsSlice()),
+		Addr: ip,
 		Port: addr.Port(),
 	})
 	if _, connecting := err.(*tcpip.ErrConnectStarted); connecting {
@@ -250,8 +249,8 @@ func (t *Stack) DialUDP(addr netip.AddrPort) (net.Conn, error) {
 	}
 	uconn, err := gonet.DialUDP(
 		t.stack,
-		&tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFromSlice(t.ipv6.AsSlice())},
-		&tcpip.FullAddress{NIC: nicID, Addr: tcpip.AddrFromSlice(ip.AsSlice()), Port: addr.Port()},
+		&tcpip.FullAddress{NIC: nicID, Addr: t.ipv6},
+		&tcpip.FullAddress{NIC: nicID, Addr: ip, Port: addr.Port()},
 		ipv6.ProtocolNumber,
 	)
 	if err != nil {
@@ -273,7 +272,7 @@ func (t *Stack) DialUDP(addr netip.AddrPort) (net.Conn, error) {
 func (t *Stack) ListenTCP(port uint16) (net.Listener, error) {
 	return gonet.ListenTCP(t.stack, tcpip.FullAddress{
 		NIC:  nicID,
-		Addr: tcpip.AddrFromSlice(t.ipv6.AsSlice()),
+		Addr: t.ipv6,
 		Port: port,
 	}, ipv6.ProtocolNumber)
 }
@@ -282,7 +281,7 @@ func (t *Stack) ListenTCP(port uint16) (net.Listener, error) {
 func (t *Stack) ListenUDP(port uint16) (net.PacketConn, error) {
 	return gonet.DialUDP(t.stack, &tcpip.FullAddress{
 		NIC:  nicID,
-		Addr: tcpip.AddrFromSlice(t.ipv6.AsSlice()),
+		Addr: t.ipv6,
 		Port: port,
 	}, nil, ipv6.ProtocolNumber)
 }

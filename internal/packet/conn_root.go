@@ -3,6 +3,7 @@
 package packet
 
 import (
+	"bytes"
 	"encoding/binary"
 	"sync"
 
@@ -17,12 +18,12 @@ const (
 
 // ConnectionInfo captures the link, IP, and TCP header state of a tracked connection.
 type ConnectionInfo struct {
-	Link        gopacket.LinkLayer
-	IP          gopacket.NetworkLayer
-	TCP         layers.TCP
-	tfoInjected bool
-	sendLink    func([]byte) error
-	onRandFlow  func(startSeq, length uint32)
+	Link         gopacket.LinkLayer
+	IP           gopacket.NetworkLayer
+	TCP          layers.TCP
+	tfoInjected  bool
+	sendLink     func([]byte) error
+	lastRandFlow uint32
 }
 
 // TFOInjected reports whether the backend injected TFO payload data into the initial SYN packet.
@@ -45,10 +46,17 @@ func (info *ConnectionInfo) AddTCPSeq(delta uint32) {
 	info.TCP.Seq += delta
 }
 
-func (info *ConnectionInfo) addRandFlowRange(startSeq, length uint32) {
-	if info != nil && info.onRandFlow != nil && length > 0 {
-		info.onRandFlow(startSeq, length)
+func (info *ConnectionInfo) nextRandFlowLabel() uint32 {
+	if info == nil {
+		return RandomFlowLabel()
 	}
+	var synFlow uint32
+	if ip6, ok := info.IP.(*layers.IPv6); ok {
+		synFlow = ip6.FlowLabel
+	}
+	fl := RandomFlowLabelExcluding2(synFlow, info.lastRandFlow)
+	info.lastRandFlow = fl
+	return fl
 }
 
 func makeStaleTimestampOption(tsVal, tsEcr uint32) layers.TCPOption {
@@ -259,32 +267,61 @@ func serializePacketLayers(
 	ttl uint8,
 	options gopacket.SerializeOptions,
 ) []byte {
+	return serializePacketLayersWithFlow(link, ipLayer, tcpLayer, payload, tcpHint, ttl, 0, options)
+}
+
+// serializePacketLayersWithFlow serializes optional Ethernet link + IP + TCP + payload,
+// overriding the IPv6 FlowLabel when TCPHintRandFlow is set without mutating ipLayer.
+func serializePacketLayersWithFlow(
+	link *layers.Ethernet,
+	ipLayer gopacket.NetworkLayer,
+	tcpLayer *layers.TCP,
+	payload []byte,
+	tcpHint uint32,
+	ttl uint8,
+	randFlow uint32,
+	options gopacket.SerializeOptions,
+) []byte {
 	buffer := getSerializeBuffer()
 	defer putSerializeBuffer(buffer)
-	tcpLayer.SetNetworkLayerForChecksum(ipLayer)
-
-	var extHdr []byte
+	var (
+		extBuf [ipv6DestOptLen + ipv6AHLen]byte
+		extHdr []byte
+		serBuf [5]gopacket.SerializableLayer
+	)
+	applyTTL := ttl > 0 && (tcpHint&TCPHintTTL != 0 || tcpHint == TCPHintNone)
 	switch ip := ipLayer.(type) {
 	case *layers.IPv4:
-		if tcpHint&TCPHintTTL != 0 {
-			ip.TTL = ttl
-		}
-		if link != nil {
-			gopacket.SerializeLayers(buffer, options, link, ip, tcpLayer, gopacket.Payload(payload))
-		} else {
-			gopacket.SerializeLayers(buffer, options, ip, tcpLayer, gopacket.Payload(payload))
-		}
-	case *layers.IPv6:
-		if tcpHint&TCPHintTTL != 0 {
-			ip.HopLimit = ttl
-		}
 		ipCopy := *ip
+		if applyTTL {
+			ipCopy.TTL = ttl
+		}
+		tcpLayer.SetNetworkLayerForChecksum(&ipCopy)
+		serLayers := serBuf[:0]
+		if link != nil {
+			serLayers = append(serLayers, link)
+		}
+		serLayers = append(serLayers, &ipCopy, tcpLayer, gopacket.Payload(payload))
+		gopacket.SerializeLayers(buffer, options, serLayers...)
+	case *layers.IPv6:
+		ipCopy := *ip
+		if applyTTL {
+			ipCopy.HopLimit = ttl
+		}
+		if tcpHint&TCPHintRandFlow != 0 {
+			fl := randFlow
+			if fl == 0 || fl > 0xfffff || fl == ip.FlowLabel {
+				fl = RandomFlowLabelExcluding(ip.FlowLabel)
+			}
+			ipCopy.FlowLabel = fl
+		}
 		var extNextHdr uint8
-		extNextHdr, extHdr = BuildIPv6FakeExtHeader(tcpHint)
+		extNextHdr, extHdr = AppendIPv6FakeExtHeader(extBuf[:0], tcpHint)
 		if len(extHdr) > 0 {
 			ipCopy.NextHeader = layers.IPProtocol(extNextHdr)
 		}
-		serLayers := make([]gopacket.SerializableLayer, 0, 5)
+		tcpLayer.SetNetworkLayerForChecksum(&ipCopy)
+		serLayers := serBuf[:0]
 		if link != nil {
 			serLayers = append(serLayers, link)
 		}
@@ -294,9 +331,11 @@ func serializePacketLayers(
 		}
 		serLayers = append(serLayers, tcpLayer, gopacket.Payload(payload))
 		gopacket.SerializeLayers(buffer, options, serLayers...)
+	default:
+		tcpLayer.SetNetworkLayerForChecksum(ipLayer)
 	}
 
-	raw := append([]byte(nil), buffer.Bytes()...)
+	raw := bytes.Clone(buffer.Bytes())
 	if badOptBytes(tcpHint) != nil && tcpHint&(TCPHintWMD5|TCPHintWTIME) == 0 {
 		tcpStart := 0
 		if link != nil {

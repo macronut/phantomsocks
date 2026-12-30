@@ -86,43 +86,22 @@ func WrapPacketConn(pconn net.PacketConn, opts WriteOptions, fragment bool) net.
 	}
 }
 
-func writeDatagramSliceTo(pconn net.PacketConn, addr net.Addr, datagrams [][]byte, reverse bool) error {
-	if reverse {
-		for i := len(datagrams) - 1; i >= 0; i-- {
-			if _, err := pconn.WriteTo(datagrams[i], addr); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for _, datagram := range datagrams {
-		if _, err := pconn.WriteTo(datagram, addr); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // WriteInitialDatagramsTo rewrites, optionally injects low-TTL fakes, and writes
 // QUIC Initial datagrams to addr via pconn.
 func WriteInitialDatagramsTo(pconn net.PacketConn, addr net.Addr, datagrams [][]byte, opts WriteOptions, rewriter *InitialRewriter) error {
-	if len(datagrams) == 0 {
-		return nil
-	}
-	realDatagrams := make([][]byte, 0, len(datagrams)+1)
-	for _, data := range datagrams {
-		realDatagrams = append(realDatagrams, rewriter.RewriteClient(data)...)
-	}
-	expectedPN := rewriter.initialPN()
-	realDatagrams = decorateInitialDatagrams(realDatagrams, opts, expectedPN)
-	if opts.FakeTTL > 0 && netutil.CanWriteUDPToWithTTL(pconn) {
-		if fakeDatagrams := buildFakeInitialDatagrams(realDatagrams, opts.Randomize, expectedPN); len(fakeDatagrams) > 0 {
-			if err := netutil.WriteUDPDatagramsToWithTTL(pconn, addr, fakeDatagrams, opts.FakeTTL, opts.RestoreTTL); err != nil {
-				return err
-			}
-		}
-	}
-	return writeDatagramSliceTo(pconn, addr, realDatagrams, opts.Reverse)
+	return writeInitialPipeline(
+		datagrams,
+		opts,
+		rewriter,
+		netutil.CanWriteUDPToWithTTL(pconn),
+		func(fakes [][]byte) error {
+			return netutil.WriteUDPDatagramsToWithTTL(pconn, addr, fakes, opts.FakeTTL, opts.RestoreTTL)
+		},
+		func(datagram []byte) error {
+			_, err := pconn.WriteTo(datagram, addr)
+			return err
+		},
+	)
 }
 
 func (c *rewritingPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {

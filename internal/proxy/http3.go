@@ -40,8 +40,7 @@ const (
 )
 
 var (
-	http3ClientsMu      sync.RWMutex
-	http3Clients        = make(map[*config.Outbound]*http3Client)
+	http3Pool           = newProxyClientPool(newHTTP3Client)
 	http3OpenPacketConn = resolver.OpenOuterQUICPacketConn
 )
 
@@ -55,81 +54,15 @@ func HTTP3Supported() bool {
 }
 
 func closeAllHTTP3Clients() {
-	http3ClientsMu.Lock()
-	clients := http3Clients
-	http3Clients = make(map[*config.Outbound]*http3Client)
-	http3ClientsMu.Unlock()
-
-	for _, cl := range clients {
-		_ = cl.Close()
-	}
-}
-
-func getOrCreateHTTP3Client(outbound *config.Outbound) (*http3Client, error) {
-	http3ClientsMu.RLock()
-	cl, ok := http3Clients[outbound]
-	http3ClientsMu.RUnlock()
-	if ok {
-		return cl, nil
-	}
-
-	http3ClientsMu.Lock()
-	defer http3ClientsMu.Unlock()
-
-	if cl, ok := http3Clients[outbound]; ok {
-		return cl, nil
-	}
-	cl, err := newHTTP3Client(outbound)
-	if err != nil {
-		return nil, err
-	}
-	http3Clients[outbound] = cl
-	return cl, nil
+	http3Pool.CloseAll()
 }
 
 func dialHTTP3ProxyTCP(outbound *config.Outbound, host string, port int, header []byte) (net.Conn, packet.PacketSender, error) {
-	cl, err := getOrCreateHTTP3Client(outbound)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	ctx := context.Background()
-	var cancel context.CancelFunc
-	if outbound.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, time.Millisecond*time.Duration(outbound.Timeout))
-		defer cancel()
-	}
-
-	conn, err := cl.DialTCP(ctx, host, port)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(header) > 0 {
-		if _, err := conn.Write(header); err != nil {
-			_ = conn.Close()
-			return nil, nil, err
-		}
-	}
-	return conn, nil, nil
+	return http3Pool.DialTCP(outbound, host, port, header)
 }
 
 func dialHTTP3ProxyUDP(outbound *config.Outbound, host string, port int, deadline time.Time) (net.Conn, error) {
-	cl, err := getOrCreateHTTP3Client(outbound)
-	if err != nil {
-		return nil, err
-	}
-
-	ctx := context.Background()
-	var cancel context.CancelFunc
-	if !deadline.IsZero() {
-		ctx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
-	} else if outbound.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, time.Millisecond*time.Duration(outbound.Timeout))
-		defer cancel()
-	}
-
-	return cl.DialUDP(ctx, host, port)
+	return http3Pool.DialUDP(outbound, host, port, deadline)
 }
 
 func newHTTP3Client(outbound *config.Outbound) (*http3Client, error) {
@@ -174,9 +107,7 @@ type http3Client struct {
 	cancel   context.CancelFunc
 	stopOnce sync.Once
 
-	dialMu  sync.Mutex
-	mu      sync.RWMutex
-	current *http3Session
+	session sessionHolder[http3Session]
 }
 
 type http3Session struct {
@@ -234,46 +165,14 @@ func (c *http3Client) tlsConfig() *tls.Config {
 }
 
 func (c *http3Client) activeSession() *http3Session {
-	c.mu.RLock()
-	sess := c.current
-	c.mu.RUnlock()
-	if sess != nil && sess.alive() {
-		return sess
-	}
-	return nil
+	return c.session.active((*http3Session).alive)
 }
 
 func (c *http3Client) ensureSession(ctx context.Context) (*http3Session, error) {
-	if err := c.ctx.Err(); err != nil {
-		return nil, net.ErrClosed
-	}
-	if sess := c.activeSession(); sess != nil {
-		return sess, nil
-	}
+	return c.session.ensure(ctx, c.ctx, c.handshakeTimeout(), (*http3Session).alive, (*http3Session).close, c.dialSession)
+}
 
-	c.dialMu.Lock()
-	defer c.dialMu.Unlock()
-
-	if err := c.ctx.Err(); err != nil {
-		return nil, net.ErrClosed
-	}
-	if sess := c.activeSession(); sess != nil {
-		return sess, nil
-	}
-
-	c.mu.Lock()
-	prev := c.current
-	c.current = nil
-	c.mu.Unlock()
-	if prev != nil {
-		prev.close()
-	}
-
-	dialCtx, cancel := context.WithTimeout(ctx, c.handshakeTimeout())
-	defer cancel()
-	stopWatch := context.AfterFunc(c.ctx, cancel)
-	defer stopWatch()
-
+func (c *http3Client) dialSession(dialCtx context.Context) (*http3Session, error) {
 	pconn, remoteAddr, err := http3OpenPacketConn(dialCtx, c.host, c.port, c.device, c.quicOptions, c.quicFragment)
 	if err != nil {
 		return nil, fmt.Errorf("open http3 proxy UDP socket for %s:%d: %w", c.host, c.port, err)
@@ -324,14 +223,6 @@ func (c *http3Client) ensureSession(ctx context.Context) (*http3Session, error) 
 		sess.close()
 	}()
 
-	c.mu.Lock()
-	if c.ctx.Err() != nil {
-		c.mu.Unlock()
-		sess.close()
-		return nil, net.ErrClosed
-	}
-	c.current = sess
-	c.mu.Unlock()
 	return sess, nil
 }
 
@@ -479,15 +370,7 @@ func (c *http3Client) DialUDP(ctx context.Context, host string, port int) (net.C
 func (c *http3Client) Close() error {
 	c.stopOnce.Do(func() {
 		c.cancel()
-		c.dialMu.Lock()
-		c.mu.Lock()
-		prev := c.current
-		c.current = nil
-		c.mu.Unlock()
-		c.dialMu.Unlock()
-		if prev != nil {
-			prev.close()
-		}
+		c.session.clear((*http3Session).close)
 	})
 	return nil
 }

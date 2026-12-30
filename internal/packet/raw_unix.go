@@ -5,6 +5,7 @@ package packet
 import (
 	"errors"
 	"net"
+	"runtime"
 	"time"
 
 	"github.com/google/gopacket/layers"
@@ -47,7 +48,11 @@ func dialRawConnInfo(
 	if cfg.TCPHint&TCPHintTFO == 0 {
 		var extraControl func(int)
 		if raddr != nil && raddr.IP != nil && raddr.IP.To4() == nil {
-			extraControl = disableIPv6AutoFlowLabel
+			// Skip disabling IPV6_AUTOFLOWLABEL only on Linux pure rand-flow (no extra injected
+			// fake packets that must match SYN's FlowLabel, since rawsocket does not capture SYN).
+			if !(runtime.GOOS == "linux" && cfg.TCPHint&TCPHintRandFlow != 0 && cfg.TCPHint&TCPHintFake == 0) {
+				extraControl = disableIPv6AutoFlowLabel
+			}
 		}
 		conn, err = dialUnixWithOption(
 			laddr, raddr,
@@ -84,21 +89,24 @@ func dialRawConnInfo(
 		return nil, nil, err
 	}
 
+	hopLimit := uint8(64)
+	if cfg.MaxTTL > 0 {
+		hopLimit = cfg.MaxTTL
+	}
 	var connInfo ConnectionInfo
 	if remoteTCP.IP.To4() == nil {
 		connInfo.IP = &layers.IPv6{
-			Version:      6,
-			TrafficClass: 5,
-			NextHeader:   6,
-			HopLimit:     64,
-			SrcIP:        localTCP.IP,
-			DstIP:        remoteTCP.IP,
+			Version:    6,
+			NextHeader: 6,
+			HopLimit:   hopLimit,
+			SrcIP:      localTCP.IP,
+			DstIP:      remoteTCP.IP,
 		}
 	} else {
 		connInfo.IP = &layers.IPv4{
 			Version:  4,
 			IHL:      5,
-			TTL:      64,
+			TTL:      hopLimit,
 			Protocol: 6,
 			SrcIP:    localTCP.IP,
 			DstIP:    remoteTCP.IP,

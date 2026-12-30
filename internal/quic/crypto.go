@@ -2,6 +2,7 @@ package quic
 
 import (
 	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hkdf"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -104,17 +105,51 @@ func clientInitialSecrets(version uint32, dcid []byte) (key, iv, hp []byte, ok b
 	return initialSecrets(version, dcid, false)
 }
 
-func removeHeaderProtection(packet []byte, pnOffset int, hpKey []byte) (int, error) {
+type initialCipher struct {
+	aead cipher.AEAD
+	hp   cipher.Block
+	iv   [12]byte
+}
+
+func newInitialCipher(key, iv, hp []byte) (initialCipher, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return initialCipher{}, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return initialCipher{}, err
+	}
+	hpBlock, err := aes.NewCipher(hp)
+	if err != nil {
+		return initialCipher{}, err
+	}
+	var c initialCipher
+	c.aead = aead
+	c.hp = hpBlock
+	copy(c.iv[:], iv)
+	return c, nil
+}
+
+func initialCipherFor(version uint32, dcid []byte, server bool) (initialCipher, bool) {
+	key, iv, hp, ok := initialSecrets(version, dcid, server)
+	if !ok {
+		return initialCipher{}, false
+	}
+	c, err := newInitialCipher(key, iv, hp)
+	if err != nil {
+		return initialCipher{}, false
+	}
+	return c, true
+}
+
+func removeHeaderProtection(packet []byte, pnOffset int, block cipher.Block) (int, error) {
 	if pnOffset+20 > len(packet) {
 		return 0, errors.New("short header for hp sample")
 	}
-	block, err := aes.NewCipher(hpKey)
-	if err != nil {
-		return 0, err
-	}
 	sample := packet[pnOffset+4 : pnOffset+20]
-	mask := make([]byte, 16)
-	block.Encrypt(mask, sample)
+	var mask [16]byte
+	block.Encrypt(mask[:], sample)
 	packet[0] ^= mask[0] & 0x0f
 	pnLen := int(packet[0]&0x03) + 1
 	if pnOffset+pnLen > len(packet) {
@@ -126,17 +161,13 @@ func removeHeaderProtection(packet []byte, pnOffset int, hpKey []byte) (int, err
 	return pnLen, nil
 }
 
-func applyHeaderProtection(header []byte, pnOffset, pnLen int, hpKey []byte) error {
+func applyHeaderProtection(header []byte, pnOffset, pnLen int, block cipher.Block) error {
 	if pnOffset+4+16 > len(header) {
 		return errors.New("short header for hp sample")
 	}
-	block, err := aes.NewCipher(hpKey)
-	if err != nil {
-		return err
-	}
 	sample := header[pnOffset+4 : pnOffset+20]
-	mask := make([]byte, 16)
-	block.Encrypt(mask, sample)
+	var mask [16]byte
+	block.Encrypt(mask[:], sample)
 	header[0] ^= mask[0] & 0x0f
 	for i := range pnLen {
 		header[pnOffset+i] ^= mask[1+i]
@@ -163,13 +194,11 @@ func decodePacketNumber(header []byte, pnOffset, pnLen int, expected uint64) uin
 	return candidate
 }
 
-func encodePacketNumber(pn uint64, pnLen int) []byte {
-	b := make([]byte, pnLen)
+func putPacketNumber(dst []byte, pn uint64, pnLen int) {
 	for i := pnLen - 1; i >= 0; i-- {
-		b[i] = byte(pn)
+		dst[i] = byte(pn)
 		pn >>= 8
 	}
-	return b
 }
 
 func packetNumberLen(pn uint64) int {
@@ -185,9 +214,8 @@ func packetNumberLen(pn uint64) int {
 	}
 }
 
-func nonce(iv []byte, pn uint64) []byte {
-	out := make([]byte, 12)
+func fillNonce(out *[12]byte, iv []byte, pn uint64) {
+	clear(out[:4])
 	binary.BigEndian.PutUint64(out[4:], pn)
-	subtle.XORBytes(out, out, iv)
-	return out
+	subtle.XORBytes(out[:], out[:], iv)
 }

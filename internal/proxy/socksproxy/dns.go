@@ -50,7 +50,10 @@ func processDNSRequest(request []byte) ([]byte, bool) {
 
 func interceptDNSTCP(client net.Conn) {
 	const idleTimeout = 10 * time.Second
-	var length [2]byte
+	var (
+		length  [2]byte
+		scratch [2048]byte
+	)
 	for {
 		_ = client.SetReadDeadline(time.Now().Add(idleTimeout))
 		if _, err := io.ReadFull(client, length[:]); err != nil {
@@ -72,26 +75,8 @@ func interceptDNSTCP(client net.Conn) {
 		}
 
 		_ = client.SetWriteDeadline(time.Now().Add(idleTimeout))
-		if err := writeDNSFrame(client, response); err != nil {
+		if err := dns.WriteFramedDNS(client, response, scratch[:]); err != nil {
 			return
 		}
 	}
-}
-
-func writeDNSFrame(client net.Conn, response []byte) error {
-	frame := make([]byte, len(response)+2)
-	binary.BigEndian.PutUint16(frame[:2], uint16(len(response)))
-	copy(frame[2:], response)
-
-	for len(frame) > 0 {
-		n, err := client.Write(frame)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-		frame = frame[n:]
-	}
-	return nil
 }

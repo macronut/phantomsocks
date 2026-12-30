@@ -195,6 +195,48 @@ func (h *callbackSlogHandler) WithGroup(name string) slog.Handler {
 	return &callbackSlogHandler{level: h.level, attrs: h.attrs, group: group}
 }
 
+func mobileStackConfig(parsedDNS netip.Addr) tunproxy.StackConfig {
+	cfg := tunproxy.StackConfig{DNSAddr: parsedDNS}
+	if runtime.GOOS == "ios" {
+		cfg.TCPBufMax = 128 << 10
+		cfg.UDPMaxSessions = 256
+		cfg.BridgeQueueSize = 256
+	}
+	return cfg
+}
+
+func prepareServiceLocked(configJSON, workDir, dnsAddr string) (config.ServiceConfig, netip.Addr, error) {
+	if running {
+		return config.ServiceConfig{}, netip.Addr{}, ErrAlreadyRunning
+	}
+
+	applyDefaultMemoryLimit()
+
+	cfg, err := parseServiceConfig(configJSON, workDir)
+	if err != nil {
+		return config.ServiceConfig{}, netip.Addr{}, err
+	}
+
+	var parsedDNS netip.Addr
+	if dnsAddr = strings.TrimSpace(dnsAddr); dnsAddr != "" {
+		parsedDNS, err = netip.ParseAddr(dnsAddr)
+		if err != nil {
+			return config.ServiceConfig{}, netip.Addr{}, fmt.Errorf("invalid virtual DNS address %q: %w", dnsAddr, err)
+		}
+		parsedDNS = parsedDNS.Unmap()
+	}
+
+	if err := applyConfigLocked(cfg); err != nil {
+		config.Reset()
+		return config.ServiceConfig{}, netip.Addr{}, err
+	}
+	if err := cfg.LoadRules(); err != nil {
+		config.Reset()
+		return config.ServiceConfig{}, netip.Addr{}, fmt.Errorf("load rules: %w", err)
+	}
+	return cfg, parsedDNS, nil
+}
+
 // Start parses configJSON, initializes DNS/outbounds/rules, and attaches the
 // userspace gVisor TUN stack to tunFD (with optional virtual DNS interception at
 // dnsAddr:53). Ownership of tunFD transfers to the service on success.
@@ -202,38 +244,12 @@ func Start(configJSON, workDir string, tunFD, mtu int, dnsAddr string) error {
 	mu.Lock()
 	defer mu.Unlock()
 
-	if running {
-		return ErrAlreadyRunning
-	}
-
-	applyDefaultMemoryLimit()
-
-	cfg, err := parseServiceConfig(configJSON, workDir)
+	cfg, parsedDNS, err := prepareServiceLocked(configJSON, workDir, dnsAddr)
 	if err != nil {
 		return err
 	}
 
-	var parsedDNS netip.Addr
-	if dnsAddr = strings.TrimSpace(dnsAddr); dnsAddr != "" {
-		parsedDNS, err = netip.ParseAddr(dnsAddr)
-		if err != nil {
-			return fmt.Errorf("invalid virtual DNS address %q: %w", dnsAddr, err)
-		}
-		parsedDNS = parsedDNS.Unmap()
-	}
-
-	if err := applyConfigLocked(cfg); err != nil {
-		config.Reset()
-		return err
-	}
-	if err := cfg.LoadRules(); err != nil {
-		config.Reset()
-		return fmt.Errorf("load rules: %w", err)
-	}
-
-	srv, err := startTUNFromFD(tunFD, mtu, tunproxy.StackConfig{
-		DNSAddr: parsedDNS,
-	})
+	srv, err := startTUNFromFD(tunFD, mtu, mobileStackConfig(parsedDNS))
 	if err != nil {
 		config.Reset()
 		return err
@@ -260,38 +276,12 @@ func StartPacketTunnel(configJSON, workDir string, mtu int, dnsAddr string, writ
 	mu.Lock()
 	defer mu.Unlock()
 
-	if running {
-		return ErrAlreadyRunning
-	}
-
-	applyDefaultMemoryLimit()
-
-	cfg, err := parseServiceConfig(configJSON, workDir)
+	cfg, parsedDNS, err := prepareServiceLocked(configJSON, workDir, dnsAddr)
 	if err != nil {
 		return err
 	}
 
-	var parsedDNS netip.Addr
-	if dnsAddr = strings.TrimSpace(dnsAddr); dnsAddr != "" {
-		parsedDNS, err = netip.ParseAddr(dnsAddr)
-		if err != nil {
-			return fmt.Errorf("invalid virtual DNS address %q: %w", dnsAddr, err)
-		}
-		parsedDNS = parsedDNS.Unmap()
-	}
-
-	if err := applyConfigLocked(cfg); err != nil {
-		config.Reset()
-		return err
-	}
-	if err := cfg.LoadRules(); err != nil {
-		config.Reset()
-		return fmt.Errorf("load rules: %w", err)
-	}
-
-	bridge, err := startPacketBridge(mtu, tunproxy.StackConfig{
-		DNSAddr: parsedDNS,
-	}, writer.WritePacket)
+	bridge, err := startPacketBridge(mtu, mobileStackConfig(parsedDNS), writer.WritePacket)
 	if err != nil {
 		config.Reset()
 		return err

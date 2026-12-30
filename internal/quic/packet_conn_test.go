@@ -116,11 +116,15 @@ func TestWrapPacketConnRewriteAndPassthrough(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sc, err := newInitialCipher(sKey, sIV, sHP)
+	if err != nil {
+		t.Fatal(err)
+	}
 	serverAck, err := encryptPaddedInitial(&initialParse{
 		version: version,
 		dcid:    []byte{9, 8, 7, 6},
 		scid:    dcid,
-	}, 0, 1, ackPlain, sKey, sIV, sHP, 0)
+	}, 0, 1, ackPlain, sc, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@
 package masque
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -158,8 +159,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if (family == 4 && !s.ips[0].IsValid()) || (family == 6 && !s.ips[1].IsValid()) {
 				return
 			}
+			if ctx.Err() != nil || len(out) >= cap(out) {
+				return
+			}
 			select {
-			case out <- p:
+			case out <- bytes.Clone(p):
 			case <-ctx.Done():
 			default:
 			}

@@ -16,7 +16,7 @@ type Collector struct {
 	stream   []byte
 	covered  []bool
 
-	key, iv, hp []byte
+	cipher initialCipher
 }
 
 func (c *Collector) reset() {
@@ -25,7 +25,7 @@ func (c *Collector) reset() {
 	c.expected = 0
 	c.stream = nil
 	c.covered = nil
-	c.key, c.iv, c.hp = nil, nil, nil
+	c.cipher = initialCipher{}
 }
 
 // Add decrypts Initial packets in data, merges CRYPTO frames, and returns SNI once ClientHello is complete.
@@ -56,25 +56,25 @@ func (c *Collector) Add(data []byte) (sni string, lowestPN uint64, err error) {
 				c.reset()
 			}
 			var (
-				key, iv, hp []byte
-				ok          bool
+				ic initialCipher
+				ok bool
 			)
-			if c.version != 0 && len(c.key) > 0 {
-				key, iv, hp, ok = c.key, c.iv, c.hp, true
+			if c.version != 0 && c.cipher.aead != nil {
+				ic, ok = c.cipher, true
 			} else {
-				key, iv, hp, ok = clientInitialSecrets(pkt.version, pkt.dcid)
+				ic, ok = initialCipherFor(pkt.version, pkt.dcid, false)
 			}
 			if !ok {
 				return "", 0, errors.New("unsupported QUIC version")
 			}
-			plain, pn, _, err := decryptInitialParsed(packet, pkt, key, iv, hp, c.expected)
+			plain, pn, _, err := decryptInitialParsed(packet, pkt, ic, c.expected)
 			if err != nil {
 				return "", 0, err
 			}
 			if c.version == 0 {
 				c.version = pkt.version
 				c.dcid = bytes.Clone(pkt.dcid)
-				c.key, c.iv, c.hp = key, iv, hp
+				c.cipher = ic
 			}
 			lowestPN = min(lowestPN, pn)
 			if pn >= c.expected {

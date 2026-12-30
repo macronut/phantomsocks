@@ -13,9 +13,25 @@ import (
 	"github.com/macronut/phantomsocks/internal/quic"
 )
 
+const masqueDatagramPoolBufSize = 4096
+
+var masqueDatagramBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, masqueDatagramPoolBufSize)
+		return &b
+	},
+}
+
 type inboundCapsule struct {
 	kind capsuleType
 	data []byte
+	buf  *[]byte
+}
+
+func (c inboundCapsule) release() {
+	if c.buf != nil {
+		masqueDatagramBufPool.Put(c.buf)
+	}
 }
 
 func readClientCapsules(ctx context.Context, r io.Reader, events chan<- inboundCapsule) {
@@ -32,13 +48,28 @@ func readClientCapsules(ctx context.Context, r io.Reader, events chan<- inboundC
 		if kind != capsuleDatagram && kind != capsuleAddressRequest {
 			continue
 		}
-		data := make([]byte, int(cr.N))
+		n := int(cr.N)
+		var (
+			buf  *[]byte
+			data []byte
+		)
+		if kind == capsuleDatagram && n <= masqueDatagramPoolBufSize {
+			buf = masqueDatagramBufPool.Get().(*[]byte)
+			data = (*buf)[:n]
+		} else {
+			data = make([]byte, n)
+		}
 		if _, err = io.ReadFull(cr, data); err != nil {
+			if buf != nil {
+				masqueDatagramBufPool.Put(buf)
+			}
 			return
 		}
+		ev := inboundCapsule{kind: kind, data: data, buf: buf}
 		select {
-		case events <- inboundCapsule{kind, data}:
+		case events <- ev:
 		case <-ctx.Done():
+			ev.release()
 			return
 		}
 	}
@@ -168,15 +199,18 @@ func (s *server) transfer(parent context.Context, proto string, r io.Reader, w i
 			if !ok {
 				return
 			}
+			var err error
 			switch event.kind {
 			case capsuleAddressRequest:
-				if proto == connectIPProtocol && s.assign(w, &writeMu, event.data) != nil {
-					return
+				if proto == connectIPProtocol {
+					err = s.assign(w, &writeMu, event.data)
 				}
 			case capsuleDatagram:
-				if receive(event.data) != nil {
-					return
-				}
+				err = receive(event.data)
+			}
+			event.release()
+			if err != nil {
+				return
 			}
 		}
 	}

@@ -20,10 +20,7 @@ import (
 	"github.com/macronut/phantomsocks/internal/tlsutil"
 )
 
-var (
-	sendWithOption       = packet.SendWithOption
-	setIPv6AutoFlowLabel = packet.SetIPv6AutoFlowLabel
-)
+var sendWithOption = packet.SendWithOption
 
 // safeMSS returns the segment payload cap for manual splitting/injection
 // when Outbound.MTU is unset (0), without modifying socket TCP_MAXSEG.
@@ -51,32 +48,15 @@ func shouldUseInjection(backend packet.Backend, tcpHint uint32) bool {
 	if useTFO {
 		return backend.SupportsTFOInjection()
 	}
-	return tcpHint&(config.TCPHintInject|config.TCPHintRandFlow) != 0
+	return tcpHint&config.TCPHintInject != 0
 }
 
-func markRandFlow(sender packet.PacketSender, tcpHint uint32, seqLen int) {
-	if sender == nil || tcpHint&config.TCPHintRandFlow == 0 || seqLen <= 0 {
-		return
+func isIPv6Conn(conn net.Conn) bool {
+	if conn == nil {
+		return false
 	}
-	if r, ok := sender.(packet.FlowLabelRandomizer); ok {
-		r.AddRandFlowRange(sender.Seq(), uint32(seqLen))
-	}
-}
-
-func randFlowSeqLen(n, offset, cut int, tcpHint uint32) int {
-	cut = min(cut, n)
-	useDF := tcpHint&config.TCPHintDF != 0 && tcpHint&(config.TCPHintReverse|config.TCPHintOFO|config.TCPHintOOB|config.TCPHintFrag) == 0
-	if useDF || tcpHint&config.TCPHintOOB == 0 {
-		return n
-	}
-	segOffset := 0
-	if tcpHint&config.TCPHintFrag != 0 && cut > 4 && (tcpHint&config.TCPHintOFO == 0 || offset > 4) {
-		segOffset = 4
-	}
-	if cut > segOffset {
-		return n + 1
-	}
-	return n
+	raddr, ok := conn.RemoteAddr().(*net.TCPAddr)
+	return ok && raddr != nil && raddr.IP != nil && raddr.IP.To4() == nil
 }
 
 // DialTCP dials host:port through outbound using HTTP/2 or HTTP/3 CONNECT, a 6in4/6to4/connect-ip tunnel (directly or via @outbound device), userspace sockets, or raw packet injection.
@@ -257,7 +237,7 @@ func dialTunnelOnce(outbound *config.Outbound, raddrs []*net.TCPAddr, host strin
 	dualStack := outbound.UsesDualStackTunnel()
 	isProxy := outbound.IsProxyProtocol()
 	useTFO := !dualStack && !isProxy && tcpHint&config.TCPHintTFO != 0 && len(header) > 0
-	useInjection := !dualStack && tcpHint&(config.TCPHintInject|config.TCPHintRandFlow) != 0
+	useInjection := !dualStack && tcpHint&config.TCPHintInject != 0
 	dialCfg := outbound.DialConfig()
 	timeout := time.Millisecond * time.Duration(outbound.Timeout)
 
@@ -371,9 +351,6 @@ func dialTunnelOnce(outbound *config.Outbound, raddrs []*net.TCPAddr, host strin
 			time.Sleep(time.Second)
 		}
 		if tfoSent < len(header) {
-			if length > 0 {
-				markRandFlow(sender, tcpHint, len(header)-tfoSent)
-			}
 			if _, err := conn.Write(header[tfoSent:]); err != nil {
 				conn.Close()
 				return nil, nil, err
@@ -393,9 +370,6 @@ func dialTunnelOnce(outbound *config.Outbound, raddrs []*net.TCPAddr, host strin
 		tunnelHint := tcpHint &^ (config.TCPHintTFO | config.TCPHintOOB)
 		if len(header) > 0 {
 			fakePayload, cut := buildFakePayload(header, offset, length, tunnelHint, outbound.Hints.TLS)
-			if length > 0 {
-				markRandFlow(sender, tunnelHint, len(header))
-			}
 			if err := writeInjectionPayload(sender, conn, header, fakePayload, offset, cut, tunnelHint, outbound.TTL, outbound.MTU); err != nil {
 				conn.Close()
 				return nil, nil, err
@@ -422,7 +396,7 @@ func writeTunnelPayload(conn net.Conn, header []byte, offset, length int, tcpHin
 	if len(header) == 0 {
 		return nil
 	}
-	if length == 0 || tcpHint&(config.TCPHintFrag|config.TCPHintRandFlow) == 0 {
+	if length == 0 || tcpHint&config.TCPHintFrag == 0 {
 		_, err := conn.Write(header)
 		return err
 	}
@@ -468,12 +442,11 @@ func dialUserspace(outbound *config.Outbound, raddrs []*net.TCPAddr, host string
 		slog.Debug("dial userspace without host span", "offset", offset, "length", length, "headerLen", headerLen)
 		tcpHint = 0
 	}
-	randFlow := tcpHint&config.TCPHintRandFlow != 0
 
 	var raddr, laddr *net.TCPAddr
 	raddrIndex := mathrand.IntN(len(raddrs))
 	raddrsLen := len(raddrs)
-	if raddrsLen > 1 && !tfo && !randFlow && outbound.MTU == 0 {
+	if raddrsLen > 1 && !tfo && outbound.MTU == 0 {
 		ordered := make([]*net.TCPAddr, raddrsLen)
 		for i := range raddrsLen {
 			ordered[i] = raddrs[(i+raddrIndex)%raddrsLen]
@@ -513,7 +486,7 @@ func dialUserspace(outbound *config.Outbound, raddrs []*net.TCPAddr, host string
 				}
 			}
 
-			conn, err = packet.DialUserspace(laddr, raddr, 0, int(outbound.MTU), tfo, keepalive, randFlow, timeout)
+			conn, err = packet.DialWithOption(laddr, raddr, 0, int(outbound.MTU), tfo, keepalive, timeout)
 			if err == nil || !netutil.IsNormalError(err) {
 				break
 			}
@@ -561,13 +534,7 @@ func dialUserspace(outbound *config.Outbound, raddrs []*net.TCPAddr, host string
 		}
 		tfoLen = min(tfoLen, safeMSS(outbound.MTU), headerLen)
 
-		if randFlow {
-			_ = setIPv6AutoFlowLabel(conn, true)
-		}
 		_, err = conn.Write(header[:tfoLen])
-		if randFlow {
-			_ = setIPv6AutoFlowLabel(conn, false)
-		}
 		if err != nil {
 			conn.Close()
 			return nil, nil, err
@@ -598,52 +565,29 @@ func writeUserspacePayload(conn net.Conn, header []byte, offset, length int, tcp
 		return err
 	}
 
-	randFlow := tcpHint&config.TCPHintRandFlow != 0
-	var flowActive bool
-	nextFlow := func() {
-		if !randFlow {
-			return
-		}
-		flowActive = !flowActive
-		_ = setIPv6AutoFlowLabel(conn, flowActive)
-	}
-	if randFlow {
-		defer func() {
-			if flowActive {
-				_ = setIPv6AutoFlowLabel(conn, false)
-			}
-		}()
-	}
-
 	if tcpHint&config.TCPHintOOB != 0 {
 		segOffset := 0
 		cut := min(offset+length/2, headerLen)
 		oob := []byte{0}
 		var err error
 		if tcpHint&config.TCPHintTTL != 0 && offset >= 0 && offset+2 <= cut {
-			nextFlow()
 			err = sendWithOption(conn, header[:offset], header[offset:offset+2], 0, int(ttl))
 			if err == nil {
-				nextFlow()
 				err = sendWithOption(conn, header[offset+2:cut], oob, 0, 64)
 			}
 			segOffset = cut
 		} else if tcpHint&config.TCPHintFrag != 0 && cut > 1 {
-			nextFlow()
 			if _, err = conn.Write(header[:1]); err == nil {
 				time.Sleep(time.Millisecond)
-				nextFlow()
 				err = sendWithOption(conn, header[1:cut], oob, 0, 0)
 			}
 			segOffset = cut
 		} else if cut > 0 {
-			nextFlow()
 			err = sendWithOption(conn, header[:cut], oob, 0, 0)
 			segOffset = cut
 		}
 
 		if err == nil && segOffset < headerLen {
-			nextFlow()
 			_, err = conn.Write(header[segOffset:])
 		}
 		return err
@@ -653,12 +597,10 @@ func writeUserspacePayload(conn net.Conn, header []byte, offset, length int, tcp
 		fakePayload, cut := netutil.FakePayload(header, offset, length, tcpHint&config.TCPHintRand != 0)
 		fakePayLen := min(len(fakePayload), cut)
 
-		nextFlow()
 		if err := packet.SendWithFakePayload(conn, fakePayload[:fakePayLen], header[:fakePayLen], tcpHint, int(ttl)); err != nil {
 			return err
 		}
 		if fakePayLen < headerLen {
-			nextFlow()
 			if _, err := conn.Write(header[fakePayLen:]); err != nil {
 				return err
 			}
@@ -671,38 +613,20 @@ func writeUserspacePayload(conn net.Conn, header []byte, offset, length int, tcp
 		cut := offset + length/2
 		var err error
 		if cut > 4 {
-			nextFlow()
 			if err = sendWithOption(conn, header[:1], nil, randomFragTOS(), 0); err == nil {
-				nextFlow()
 				err = sendWithOption(conn, header[1:4], nil, randomFragTOS(), 0)
 			}
 			segOffset += 4
 		}
 		if err == nil {
-			nextFlow()
 			err = sendWithOption(conn, header[segOffset:cut], nil, randomFragTOS(), 0)
 		}
 		if err == nil {
-			nextFlow()
 			err = sendWithOption(conn, header[cut:], nil, randomFragTOS(), 0)
 		}
 		return err
 	}
 
-	if randFlow {
-		cut := min(offset+length/2, headerLen)
-		if cut > 0 && cut < headerLen {
-			nextFlow()
-			if _, err := conn.Write(header[:cut]); err != nil {
-				return err
-			}
-			nextFlow()
-			_, err := conn.Write(header[cut:])
-			return err
-		}
-	}
-
-	nextFlow()
 	_, err := conn.Write(header)
 	return err
 }
@@ -737,7 +661,27 @@ func sendMagicPacket(sender packet.PacketSender, payload []byte, tcpHint uint32,
 	return err
 }
 
-func writeOFOPayload(sender packet.PacketSender, conn net.Conn, b, fakePayload []byte, segOffset, offset, cut, mss int, useOOB bool) error {
+func injectRealSpan(sender packet.PacketSender, data []byte, baseSeq uint32, realHint uint32, count int, mtu uint16) error {
+	if len(data) == 0 {
+		return nil
+	}
+	mss := uint32(safeMSS(mtu))
+	initSeq := sender.Seq()
+	sender.SetSeq(baseSeq)
+	for off := uint32(0); off < uint32(len(data)); {
+		end := min(off+mss, uint32(len(data)))
+		if err := sender.SendModifiedPacket(data[off:end], realHint, 64, count); err != nil {
+			sender.SetSeq(initSeq)
+			return err
+		}
+		off = end
+		sender.SetSeq(baseSeq + off)
+	}
+	sender.SetSeq(initSeq)
+	return nil
+}
+
+func writeOFOPayload(sender packet.PacketSender, conn net.Conn, b, fakePayload []byte, segOffset, offset, cut, mss int, useOOB bool, realHint uint32) error {
 	var oobDelta int
 	if useOOB {
 		oobDelta = 1
@@ -757,7 +701,7 @@ func writeOFOPayload(sender packet.PacketSender, conn net.Conn, b, fakePayload [
 
 	initSeq := sender.Seq()
 	sender.SetSeq(initSeq + uint32(offset))
-	err := sender.SendModifiedPacket(halfFake, config.TCPHintNone, 64, 1)
+	err := sender.SendModifiedPacket(halfFake, realHint, 64, 1)
 	sender.SetSeq(initSeq)
 	if err != nil {
 		return err
@@ -817,9 +761,20 @@ func buildFakePayload(header []byte, offset, length int, tcpHint, tlsHint uint32
 	return fakePayload, cut
 }
 
+type payloadSpan struct {
+	start int
+	end   int
+}
+
 func writeInjectionPayload(sender packet.PacketSender, conn net.Conn, b, fakePayload []byte, offset, cut int, tcpHint uint32, ttl uint8, mtu uint16) error {
 	const count = 1
 	cut = min(cut, len(b))
+	useRandFlow := tcpHint&config.TCPHintRandFlow != 0 && isIPv6Conn(conn)
+	fakeHint := tcpHint &^ config.TCPHintRandFlow
+	realHint := config.TCPHintNone
+	if useRandFlow {
+		realHint = config.TCPHintRandFlow | (tcpHint & config.TCPHintRace)
+	}
 	useDF := tcpHint&config.TCPHintDF != 0 && tcpHint&(config.TCPHintReverse|config.TCPHintOFO|config.TCPHintOOB|config.TCPHintFrag) == 0
 
 	fakeCount := count
@@ -827,78 +782,154 @@ func writeInjectionPayload(sender packet.PacketSender, conn net.Conn, b, fakePay
 		fakeCount = 2
 	}
 	if tcpHint&config.TCPHintFake != 0 {
-		if err := sendMagicPacket(sender, fakePayload, tcpHint, ttl, fakeCount, mtu); err != nil {
+		if err := sendMagicPacket(sender, fakePayload, fakeHint, ttl, fakeCount, mtu); err != nil {
 			return err
 		}
 	}
 
 	if useDF {
-		if _, err := conn.Write(b); err != nil {
-			return err
+		if useRandFlow {
+			if err := injectRealSpan(sender, b, sender.Seq(), realHint, count, mtu); err != nil {
+				return err
+			}
+			if tcpHint&config.TCPHintRace == 0 {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if _, err := conn.Write(fakePayload); err != nil {
+				return err
+			}
+		} else {
+			if _, err := conn.Write(b); err != nil {
+				return err
+			}
 		}
 		sender.AddTCPSeq(uint32(len(b)))
 	} else {
 		segOffset := 0
-		if tcpHint&config.TCPHintFrag != 0 && cut > 4 && (tcpHint&config.TCPHintOFO == 0 || offset > 4) {
-			segOffset = 4
-			if _, err := conn.Write(b[:1]); err != nil {
-				return err
-			}
-			if _, err := conn.Write(b[1:4]); err != nil {
-				return err
-			}
-		}
+		useFrag := tcpHint&config.TCPHintFrag != 0 && cut > 4 && (tcpHint&config.TCPHintOFO == 0 || offset > 4)
+		useOFO := tcpHint&config.TCPHintOFO != 0
+		useOOB := tcpHint&config.TCPHintOOB != 0 && ((!useFrag && cut > 0) || (useFrag && cut > 4))
 
-		if tcpHint&config.TCPHintOFO != 0 {
-			useOOB := tcpHint&config.TCPHintOOB != 0 && cut > segOffset
-			if err := writeOFOPayload(sender, conn, b, fakePayload, segOffset, offset, cut, safeMSS(mtu), useOOB); err != nil {
-				return err
-			}
-		} else {
-			useOOB := tcpHint&config.TCPHintOOB != 0 && cut > segOffset
-			var oobDelta uint32
-			if useOOB {
-				oobDelta = 1
-			}
-			writeFirstHalf := func() error {
-				if useOOB {
-					return sendWithOption(conn, b[segOffset:cut], []byte{0}, 0, 0)
+		if useRandFlow && !useOFO && !useOOB {
+			var prefixSpans []payloadSpan
+			if useFrag {
+				prefixSpans = append(prefixSpans, payloadSpan{0, 1}, payloadSpan{1, 4})
+				if cut > 4 {
+					prefixSpans = append(prefixSpans, payloadSpan{4, cut})
 				}
-				_, err := conn.Write(b[segOffset:cut])
-				return err
+			} else if cut > 0 {
+				prefixSpans = append(prefixSpans, payloadSpan{0, cut})
 			}
+			hasTail := cut < len(b)
+			initSeq := sender.Seq()
 
 			if tcpHint&config.TCPHintReverse != 0 {
-				sender.AddTCPSeq(uint32(cut) + oobDelta)
-				if err := sendMagicPacket(sender, b[cut:], config.TCPHintNone, 64, count, mtu); err != nil {
-					return err
-				}
-
-				if err := writeFirstHalf(); err != nil {
-					return err
-				}
-
-				if _, err := conn.Write(fakePayload[cut:]); err != nil {
-					return err
-				}
-
-				sender.AddTCPSeq(uint32(len(b) - cut))
-			} else {
-				if err := writeFirstHalf(); err != nil {
-					return err
-				}
-
-				if tcpHint&config.TCPHintFake != 0 {
-					if err := sendMagicPacket(sender, fakePayload, tcpHint, ttl, count, mtu); err != nil {
+				if hasTail {
+					if err := injectRealSpan(sender, b[cut:], initSeq+uint32(cut), realHint, count, mtu); err != nil {
 						return err
 					}
 				}
+				for _, s := range prefixSpans {
+					if err := injectRealSpan(sender, b[s.start:s.end], initSeq+uint32(s.start), realHint, count, mtu); err != nil {
+						return err
+					}
+				}
+			} else {
+				for _, s := range prefixSpans {
+					if err := injectRealSpan(sender, b[s.start:s.end], initSeq+uint32(s.start), realHint, count, mtu); err != nil {
+						return err
+					}
+				}
+				if hasTail {
+					if err := injectRealSpan(sender, b[cut:], initSeq+uint32(cut), realHint, count, mtu); err != nil {
+						return err
+					}
+				}
+			}
+			if tcpHint&config.TCPHintRace == 0 {
+				time.Sleep(10 * time.Millisecond)
+			}
 
-				if _, err := conn.Write(b[cut:]); err != nil {
+			for _, s := range prefixSpans {
+				end := min(s.end, len(fakePayload))
+				start := min(s.start, end)
+				if start < end {
+					if _, err := conn.Write(fakePayload[start:end]); err != nil {
+						return err
+					}
+				}
+			}
+			if tcpHint&config.TCPHintReverse == 0 && tcpHint&config.TCPHintFake != 0 {
+				if err := sendMagicPacket(sender, fakePayload, fakeHint, ttl, count, mtu); err != nil {
+					return err
+				}
+			}
+			if cut < len(fakePayload) {
+				if _, err := conn.Write(fakePayload[cut:]); err != nil {
+					return err
+				}
+			}
+			sender.AddTCPSeq(uint32(len(b)))
+		} else {
+			if useFrag {
+				segOffset = 4
+				if _, err := conn.Write(b[:1]); err != nil {
+					return err
+				}
+				if _, err := conn.Write(b[1:4]); err != nil {
+					return err
+				}
+			}
+
+			if useOFO {
+				if err := writeOFOPayload(sender, conn, b, fakePayload, segOffset, offset, cut, safeMSS(mtu), useOOB, realHint); err != nil {
+					return err
+				}
+			} else {
+				var oobDelta uint32
+				if useOOB {
+					oobDelta = 1
+				}
+				writeFirstHalf := func() error {
+					if useOOB {
+						return sendWithOption(conn, b[segOffset:cut], []byte{0}, 0, 0)
+					}
+					_, err := conn.Write(b[segOffset:cut])
 					return err
 				}
 
-				sender.AddTCPSeq(uint32(len(b)) + oobDelta)
+				if tcpHint&config.TCPHintReverse != 0 || (useRandFlow && useOOB) {
+					sender.AddTCPSeq(uint32(cut) + oobDelta)
+					if err := sendMagicPacket(sender, b[cut:], realHint, 64, count, mtu); err != nil {
+						return err
+					}
+
+					if err := writeFirstHalf(); err != nil {
+						return err
+					}
+
+					if _, err := conn.Write(fakePayload[cut:]); err != nil {
+						return err
+					}
+
+					sender.AddTCPSeq(uint32(len(b) - cut))
+				} else {
+					if err := writeFirstHalf(); err != nil {
+						return err
+					}
+
+					if tcpHint&config.TCPHintFake != 0 {
+						if err := sendMagicPacket(sender, fakePayload, fakeHint, ttl, count, mtu); err != nil {
+							return err
+						}
+					}
+
+					if _, err := conn.Write(b[cut:]); err != nil {
+						return err
+					}
+
+					sender.AddTCPSeq(uint32(len(b)) + oobDelta)
+				}
 			}
 		}
 	}
@@ -908,7 +939,7 @@ func writeInjectionPayload(sender packet.PacketSender, conn net.Conn, b, fakePay
 		if _, err := rand.Read(satPayload); err != nil {
 			return err
 		}
-		return sendMagicPacket(sender, satPayload, tcpHint, ttl, 2, mtu)
+		return sendMagicPacket(sender, satPayload, fakeHint, ttl, 2, mtu)
 	}
 
 	return nil
@@ -1090,9 +1121,6 @@ func dialWithInjectionOnce(outbound *config.Outbound, backend packet.Backend, ra
 	if len(b) > 0 {
 		if tcpHint&config.TCPHintTFO != 0 {
 			if len(tfoPayload) < len(b) {
-				if length > 0 {
-					markRandFlow(sender, tcpHint, len(b)-len(tfoPayload))
-				}
 				if _, err = conn.Write(b[len(tfoPayload):]); err != nil {
 					conn.Close()
 					return nil, nil, err
@@ -1100,9 +1128,6 @@ func dialWithInjectionOnce(outbound *config.Outbound, backend packet.Backend, ra
 			}
 			sender.AddTCPSeq(uint32(len(b) - len(tfoPayload)))
 		} else {
-			if length > 0 {
-				markRandFlow(sender, tcpHint, randFlowSeqLen(len(b), offset, cut, tcpHint))
-			}
 			if err = writeInjectionPayload(sender, conn, b, fakePayload, offset, cut, tcpHint, outbound.TTL, outbound.MTU); err != nil {
 				conn.Close()
 				return nil, nil, err
@@ -1165,12 +1190,11 @@ func keep(outbound *config.Outbound, client, conn net.Conn, sender packet.Packet
 	relayClientChunks(client, conn, func(chunk []byte) error {
 		if offset, length := tlsutil.GetRequestHost(chunk); length > 0 {
 			fakePayload, cut := buildFakePayload(chunk, offset, length, tcpHint, outbound.Hints.TLS)
-			markRandFlow(sender, tcpHint, randFlowSeqLen(len(chunk), offset, cut, tcpHint))
 			return writeInjectionPayload(sender, conn, chunk, fakePayload, offset, cut, tcpHint, outbound.TTL, outbound.MTU)
 		}
 		if tcpHint&config.TCPHintFake != 0 {
 			fakeLen := min(len(chunk), len(zeroFake))
-			if err := sender.SendModifiedPacket(zeroFake[:fakeLen], tcpHint, outbound.TTL, 2); err != nil {
+			if err := sender.SendModifiedPacket(zeroFake[:fakeLen], tcpHint&^config.TCPHintRandFlow, outbound.TTL, 2); err != nil {
 				return err
 			}
 		}

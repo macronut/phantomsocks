@@ -102,69 +102,53 @@ func listenAndServe(addr, certFile, keyFile string, serve func(net.Conn)) {
 		}
 	}
 
-	if allowlist != nil {
-		var backoff time.Duration
-		for {
-			client, err := l.Accept()
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) {
-					return
-				}
-				slog.Error("accept failed", "addr", addr, "err", err)
-				if backoff == 0 {
-					backoff = 5 * time.Millisecond
-				} else {
-					backoff = min(backoff*2, time.Second)
-				}
-				time.Sleep(backoff)
-				continue
-			}
-			backoff = 0
-			if err := sysproxy.SetKeepAlive(client); err != nil {
-				slog.Warn("set keep-alive failed", "client", client.RemoteAddr(), "err", err)
-				client.Close()
-				continue
-			}
-
-			var clientIP string
-			if ta, ok := client.RemoteAddr().(*net.TCPAddr); ok && ta != nil {
-				clientIP = ta.IP.String()
-			} else if host, _, err := net.SplitHostPort(client.RemoteAddr().String()); err == nil {
-				clientIP = host
-			}
-			if _, ok := allowlist[clientIP]; ok {
-				go serve(client)
-			} else {
-				client.Close()
-			}
-		}
-	}
-
-	var backoff time.Duration
 	for {
-		client, err := l.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			slog.Error("accept failed", "addr", addr, "err", err)
-			if backoff == 0 {
-				backoff = 5 * time.Millisecond
-			} else {
-				backoff = min(backoff*2, time.Second)
-			}
-			time.Sleep(backoff)
-			continue
+		client, ok := acceptWithBackoff(l, addr, "accept failed")
+		if !ok {
+			return
 		}
-		backoff = 0
 		if err := sysproxy.SetKeepAlive(client); err != nil {
 			slog.Warn("set keep-alive failed", "client", client.RemoteAddr(), "err", err)
 			client.Close()
 			continue
 		}
-
+		if allowlist != nil && !isClientAllowed(client, allowlist) {
+			client.Close()
+			continue
+		}
 		go serve(client)
 	}
+}
+
+func acceptWithBackoff(l net.Listener, addr, msg string) (net.Conn, bool) {
+	var backoff time.Duration
+	for {
+		client, err := l.Accept()
+		if err == nil {
+			return client, true
+		}
+		if errors.Is(err, net.ErrClosed) {
+			return nil, false
+		}
+		slog.Error(msg, "addr", addr, "err", err)
+		if backoff == 0 {
+			backoff = 5 * time.Millisecond
+		} else {
+			backoff = min(backoff*2, time.Second)
+		}
+		time.Sleep(backoff)
+	}
+}
+
+func isClientAllowed(client net.Conn, allowlist map[string]bool) bool {
+	var clientIP string
+	if ta, ok := client.RemoteAddr().(*net.TCPAddr); ok && ta != nil {
+		clientIP = ta.IP.String()
+	} else if host, _, err := net.SplitHostPort(client.RemoteAddr().String()); err == nil {
+		clientIP = host
+	}
+	_, ok := allowlist[clientIP]
+	return ok
 }
 
 func pacServer(listenAddr, profile, proxyAddr string) {
@@ -176,23 +160,11 @@ func pacServer(listenAddr, profile, proxyAddr string) {
 	pac := config.GetPAC(proxyAddr, profile)
 	response := fmt.Appendf(nil, "HTTP/1.1 200 OK\r\nContent-Length:%d\r\n\r\n%s", len(pac), pac)
 	slog.Info("listening", "protocol", "pac", "addr", listenAddr)
-	var backoff time.Duration
 	for {
-		client, err := l.Accept()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			slog.Error("PAC accept failed", "addr", listenAddr, "err", err)
-			if backoff == 0 {
-				backoff = 5 * time.Millisecond
-			} else {
-				backoff = min(backoff*2, time.Second)
-			}
-			time.Sleep(backoff)
-			continue
+		client, ok := acceptWithBackoff(l, listenAddr, "PAC accept failed")
+		if !ok {
+			return
 		}
-		backoff = 0
 
 		go func() {
 			defer client.Close()

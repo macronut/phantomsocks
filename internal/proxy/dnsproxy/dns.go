@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/macronut/phantomsocks/internal/dns"
 	"github.com/macronut/phantomsocks/internal/resolver"
 )
 
@@ -79,24 +80,6 @@ func readTCPDNSMessage(r io.Reader, scratch []byte) ([]byte, error) {
 	return msg, nil
 }
 
-func writeTCPDNSMessage(w io.Writer, msg, scratch []byte) error {
-	n := len(msg)
-	if n == 0 || n > 0xFFFF {
-		return io.ErrShortWrite
-	}
-	if n+2 <= len(scratch) {
-		binary.BigEndian.PutUint16(scratch[:2], uint16(n))
-		copy(scratch[2:], msg)
-		_, err := w.Write(scratch[:n+2])
-		return err
-	}
-	frame := make([]byte, 2+n)
-	binary.BigEndian.PutUint16(frame[:2], uint16(n))
-	copy(frame[2:], msg)
-	_, err := w.Write(frame)
-	return err
-}
-
 // ServeTCP handles DNS-over-TCP queries on client, reusing the connection for pipelined/keep-alive queries.
 func ServeTCP(client net.Conn) {
 	defer client.Close()
@@ -110,7 +93,7 @@ func ServeTCP(client net.Conn) {
 		}
 		_, response := resolver.NSRequest(request, true)
 		_ = client.SetWriteDeadline(time.Now().Add(dnsTCPIdleTimeout))
-		if err := writeTCPDNSMessage(client, response, data[:]); err != nil {
+		if err := dns.WriteFramedDNS(client, response, data[:]); err != nil {
 			return
 		}
 		_ = client.SetWriteDeadline(time.Time{})

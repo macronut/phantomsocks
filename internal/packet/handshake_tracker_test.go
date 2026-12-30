@@ -212,7 +212,8 @@ func TestParseCapturedIPTCPAndOptions(t *testing.T) {
 		t.Fatalf("unexpected parsed packet: %+v", pkt)
 	}
 
-	cookie, hasCookie := parseTCPTFOCookie(pkt.tcpOpts)
+	_, _, _, cookie := parseTCPOptions(pkt.tcpOpts)
+	hasCookie := len(cookie) > 0
 	if !hasCookie || !bytes.Equal(cookie, []byte{0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04}) {
 		t.Fatalf("unexpected TFO cookie: has=%v cookie=%x", hasCookie, cookie)
 	}

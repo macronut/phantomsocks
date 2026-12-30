@@ -28,4 +28,6 @@ type StackConfig struct {
 	UDPSetupTimeout   time.Duration
 	UDPMaxSessions    int
 	UDPMaxDialWorkers int
+	TCPBufMax         int
+	BridgeQueueSize   int
 }

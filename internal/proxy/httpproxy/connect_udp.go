@@ -79,8 +79,10 @@ func connectUDPAllowed(outbound *config.Outbound) bool {
 		outbound.SupportsConnectUDP()
 }
 
-func writeHTTPError(w io.Writer, status int, text string) {
-	fmt.Fprintf(w, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status, text)
+func writeHTTPError(conn net.Conn, status int, text string) {
+	_ = conn.SetWriteDeadline(time.Now().Add(httpInitialReadTimeout))
+	fmt.Fprintf(conn, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status, text)
+	_ = conn.SetWriteDeadline(time.Time{})
 }
 
 func serveConnectUDPRequest(client net.Conn, br *bufio.Reader, req *http.Request) {
@@ -104,6 +106,7 @@ func serveConnectUDPRequest(client net.Conn, br *bufio.Reader, req *http.Request
 	}
 	defer upstream.Close()
 
+	_ = client.SetWriteDeadline(time.Now().Add(httpInitialReadTimeout))
 	if _, err := io.WriteString(client,
 		"HTTP/1.1 101 Switching Protocols\r\n"+
 			"Connection: Upgrade\r\n"+
@@ -112,6 +115,7 @@ func serveConnectUDPRequest(client net.Conn, br *bufio.Reader, req *http.Request
 	); err != nil {
 		return
 	}
+	_ = client.SetWriteDeadline(time.Time{})
 
 	capsuleConn := proxy.NewCapsuleConnectUDPConn(client, br, client.RemoteAddr())
 	const connectUDPIdleTimeout = 2 * time.Minute

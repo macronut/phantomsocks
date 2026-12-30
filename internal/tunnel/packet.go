@@ -53,13 +53,11 @@ type handshakeTemplate struct {
 }
 
 type tcpHandshakeCapture struct {
-	stack     *Stack
-	endpoint  tcpip.Endpoint
-	synx2     bool
-	randFlow  bool
-	randFlows packet.RandFlowTracker
-	synSent   atomic.Bool
-	result    atomic.Pointer[handshakeTemplate]
+	stack    *Stack
+	endpoint tcpip.Endpoint
+	synx2    bool
+	synSent  atomic.Bool
+	result   atomic.Pointer[handshakeTemplate]
 }
 
 func (*tcpHandshakeCapture) KUID() uint32 { return 0 }
@@ -107,12 +105,6 @@ func (tcpHandshakeObserver) CheckOutput(pkt *stack.PacketBuffer, _ *stack.Route,
 		return true
 	}
 
-	if capture.randFlow && pkt.Data().Size() > 0 && h.Flags()&header.TCPFlagSyn == 0 && capture.randFlows.Contains(h.SequenceNumber()) {
-		if ip := pkt.NetworkHeader().Slice(); len(ip) >= header.IPv6MinimumSize {
-			packet.SetIPv6FlowLabel(ip, capture.randFlows.NextFlowLabel())
-		}
-	}
-
 	if capture.result.Load() != nil || capture.endpoint.State() != uint32(tcp.StateEstablished) {
 		return true
 	}
@@ -139,6 +131,7 @@ type tunnelPacketSender struct {
 	tsVal           uint32
 	tsEcr           uint32
 	defaultHopLimit uint8
+	lastRandFlow    uint32
 }
 
 var _ packet.PacketSender = (*tunnelPacketSender)(nil)
@@ -183,10 +176,11 @@ func newTunnelPacketSender(st *Stack, capture *tcpHandshakeCapture, tmpl *handsh
 func (s *tunnelPacketSender) Seq() uint32            { return s.seq }
 func (s *tunnelPacketSender) SetSeq(seq uint32)      { s.seq = seq }
 func (s *tunnelPacketSender) AddTCPSeq(delta uint32) { s.seq += delta }
-func (s *tunnelPacketSender) AddRandFlowRange(startSeq, length uint32) {
-	if s.capture != nil && s.capture.randFlow && length > 0 {
-		s.capture.randFlows.Add(startSeq, length)
-	}
+func (s *tunnelPacketSender) nextRandFlowLabel() uint32 {
+	synFlow := binary.BigEndian.Uint32(s.ipHeader[:4]) & 0x000fffff
+	fl := packet.RandomFlowLabelExcluding2(synFlow, s.lastRandFlow)
+	s.lastRandFlow = fl
+	return fl
 }
 
 func (s *tunnelPacketSender) buildTCPOptions(tcpHint uint32) []byte {
@@ -269,6 +263,9 @@ func (s *tunnelPacketSender) buildModifiedTCPPackets(payload []byte, tcpHint uin
 		ip.SetPayloadLength(uint16(len(extHdr) + tcpHdrLen + len(chunk)))
 		ip.SetNextHeader(extNextHdr)
 		ip.SetHopLimit(hopLimit)
+		if tcpHint&packet.TCPHintRandFlow != 0 {
+			packet.SetIPv6FlowLabel(pkt, s.nextRandFlowLabel())
+		}
 
 		if len(extHdr) > 0 {
 			copy(pkt[header.IPv6MinimumSize:], extHdr)

@@ -26,7 +26,7 @@ var pcapHintMap = selectHints(
 	"move", "strip", "fronting", "tls1.3",
 	"ttl", "tcp-ttl", "w-md5", "tcp-badopt", "ipv6-ah", "ipv6-destopt", "ipv6-padn", "n-ack", "w-ack", "w-csum", "w-seq", "w-time", "oob",
 	"tfo", "udp", "quic", "no-tcp", "delay", "race",
-	"reverse", "ofo", "df", "sat", "rand", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "tls-bad-fake", "keep-alive", "synx2", "udp-init-zero",
+	"reverse", "ofo", "df", "sat", "rand", "rand-flow", "tcp-frag", "tls-frag", "tls-subfrag", "tls-diffver", "insecure", "tls-bad-fake", "keep-alive", "synx2", "udp-init-zero",
 	"quic-frag", "quic-ttl", "quic-rand", "quic-reverse", "quic-bogus", "quic-ack",
 )
 
@@ -78,6 +78,8 @@ func (pcapBackend) DialConnInfo(laddr, raddr *net.TCPAddr, cfg DialConfig, paylo
 	return dialTrackedHandshake(laddr, raddr, cfg, nil, ensurePcapMonitorForIP)
 }
 
+func shouldDisableAutoFlowLabelPreBind(*net.TCPAddr) bool { return false }
+
 func pcapWriteEthernetPacket(connInfo *ConnectionInfo, payload []byte, hint uint32, ttl uint8, count int) error {
 	if shouldSkipIPv6OnlyFake(connInfo.IP, hint) {
 		return nil
@@ -89,7 +91,11 @@ func pcapWriteEthernetPacket(connInfo *ConnectionInfo, payload []byte, hint uint
 
 	tcpLayer := buildModifiedTCP(connInfo, hint, len(connInfo.TCP.Options) > 0)
 	payload, options := applyTCPHints(tcpLayer, payload, hint)
-	outgoingPacket := serializePacketLayers(link, connInfo.IP, tcpLayer, payload, hint, ttl, options)
+	var randFlow uint32
+	if hint&TCPHintRandFlow != 0 {
+		randFlow = connInfo.nextRandFlowLabel()
+	}
+	outgoingPacket := serializePacketLayersWithFlow(link, connInfo.IP, tcpLayer, payload, hint, ttl, randFlow, options)
 
 	for range count {
 		if err := connInfo.sendLink(outgoingPacket); err != nil {

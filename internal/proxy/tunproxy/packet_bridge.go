@@ -33,7 +33,9 @@ type PacketBridge struct {
 
 // NewPacketBridge creates a gVisor netstack backed by an in-memory channel
 // endpoint. Outbound L3 packets produced by the stack are delivered to
-// onOutbound with family equal to 4 (IPv4) or 6 (IPv6).
+// onOutbound with family equal to 4 (IPv4) or 6 (IPv6). The packet slice
+// passed to onOutbound is reused between calls and is only valid until the
+// callback returns; callers retaining it must copy it.
 func NewPacketBridge(mtu int, cfg StackConfig, onOutbound func(packet []byte, family int)) (*PacketBridge, error) {
 	if mtu == 0 {
 		mtu = DefaultMTU
@@ -45,7 +47,11 @@ func NewPacketBridge(mtu int, cfg StackConfig, onOutbound func(packet []byte, fa
 		return nil, errors.New("outbound packet callback is required")
 	}
 
-	ep := channel.New(packetBridgeQueueSize, uint32(mtu), "")
+	queueSize := cfg.BridgeQueueSize
+	if queueSize <= 0 {
+		queueSize = packetBridgeQueueSize
+	}
+	ep := channel.New(queueSize, uint32(mtu), "")
 	st, err := NewStack(ep, cfg)
 	if err != nil {
 		ep.Close()
@@ -60,12 +66,13 @@ func NewPacketBridge(mtu int, cfg StackConfig, onOutbound func(packet []byte, fa
 		done:   make(chan struct{}),
 	}
 
-	go b.pumpOutbound(ctx, onOutbound)
+	go b.pumpOutbound(ctx, mtu, onOutbound)
 	return b, nil
 }
 
-func (b *PacketBridge) pumpOutbound(ctx context.Context, onOutbound func(packet []byte, family int)) {
+func (b *PacketBridge) pumpOutbound(ctx context.Context, mtu int, onOutbound func(packet []byte, family int)) {
 	defer close(b.done)
+	scratch := make([]byte, mtu+64)
 	for {
 		pkt := b.ep.ReadContext(ctx)
 		if pkt == nil {
@@ -81,7 +88,10 @@ func (b *PacketBridge) pumpOutbound(ctx context.Context, onOutbound func(packet 
 		if family != 0 {
 			size := pkt.Size()
 			if size > 0 {
-				out := make([]byte, size)
+				if cap(scratch) < size {
+					scratch = make([]byte, size)
+				}
+				out := scratch[:size]
 				off := 0
 				for _, sl := range pkt.AsSlices() {
 					off += copy(out[off:], sl)

@@ -318,6 +318,34 @@ func lookupHTTPS(request []byte, u *url.URL, tlsConfig *tls.Config) ([]byte, err
 	return readDoHResponse(resp)
 }
 
+// WriteFramedDNS writes a 2-byte big-endian length-prefixed DNS wire message
+// to w, formatting into scratch when large enough to avoid a heap allocation.
+func WriteFramedDNS(w io.Writer, msg, scratch []byte) error {
+	n := len(msg)
+	if n == 0 || n > 0xFFFF {
+		return io.ErrShortWrite
+	}
+	var frame []byte
+	if n+2 <= len(scratch) {
+		frame = scratch[:n+2]
+	} else {
+		frame = make([]byte, n+2)
+	}
+	binary.BigEndian.PutUint16(frame[:2], uint16(n))
+	copy(frame[2:], msg)
+	for len(frame) > 0 {
+		nw, err := w.Write(frame)
+		if err != nil {
+			return err
+		}
+		if nw == 0 {
+			return io.ErrShortWrite
+		}
+		frame = frame[nw:]
+	}
+	return nil
+}
+
 // LookupTFO sends a DNS request over TCP Fast Open using dialFn.
 func LookupTFO(request []byte, address string, dialFn TFODialFunc) ([]byte, error) {
 	if len(request) == 0 || len(request) > 0xFFFF {

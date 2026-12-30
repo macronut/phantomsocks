@@ -69,13 +69,16 @@ func TestBuildModifiedTCPAndHints(t *testing.T) {
 		t.Fatalf("expected pcap TCPHintWTIME to emit zeroed timestamp option, got %+v", tcpPcap.Options)
 	}
 
-	// Verify serialization with TTL override.
+	// Verify serialization with TTL override does not mutate cached IP header.
 	raw := serializePacketLayers(nil, info.IP, tcpPcap, []byte("abc"), TCPHintTTL, 3, opts)
 	if len(raw) == 0 {
 		t.Fatal("serializePacketLayers returned empty bytes")
 	}
-	if info.IP.(*layers.IPv4).TTL != 3 {
-		t.Fatalf("expected IPv4 TTL=3, got %d", info.IP.(*layers.IPv4).TTL)
+	if raw[8] != 3 {
+		t.Fatalf("expected serialized IPv4 TTL=3, got %d", raw[8])
+	}
+	if info.IP.(*layers.IPv4).TTL != 64 {
+		t.Fatalf("info.IP.(*layers.IPv4).TTL mutated to %d, want 64", info.IP.(*layers.IPv4).TTL)
 	}
 
 	// Verify malformed TCP option pads to 40 bytes (60-byte header, doff=15), preserves Timestamp first,
@@ -194,6 +197,79 @@ func TestSerializeIPv6FakeExtHeaders(t *testing.T) {
 	}
 }
 
+func TestSerializePacketLayersDoesNotMutateTTL(t *testing.T) {
+	baseTCP := layers.TCP{
+		SrcPort: 12345,
+		DstPort: 443,
+		Seq:     1000,
+		Ack:     2000,
+		Window:  32768,
+	}
+
+	t.Run("ipv4", func(t *testing.T) {
+		ip4 := &layers.IPv4{
+			Version:  4,
+			IHL:      5,
+			TTL:      64,
+			Protocol: layers.IPProtocolTCP,
+			SrcIP:    net.IPv4(192, 0, 2, 1),
+			DstIP:    net.IPv4(198, 51, 100, 2),
+		}
+		info := &ConnectionInfo{IP: ip4, TCP: baseTCP}
+
+		tcpFake := buildModifiedTCP(info, TCPHintTTL, false)
+		fakePayload, fakeOpts := applyTCPHints(tcpFake, []byte("fake"), TCPHintTTL)
+		fakeRaw := serializePacketLayers(nil, info.IP, tcpFake, fakePayload, TCPHintTTL, 2, fakeOpts)
+		if fakeRaw[8] != 2 {
+			t.Fatalf("fake IPv4 TTL = %d, want 2", fakeRaw[8])
+		}
+		if ip4.TTL != 64 {
+			t.Fatalf("ip4.TTL mutated after fake packet: got %d, want 64", ip4.TTL)
+		}
+
+		tcpReal := buildModifiedTCP(info, TCPHintNone, false)
+		realPayload, realOpts := applyTCPHints(tcpReal, []byte("real"), TCPHintNone)
+		realRaw := serializePacketLayers(nil, info.IP, tcpReal, realPayload, TCPHintNone, 64, realOpts)
+		if realRaw[8] != 64 {
+			t.Fatalf("real IPv4 TTL = %d, want 64", realRaw[8])
+		}
+		if ip4.TTL != 64 {
+			t.Fatalf("ip4.TTL mutated after real packet: got %d, want 64", ip4.TTL)
+		}
+	})
+
+	t.Run("ipv6", func(t *testing.T) {
+		ip6 := &layers.IPv6{
+			Version:    6,
+			NextHeader: layers.IPProtocolTCP,
+			HopLimit:   64,
+			SrcIP:      net.ParseIP("2001:db8::1"),
+			DstIP:      net.ParseIP("2001:db8::2"),
+		}
+		info := &ConnectionInfo{IP: ip6, TCP: baseTCP}
+
+		tcpFake := buildModifiedTCP(info, TCPHintTTL, false)
+		fakePayload, fakeOpts := applyTCPHints(tcpFake, []byte("fake"), TCPHintTTL)
+		fakeRaw := serializePacketLayers(nil, info.IP, tcpFake, fakePayload, TCPHintTTL, 2, fakeOpts)
+		if fakeRaw[7] != 2 {
+			t.Fatalf("fake IPv6 HopLimit = %d, want 2", fakeRaw[7])
+		}
+		if ip6.HopLimit != 64 {
+			t.Fatalf("ip6.HopLimit mutated after fake packet: got %d, want 64", ip6.HopLimit)
+		}
+
+		tcpReal := buildModifiedTCP(info, TCPHintNone, false)
+		realPayload, realOpts := applyTCPHints(tcpReal, []byte("real"), TCPHintNone)
+		realRaw := serializePacketLayers(nil, info.IP, tcpReal, realPayload, TCPHintNone, 64, realOpts)
+		if realRaw[7] != 64 {
+			t.Fatalf("real IPv6 HopLimit = %d, want 64", realRaw[7])
+		}
+		if ip6.HopLimit != 64 {
+			t.Fatalf("ip6.HopLimit mutated after real packet: got %d, want 64", ip6.HopLimit)
+		}
+	})
+}
+
 func TestShouldSkipIPv6OnlyFake(t *testing.T) {
 	ip4 := &layers.IPv4{Version: 4, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(192, 0, 2, 1), DstIP: net.IPv4(198, 51, 100, 2)}
 	ip6 := &layers.IPv6{Version: 6, NextHeader: layers.IPProtocolTCP, SrcIP: net.ParseIP("2001:db8::1"), DstIP: net.ParseIP("2001:db8::2")}
@@ -212,5 +288,58 @@ func TestShouldSkipIPv6OnlyFake(t *testing.T) {
 	}
 	if shouldSkipIPv6OnlyFake(ip6, TCPHintIPv6AH) {
 		t.Fatal("expected IPv6 + ipv6-ah NOT to be skipped")
+	}
+}
+
+func TestSerializeIPv6RandFlow(t *testing.T) {
+	eth := &layers.Ethernet{
+		SrcMAC:       net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x01},
+		DstMAC:       net.HardwareAddr{0x02, 0x00, 0x00, 0x00, 0x00, 0x02},
+		EthernetType: layers.EthernetTypeIPv6,
+	}
+
+	for _, synFlow := range []uint32{0, 0xabcde} {
+		ip6 := &layers.IPv6{
+			Version:    6,
+			FlowLabel:  synFlow,
+			NextHeader: layers.IPProtocolTCP,
+			HopLimit:   64,
+			SrcIP:      net.ParseIP("2001:db8::1"),
+			DstIP:      net.ParseIP("2001:db8::2"),
+		}
+		info := &ConnectionInfo{
+			IP: ip6,
+			TCP: layers.TCP{
+				SrcPort: 12345,
+				DstPort: 443,
+				Seq:     1000,
+				Ack:     2000,
+				Window:  32768,
+			},
+		}
+
+		var prev uint32
+		for range 16 {
+			fl := info.nextRandFlowLabel()
+			if fl == 0 || fl > 0xfffff || fl == synFlow || fl == prev {
+				t.Fatalf("synFlow=%#x prev=%#x got invalid rand flow %#x", synFlow, prev, fl)
+			}
+			prev = fl
+
+			tcpLayer := buildModifiedTCP(info, TCPHintRandFlow, false)
+			payload, opts := applyTCPHints(tcpLayer, []byte("hello"), TCPHintRandFlow)
+			raw := serializePacketLayersWithFlow(eth, info.IP, tcpLayer, payload, TCPHintRandFlow, 64, fl, opts)
+
+			if ip6.FlowLabel != synFlow {
+				t.Fatalf("ip6.FlowLabel mutated to %#x, want %#x", ip6.FlowLabel, synFlow)
+			}
+			gotFL := binary.BigEndian.Uint32(raw[14:18]) & 0x000fffff
+			if gotFL != fl {
+				t.Fatalf("wire FlowLabel = %#x, want %#x", gotFL, fl)
+			}
+			if residual := computeTCPChecksum(info.IP, raw[54:]); residual != 0 {
+				t.Fatalf("expected valid TCP checksum (residual 0), got %#04x", residual)
+			}
+		}
 	}
 }

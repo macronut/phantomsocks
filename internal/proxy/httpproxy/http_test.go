@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -478,8 +479,10 @@ func TestHTTPConnectConsumesFullHeaders(t *testing.T) {
 
 type deadlineTrackingConn struct {
 	net.Conn
-	mu       sync.Mutex
-	deadline time.Time
+	mu            sync.Mutex
+	deadline      time.Time
+	writeDeadline time.Time
+	sawWriteDL    bool
 }
 
 func (c *deadlineTrackingConn) SetReadDeadline(t time.Time) error {
@@ -489,10 +492,26 @@ func (c *deadlineTrackingConn) SetReadDeadline(t time.Time) error {
 	return c.Conn.SetReadDeadline(t)
 }
 
+func (c *deadlineTrackingConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	if !t.IsZero() {
+		c.sawWriteDL = true
+	}
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
 func (c *deadlineTrackingConn) lastReadDeadline() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.deadline
+}
+
+func (c *deadlineTrackingConn) sawNonZeroWriteDeadline() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sawWriteDL
 }
 
 func TestServeKeepsReadDeadlineForInlineBody(t *testing.T) {
@@ -523,5 +542,78 @@ func TestServeKeepsReadDeadlineForInlineBody(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("Serve did not exit after client closed")
+	}
+}
+
+type closeTrackConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeTrackConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestServeConnectUDPWriteDeadlineAndCleanup(t *testing.T) {
+	prevProfile := config.DefaultProfile
+	prevOutbound := config.DefaultOutbound
+	prevDial := dialConnectUDPUpstream
+	t.Cleanup(func() {
+		config.DefaultProfile = prevProfile
+		config.DefaultOutbound = prevOutbound
+		dialConnectUDPUpstream = prevDial
+	})
+
+	config.DefaultProfile = nil
+	config.DefaultOutbound = &config.Outbound{
+		Protocol: config.ProtocolDirect,
+		Hints:    config.Hints{UDP: config.UDPHintUDP},
+	}
+
+	var trackedUpstream *closeTrackConn
+	dialConnectUDPUpstream = func(_ *config.Outbound, _ string, _ int) (net.Conn, error) {
+		uClient, uServer := newMemPipePair()
+		t.Cleanup(func() { _ = uServer.Close() })
+		trackedUpstream = &closeTrackConn{Conn: uClient}
+		return trackedUpstream, nil
+	}
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	tracked := &deadlineTrackingConn{Conn: serverConn}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Serve(tracked)
+	}()
+
+	req := "GET /.well-known/masque/udp/198.51.100.1/53/ HTTP/1.1\r\n" +
+		"Host: proxy.example\r\n" +
+		"Connection: Upgrade\r\n" +
+		"Upgrade: connect-udp\r\n" +
+		"Capsule-Protocol: ?1\r\n\r\n"
+	if _, err := clientConn.Write([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Do not read the 101 response; wait until write deadline is set.
+	deadline := time.Now().Add(time.Second)
+	for !tracked.sawNonZeroWriteDeadline() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !tracked.sawNonZeroWriteDeadline() {
+		t.Fatal("serveConnectUDPRequest did not set write deadline before writing 101 response")
+	}
+
+	_ = clientConn.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not exit after client closed")
+	}
+	if trackedUpstream == nil || !trackedUpstream.closed.Load() {
+		t.Fatal("expected upstream UDP conn to be closed on failed 101 write")
 	}
 }

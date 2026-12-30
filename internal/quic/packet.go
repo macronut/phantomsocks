@@ -2,8 +2,6 @@ package quic
 
 import (
 	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
 	"encoding/binary"
 	"errors"
 )
@@ -98,18 +96,18 @@ func parseInitialPacket(data []byte) (*initialParse, error) {
 	packetLen := pnOffset + int(payloadLen)
 	return &initialParse{
 		version:    version,
-		dcid:       bytes.Clone(dcid),
-		scid:       bytes.Clone(scid),
-		token:      bytes.Clone(token),
+		dcid:       dcid,
+		scid:       scid,
+		token:      token,
 		pnOffset:   pnOffset,
 		payloadLen: int(payloadLen),
 		packetLen:  packetLen,
 	}, nil
 }
 
-func decryptInitialParsed(data []byte, pkt *initialParse, key, iv, hp []byte, expected uint64) (plaintext []byte, pn uint64, pnLen int, err error) {
+func decryptInitialParsed(data []byte, pkt *initialParse, c initialCipher, expected uint64) (plaintext []byte, pn uint64, pnLen int, err error) {
 	packet := bytes.Clone(data[:pkt.packetLen])
-	pnLen, err = removeHeaderProtection(packet, pkt.pnOffset, hp)
+	pnLen, err = removeHeaderProtection(packet, pkt.pnOffset, c.hp)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -120,15 +118,9 @@ func decryptInitialParsed(data []byte, pkt *initialParse, key, iv, hp []byte, ex
 	pn = decodePacketNumber(packet, pkt.pnOffset, pnLen, expected)
 	aad := packet[:headerEnd]
 	ciphertext := packet[headerEnd : pkt.pnOffset+pkt.payloadLen]
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	plaintext, err = aead.Open(nil, nonce(iv, pn), ciphertext, aad)
+	var n [12]byte
+	fillNonce(&n, c.iv[:], pn)
+	plaintext, err = c.aead.Open(nil, n[:], ciphertext, aad)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -140,7 +132,11 @@ func decryptInitialWithExpected(data, key, iv, hp []byte, expected uint64) (plai
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	return decryptInitialParsed(data, pkt, key, iv, hp, expected)
+	c, err := newInitialCipher(key, iv, hp)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return decryptInitialParsed(data, pkt, c, expected)
 }
 
 func decryptInitial(data, key, iv, hp []byte) (plaintext []byte, pn uint64, err error) {
@@ -148,48 +144,47 @@ func decryptInitial(data, key, iv, hp []byte) (plaintext []byte, pn uint64, err 
 	return plaintext, pn, err
 }
 
-func encryptInitialWithPNLen(version uint32, dcid, scid, token []byte, pn uint64, pnLen int, plaintext, key, iv, hp []byte) ([]byte, error) {
+func encryptInitialWithPNLen(version uint32, dcid, scid, token []byte, pn uint64, pnLen int, plaintext []byte, c initialCipher) ([]byte, error) {
 	if pnLen < 1 || pnLen > 4 {
 		pnLen = packetNumberLen(pn)
 	}
-	pnBytes := encodePacketNumber(pn, pnLen)
+	var pnBuf [4]byte
+	pnBytes := pnBuf[:pnLen]
+	putPacketNumber(pnBytes, pn, pnLen)
 
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-
-	var header []byte
+	headerCap := 7 + len(dcid) + len(scid) + VarintLen(uint64(len(token))) + len(token) + VarintLen(uint64(pnLen+len(plaintext)+16)) + pnLen
+	buf := make([]byte, 0, headerCap+len(plaintext)+16)
 	first := byte(0xc0 | byte(pnLen-1))
 	if version == Version2 {
 		first |= 0x10
 	}
-	header = append(header, first)
-	header = binary.BigEndian.AppendUint32(header, version)
-	header = append(header, byte(len(dcid)))
-	header = append(header, dcid...)
-	header = append(header, byte(len(scid)))
-	header = append(header, scid...)
-	header = AppendVarint(header, uint64(len(token)))
-	header = append(header, token...)
-	header = AppendVarint(header, uint64(pnLen+len(plaintext)+16))
-	pnOffset := len(header)
-	header = append(header, pnBytes...)
+	buf = append(buf, first)
+	buf = binary.BigEndian.AppendUint32(buf, version)
+	buf = append(buf, byte(len(dcid)))
+	buf = append(buf, dcid...)
+	buf = append(buf, byte(len(scid)))
+	buf = append(buf, scid...)
+	buf = AppendVarint(buf, uint64(len(token)))
+	buf = append(buf, token...)
+	buf = AppendVarint(buf, uint64(pnLen+len(plaintext)+16))
+	pnOffset := len(buf)
+	buf = append(buf, pnBytes...)
 
-	ciphertext := aead.Seal(nil, nonce(iv, pn), plaintext, header)
-	buf := append(header, ciphertext...)
-	if err := applyHeaderProtection(buf, pnOffset, pnLen, hp); err != nil {
+	var n [12]byte
+	fillNonce(&n, c.iv[:], pn)
+	buf = c.aead.Seal(buf, n[:], plaintext, buf)
+	if err := applyHeaderProtection(buf, pnOffset, pnLen, c.hp); err != nil {
 		return nil, err
 	}
 	return buf, nil
 }
 
 func encryptInitial(version uint32, dcid, scid, token []byte, pn uint64, plaintext, key, iv, hp []byte) ([]byte, error) {
-	return encryptInitialWithPNLen(version, dcid, scid, token, pn, packetNumberLen(pn), plaintext, key, iv, hp)
+	c, err := newInitialCipher(key, iv, hp)
+	if err != nil {
+		return nil, err
+	}
+	return encryptInitialWithPNLen(version, dcid, scid, token, pn, packetNumberLen(pn), plaintext, c)
 }
 
 func longPacketEnd(data []byte) (packetType byte, end int, err error) {
@@ -266,7 +261,7 @@ func initialPacketSize(pkt *initialParse, pnLen, plainLen int) int {
 	return headerPrefix + VarintLen(uint64(payloadLen)) + payloadLen
 }
 
-func encryptPaddedInitial(pkt *initialParse, pn uint64, pnLen int, plaintext, key, iv, hp []byte, otherDatagramBytes int) ([]byte, error) {
+func encryptPaddedInitial(pkt *initialParse, pn uint64, pnLen int, plaintext []byte, c initialCipher, otherDatagramBytes int) ([]byte, error) {
 	if pnLen < 1 || pnLen > 4 {
 		pnLen = packetNumberLen(pn)
 	}
@@ -288,11 +283,11 @@ func encryptPaddedInitial(pkt *initialParse, pn uint64, pnLen int, plaintext, ke
 		copy(buf, plaintext)
 	}
 	return encryptInitialWithPNLen(
-		pkt.version, pkt.dcid, pkt.scid, pkt.token, pn, pnLen, buf, key, iv, hp,
+		pkt.version, pkt.dcid, pkt.scid, pkt.token, pn, pnLen, buf, c,
 	)
 }
 
-func encryptInitialToPacketSize(pkt *initialParse, pn uint64, pnLen int, plaintext, key, iv, hp []byte, targetSize int) ([]byte, error) {
+func encryptInitialToPacketSize(pkt *initialParse, pn uint64, pnLen int, plaintext []byte, c initialCipher, targetSize int) ([]byte, error) {
 	if pnLen < 1 || pnLen > 4 {
 		pnLen = packetNumberLen(pn)
 	}
@@ -319,6 +314,6 @@ func encryptInitialToPacketSize(pkt *initialParse, pn uint64, pnLen int, plainte
 		copy(buf, plaintext)
 	}
 	return encryptInitialWithPNLen(
-		pkt.version, pkt.dcid, pkt.scid, pkt.token, pn, pnLen, buf, key, iv, hp,
+		pkt.version, pkt.dcid, pkt.scid, pkt.token, pn, pnLen, buf, c,
 	)
 }

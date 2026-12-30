@@ -824,7 +824,6 @@ func TestTunnelRandFlow(t *testing.T) {
 			if inner[6] != uint8(header.TCPProtocolNumber) {
 				return false
 			}
-			ip6 := header.IPv6(inner)
 			seg := header.TCP(inner[header.IPv6MinimumSize:])
 			fl := binary.BigEndian.Uint32(inner[0:4]) & 0x000fffff
 			mu.Lock()
@@ -833,14 +832,14 @@ func TestTunnelRandFlow(t *testing.T) {
 				synFlow = fl
 				return false
 			}
-			if ip6.HopLimit() <= 3 {
-				fakeFlows = append(fakeFlows, fl)
-				return true
-			}
 			if rangeSet && len(seg.Payload()) > 0 {
 				seq := seg.SequenceNumber()
 				if int32(seq-helloStart) >= 0 && int32(helloEnd-seq) > 0 {
-					realFlows = append(realFlows, fl)
+					if fl != synFlow {
+						realFlows = append(realFlows, fl)
+					} else {
+						fakeFlows = append(fakeFlows, fl)
+					}
 				} else if int32(seq-helloEnd) >= 0 {
 					afterFlows = append(afterFlows, fl)
 				}
@@ -895,35 +894,40 @@ func TestTunnelRandFlow(t *testing.T) {
 	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer dialCancel()
 	cli, sender, err := stackA.DialTCPWithSender(dialCtx, netip.AddrPortFrom(b6, 9443), packet.DialConfig{
-		TCPHint: packet.TCPHintTTL | packet.TCPHintFrag | packet.TCPHintRandFlow,
+		TCPHint: packet.TCPHintRandFlow,
 	})
 	if err != nil {
 		t.Fatalf("DialTCPWithSender: %v", err)
 	}
 	defer cli.Close()
 
-	rfr, ok := sender.(packet.FlowLabelRandomizer)
-	if !ok {
-		t.Fatal("expected tunnel PacketSender to implement FlowLabelRandomizer")
-	}
-
+	// Inject real hello split at cut with random non-zero FlowLabels, then write fake hello
+	// split identically over the original socket (which carries SYN's FlowLabel 0).
+	cut := len(hello) / 2
+	fakeHello := bytes.Repeat([]byte("X"), len(hello))
+	initSeq := sender.Seq()
 	mu.Lock()
-	helloStart = sender.Seq()
-	helloEnd = helloStart + uint32(len(hello))
+	helloStart = initSeq
+	helloEnd = initSeq + uint32(len(hello))
 	rangeSet = true
 	mu.Unlock()
-	rfr.AddRandFlowRange(helloStart, uint32(len(hello)))
-
-	if err := sender.SendModifiedPacket([]byte("FAKE_POISON"), packet.TCPHintTTL, 2, 1); err != nil {
-		t.Fatalf("SendModifiedPacket: %v", err)
+	if err := sender.SendModifiedPacket(hello[:cut], packet.TCPHintRandFlow, 64, 1); err != nil {
+		t.Fatalf("SendModifiedPacket(real part 1): %v", err)
 	}
-
-	for _, chunk := range [][]byte{hello[:5], hello[5:12], hello[12:20], hello[20:]} {
-		if _, err := cli.Write(chunk); err != nil {
-			t.Fatalf("cli.Write(hello): %v", err)
-		}
-		time.Sleep(15 * time.Millisecond)
+	sender.SetSeq(initSeq + uint32(cut))
+	if err := sender.SendModifiedPacket(hello[cut:], packet.TCPHintRandFlow, 64, 1); err != nil {
+		t.Fatalf("SendModifiedPacket(real part 2): %v", err)
 	}
+	sender.SetSeq(initSeq)
+	time.Sleep(20 * time.Millisecond)
+
+	if _, err := cli.Write(fakeHello[:cut]); err != nil {
+		t.Fatalf("cli.Write(fake part 1): %v", err)
+	}
+	if _, err := cli.Write(fakeHello[cut:]); err != nil {
+		t.Fatalf("cli.Write(fake part 2): %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
 	if _, err := cli.Write(after); err != nil {
 		t.Fatalf("cli.Write(after): %v", err)
 	}
@@ -942,28 +946,33 @@ func TestTunnelRandFlow(t *testing.T) {
 	if synFlow != 0 {
 		t.Fatalf("synFlow = %#x, want 0", synFlow)
 	}
-	if len(fakeFlows) != 1 || fakeFlows[0] != synFlow {
-		t.Fatalf("fakeFlows = %#x, want [%#x]", fakeFlows, synFlow)
-	}
 	if len(realFlows) < 2 {
 		t.Fatalf("expected >=2 real hello segments, got %d (%#x)", len(realFlows), realFlows)
 	}
 	seen := make(map[uint32]struct{})
 	for _, fl := range realFlows {
-		if fl == 0 || fl > 0xfffff {
-			t.Fatalf("real hello segment FlowLabel = %#x, want non-zero 20-bit", fl)
+		if fl == 0 || fl > 0xfffff || fl == synFlow {
+			t.Fatalf("real hello segment FlowLabel = %#x, want non-zero 20-bit != %#x", fl, synFlow)
 		}
 		seen[fl] = struct{}{}
 	}
 	if len(seen) < 2 {
 		t.Fatalf("expected distinct FlowLabels across real hello segments, got %#x", realFlows)
 	}
+	if len(fakeFlows) == 0 {
+		t.Fatal("expected socket fake segments on wire")
+	}
+	for _, fl := range fakeFlows {
+		if fl != synFlow {
+			t.Fatalf("fake segment FlowLabel = %#x, want SYN FlowLabel %#x", fl, synFlow)
+		}
+	}
 	if len(afterFlows) == 0 {
 		t.Fatal("expected post-hello segment")
 	}
 	for _, fl := range afterFlows {
-		if fl != 0 {
-			t.Fatalf("post-hello FlowLabel = %#x, want 0", fl)
+		if fl != synFlow {
+			t.Fatalf("post-hello FlowLabel = %#x, want %#x", fl, synFlow)
 		}
 	}
 }

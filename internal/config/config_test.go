@@ -2,8 +2,11 @@ package config
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/macronut/phantomsocks/internal/dns"
 	"github.com/macronut/phantomsocks/internal/masque"
+	"github.com/macronut/phantomsocks/internal/packet"
 )
 
 func TestCreateDNSAndSharedReference(t *testing.T) {
@@ -950,5 +954,84 @@ func TestCloseOutboundsKeepsClosersAndApplyIsAtomic(t *testing.T) {
 	Reset()
 	if GetDefaultOutbound() != nil || GetDNS("local") != nil {
 		t.Fatal("expected Reset to clear default outbound and dnsMap")
+	}
+}
+
+type fakeTunnelEndpoint struct {
+	closed atomic.Int32
+}
+
+func (f *fakeTunnelEndpoint) DialTCP(context.Context, netip.AddrPort) (net.Conn, error) {
+	return nil, net.ErrClosed
+}
+func (f *fakeTunnelEndpoint) DialTCPWithSender(context.Context, netip.AddrPort, packet.DialConfig) (net.Conn, packet.PacketSender, error) {
+	return nil, nil, net.ErrClosed
+}
+func (f *fakeTunnelEndpoint) DialTCPFastOpen(context.Context, netip.AddrPort, packet.DialConfig, []byte) (net.Conn, int, packet.PacketSender, error) {
+	return nil, 0, nil, net.ErrClosed
+}
+func (f *fakeTunnelEndpoint) DialUDP(netip.AddrPort) (net.Conn, error) {
+	return nil, net.ErrClosed
+}
+func (f *fakeTunnelEndpoint) LocalAddr() netip.Addr { return netip.Addr{} }
+func (f *fakeTunnelEndpoint) Close() error          { f.closed.Add(1); return nil }
+
+func TestConfigureOutboundsClearsDefaultWhenOmitted(t *testing.T) {
+	prevProfile := DefaultProfile
+	prevDefault := DefaultOutbound
+	prevOutbounds := outboundsMap
+	prevDNS := dnsMap
+	t.Cleanup(func() {
+		runtimeMu.Lock()
+		DefaultOutbound = prevDefault
+		outboundsMap = prevOutbounds
+		dnsMap = prevDNS
+		runtimeMu.Unlock()
+		DefaultProfile = prevProfile
+	})
+
+	ConfigureOutbounds([]OutboundConfig{{Name: "default", Protocol: "direct"}})
+	def := GetDefaultOutbound()
+	if def == nil {
+		t.Fatal("expected default outbound to be configured")
+	}
+	ep := &fakeTunnelEndpoint{}
+	def.Tunnel = ep
+
+	ConfigureOutbounds([]OutboundConfig{{Name: "other", Protocol: "direct"}})
+	if got := GetDefaultOutbound(); got != nil {
+		t.Fatalf("expected GetDefaultOutbound() == nil when default omitted, got %+v", got)
+	}
+	if ep.closed.Load() != 1 {
+		t.Fatalf("expected old tunnel Close() to be called once, got %d", ep.closed.Load())
+	}
+}
+
+func TestTunnelBaseCycleDetectionAndChaining(t *testing.T) {
+	tun := &Outbound{Protocol: ProtocolWireGuard}
+	d1 := &Outbound{Protocol: ProtocolDirect, DeviceOutbound: tun}
+	if got := d1.TunnelBase(); got != tun {
+		t.Fatalf("direct->wireguard TunnelBase() = %v, want tun", got)
+	}
+
+	// Self-loop
+	self := &Outbound{Protocol: ProtocolDirect}
+	self.DeviceOutbound = self
+	if got := self.TunnelBase(); got != nil {
+		t.Fatalf("self-loop TunnelBase() = %v, want nil", got)
+	}
+
+	// 2-node cycle
+	a := &Outbound{Protocol: ProtocolDirect}
+	b := &Outbound{Protocol: ProtocolDirect, DeviceOutbound: a}
+	a.DeviceOutbound = b
+	if got := a.TunnelBase(); got != nil {
+		t.Fatalf("2-node cycle TunnelBase() = %v, want nil", got)
+	}
+
+	// Leading node into 2-node cycle (3-node lasso)
+	lead := &Outbound{Protocol: ProtocolDirect, DeviceOutbound: a}
+	if got := lead.TunnelBase(); got != nil {
+		t.Fatalf("lasso cycle TunnelBase() = %v, want nil", got)
 	}
 }
